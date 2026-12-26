@@ -1,0 +1,53 @@
+//! Jojal 신원 키와 시그널링 메시지 형식.
+//!
+//! 시그널링 서버와 클라이언트(코어)가 함께 쓰는 작은 크레이트다.
+//! 서버가 libwebrtc 같은 무거운 의존성을 끌어오지 않도록 코어와 분리했다.
+//!
+//! - [`identity`]: 기기마다 하나씩 갖는 ed25519 신원 키
+//! - [`wire`]: 웹소켓으로 오가는 메시지 형식
+//! - [`envelope`]: 피어끼리 주고받는 서명된 시그널(SDP, ICE 후보)
+
+pub mod envelope;
+pub mod identity;
+pub mod wire;
+
+pub use envelope::{Envelope, EnvelopeError, SignalBody, SignedSignal};
+pub use identity::{Identity, IdentityError, PublicKey};
+
+/// 프로토콜 버전. 서로 호환되지 않게 바뀌면 올린다.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// 웹소켓 메시지 하나의 최대 크기. SDP 한 개는 보통 수 KB라 넉넉하다.
+pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// 한 방에 들어올 수 있는 최대 인원 (설계 문서의 최대 8명).
+pub const MAX_ROOM_PEERS: usize = 8;
+
+/// 방 이름 최대 길이 (문자 수).
+pub const MAX_ROOM_NAME_CHARS: usize = 64;
+
+/// 방 이름이 쓸 수 있는 형식인지 본다.
+///
+/// 글자(한글 포함), 숫자, `-`, `_`만 허용하고 1~64자여야 한다.
+pub fn is_valid_room_name(room: &str) -> bool {
+    let count = room.chars().count();
+    (1..=MAX_ROOM_NAME_CHARS).contains(&count)
+        && room
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_names() {
+        assert!(is_valid_room_name("우리방"));
+        assert!(is_valid_room_name("game-night_2"));
+        assert!(!is_valid_room_name(""));
+        assert!(!is_valid_room_name("공백 있음"));
+        assert!(!is_valid_room_name("a/b"));
+        assert!(!is_valid_room_name(&"a".repeat(65)));
+    }
+}
