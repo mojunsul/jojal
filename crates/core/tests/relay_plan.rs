@@ -229,6 +229,7 @@ async fn forwarder_is_chosen_announced_and_handed_over() {
 }
 
 /// 업로드를 정하지 않으면 통화 중에 잰다: 영상을 보내는 동안은 "잰 값"이 된다.
+/// (CI의 Mac 가상 머신은 CPU가 느려 720p도 1Mbps 아래로 보낼 때가 있다.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uplink_is_measured_while_sharing() {
     let url = start_server().await;
@@ -280,7 +281,17 @@ async fn uplink_is_measured_while_sharing() {
     loop {
         let mine = m[0].handle.uplinks().await.unwrap()[0].uplink;
         let theirs = m[1].handle.uplinks().await.unwrap();
-        eprintln!("솔 업로드 {mine:?}, 민이 아는 값 {:?}", theirs.get(1));
+        let sent = m[0]
+            .handle
+            .stats()
+            .await
+            .unwrap()
+            .first()
+            .and_then(|p| p.stats.send_line());
+        eprintln!(
+            "솔 업로드 {mine:?}, 민이 아는 값 {:?}, 솔이 보내는 화면 {sent:?}",
+            theirs.get(1)
+        );
         if let Some(u) = mine {
             if u.basis == UplinkBasis::Measured
                 && theirs.get(1).and_then(|p| p.uplink).map(|x| x.basis)

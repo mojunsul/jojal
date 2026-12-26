@@ -12,7 +12,7 @@
 //! 실제 회선보다 훨씬 낮게 나온다. 그래서 값마다 근거를 붙인다.
 //!
 //! - [`UplinkBasis::Set`]: 사용자가 직접 정한 값 (`ShareSettings::upload_bps`)
-//! - [`UplinkBasis::Measured`]: 영상을 1Mbps 넘게 보내는 동안 잰 값
+//! - [`UplinkBasis::Measured`]: 영상을 보내는 동안(200kbps 넘게) 잰 값
 //! - [`UplinkBasis::Rough`]: 소리와 채팅만 오갈 때 잰 값 (실제보다 낮을 수 있다)
 //!
 //! 한 번 잰 큰 값은 바로 버리지 않고 1분에 걸쳐 천천히 줄인다. 공유를 멈춘 뒤에도 잠시 쓸 수 있게.
@@ -67,8 +67,10 @@ impl Uplink {
     }
 }
 
-/// 영상을 이만큼 넘게 보내고 있으면 혼잡 제어 값을 믿을 만하다고 본다.
-const MEASURED_MIN_SEND_BPS: f64 = 1_000_000.0;
+/// 이만큼 넘게 보내고 있으면 영상이 나가는 중으로 보고 혼잡 제어 값을 믿는다.
+/// 소리(Opus)와 채팅은 많아야 150kbps쯤이다. 화면 공유는 화면이 거의 안 움직이거나 CPU가 모자라면
+/// 1Mbps보다 훨씬 적게 보낼 수 있어서 문턱을 낮게 잡는다.
+const MEASURED_MIN_SEND_BPS: f64 = 200_000.0;
 /// 잰 큰 값이 반으로 줄어드는 시간
 const PEAK_HALF_LIFE: Duration = Duration::from_secs(30);
 
