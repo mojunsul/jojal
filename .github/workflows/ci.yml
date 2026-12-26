@@ -31,11 +31,12 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: clang 21과 glib, X11 헤더 설치 (Linux만)
+      - name: clang 21과 glib, X11 헤더, 화면 라이브러리 설치 (Linux만)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q libglib2.0-dev libx11-dev libxext-dev
+          sudo apt-get install -y -q libglib2.0-dev libx11-dev libxext-dev \
+            libxkbcommon-dev libxkbcommon-x11-0 libfontconfig1-dev libegl1 libgl1-mesa-dri xvfb
           wget -q https://apt.llvm.org/llvm.sh
           sudo bash llvm.sh 21
           echo "CC=clang-21" >> "$GITHUB_ENV"
@@ -51,8 +52,47 @@ jobs:
       - name: 실행 파일 크기 (release)
         shell: bash
         run: |
-          cargo build --release -p jojal-cli -p jojal-signaling
-          ls -l target/release/jojal target/release/jojal.exe target/release/jojal-signaling target/release/jojal-signaling.exe 2>/dev/null || true
+          cargo build --release -p jojal-cli -p jojal-signaling -p jojal-app
+          ls -l target/release/jojal target/release/jojal.exe \
+            target/release/jojal-signaling target/release/jojal-signaling.exe \
+            target/release/jojal-app target/release/jojal-app.exe 2>/dev/null || true
+      # 2단계: 앱 창을 띄워 1080p 30fps 영상 표시를 잰다.
+      # CI 러너는 GPU가 없는 가상 머신이라 숫자는 참고용이다 (실제 판단은 내 Mac, Windows에서).
+      # 러너에 따라 창을 못 띄울 수 있어 실패해도 CI 전체는 통과로 둔다.
+      - name: 1080p 영상 표시 측정 (CPU 그리기)
+        continue-on-error: true
+        shell: bash
+        run: |
+          app=target/release/jojal-app
+          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
+          out=$(run $app --home "$RUNNER_TEMP/jojal" --bench --seconds 10 --renderer software --report "bench-${RUNNER_OS}-software.json")
+          echo "$out"
+          { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: 1080p 영상 표시 측정 (GPU 그리기)
+        continue-on-error: true
+        shell: bash
+        run: |
+          app=target/release/jojal-app
+          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
+          out=$(run $app --home "$RUNNER_TEMP/jojal" --bench --seconds 10 --renderer gpu --report "bench-${RUNNER_OS}-gpu.json")
+          echo "$out"
+          { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: 1080p 압축 후 되돌려 받기 측정 (CPU 그리기)
+        continue-on-error: true
+        shell: bash
+        run: |
+          app=target/release/jojal-app
+          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
+          out=$(run $app --home "$RUNNER_TEMP/jojal" --bench --seconds 10 --renderer software --source loopback --report "bench-${RUNNER_OS}-loopback.json")
+          echo "$out"
+          { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: 측정 결과 올리기
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ runner.os }}
+          path: bench-*.json
+          if-no-files-found: ignore
 
   audit:
     name: 의존성 취약점 검사
