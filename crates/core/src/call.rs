@@ -1,0 +1,887 @@
+//! 1:1 음성 통화 엔진.
+//!
+//! 시그널링 서버로 친구를 찾고, libwebrtc로 직접(P2P) 연결해 음성과 데이터 채널을 주고받는다.
+//!
+//! 흐름:
+//! 1. 시그널링 서버의 방에 들어간다.
+//! 2. 방에 친구가 있으면(또는 들어오면) 연결을 시작한다. 공개키가 더 작은 쪽이 제안(offer)을
+//!    보내고 다른 쪽이 응답(answer)한다. 둘 다 동시에 제안하는 충돌을 이렇게 피한다.
+//! 3. SDP와 ICE 후보는 신원 키로 서명되어 오가므로, 서버가 인증서 지문을 바꿔치기할 수 없다.
+//!    DTLS-SRTP 키는 두 기기 사이에서만 만들어진다.
+//! 4. 연결이 끊기면 정리하고 다시 기다린다. 상대가 다시 들어오면 새로 연결한다.
+//!
+//! 친구 목록에 없는 공개키가 보낸 시그널은 모두 무시한다.
+
+use std::collections::{HashSet, VecDeque};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use futures_util::StreamExt;
+use jojal_protocol::{Identity, PublicKey, SignalBody};
+use libwebrtc::audio_frame::AudioFrame;
+use libwebrtc::audio_source::native::NativeAudioSource;
+use libwebrtc::audio_source::AudioSourceOptions;
+use libwebrtc::audio_stream::native::NativeAudioStream;
+use libwebrtc::data_channel::{DataChannel, DataChannelInit, DataChannelState};
+use libwebrtc::ice_candidate::IceCandidate;
+use libwebrtc::media_stream_track::MediaStreamTrack;
+use libwebrtc::peer_connection::{OfferOptions, PeerConnection, PeerConnectionState};
+use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
+use libwebrtc::peer_connection_factory::{IceServer, PeerConnectionFactory, RtcConfiguration};
+use libwebrtc::session_description::{SdpType, SessionDescription};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+use crate::profile::Friends;
+use crate::signaling::{SignalingClient, SignalingEvent};
+
+/// 통화 오디오의 샘플레이트.
+pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
+/// 통화 오디오의 채널 수 (모노).
+pub const AUDIO_CHANNELS: u32 = 1;
+/// 오디오 프레임 하나의 길이(10ms)에 들어가는 샘플 수.
+pub const AUDIO_FRAME_SAMPLES: usize = (AUDIO_SAMPLE_RATE / 100) as usize;
+
+/// 데이터 채널 메시지 최대 크기 (채팅 한 줄).
+const MAX_CHAT_BYTES: usize = 4 * 1024;
+/// 원격 SDP가 오기 전에 미리 도착한 ICE 후보를 들고 있을 최대 개수.
+const MAX_PENDING_CANDIDATES: usize = 200;
+/// 연결이 실패했을 때 다시 시도하기까지의 시간.
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// STUN/TURN 서버 하나.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IceServerConfig {
+    /// 예: `stun:g3s.example.com:3478`, `turn:g3s.example.com:3478`
+    pub urls: Vec<String>,
+    pub username: String,
+    pub password: String,
+}
+
+/// 소리를 어디서 받고 어디로 내보낼지.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioMode {
+    /// 마이크와 스피커. libwebrtc의 에코 제거, 잡음 억제, 자동 음량이 켜진다.
+    Device {
+        /// 마이크 번호 (`None`이면 기본 장치)
+        mic: Option<u16>,
+        /// 스피커 번호 (`None`이면 기본 장치)
+        speaker: Option<u16>,
+    },
+    /// 장치 없이 코드로 소리를 넣고 받는다 (자동 테스트용).
+    /// 보낼 소리는 [`CallHandle::local_audio`], 받은 소리는 [`CallEvent::RemoteAudio`]로 다룬다.
+    Synthetic,
+}
+
+/// 통화 설정.
+#[derive(Debug, Clone)]
+pub struct CallConfig {
+    /// 시그널링 서버 주소 (`ws://호스트:포트`)
+    pub server_url: String,
+    /// 방 이름
+    pub room: String,
+    /// STUN/TURN 서버 (같은 공유기 안이면 없어도 됨)
+    pub ice_servers: Vec<IceServerConfig>,
+    /// 오디오 입출력 방식
+    pub audio: AudioMode,
+}
+
+/// 통화 중에 일어나는 일. CLI나 UI가 받아서 보여준다.
+#[derive(Debug)]
+pub enum CallEvent {
+    /// 시그널링 서버의 방에 들어감
+    Joined { others_in_room: usize },
+    /// 친구가 들어오기를 기다리는 중
+    WaitingForFriend,
+    /// 친구가 아닌 키가 방에 있음 (연결하지 않음)
+    StrangerIgnored { key: PublicKey },
+    /// 친구와 연결을 시작함
+    Connecting { name: String },
+    /// 직접 연결 성공
+    Connected { name: String, elapsed: Duration },
+    /// 채팅(데이터 채널)을 쓸 수 있음
+    ChatReady { name: String },
+    /// 채팅 메시지를 받음
+    Chat { name: String, text: String },
+    /// 상대 소리가 들어오기 시작함 ([`AudioMode::Synthetic`]일 때만)
+    RemoteAudio(RemoteAudio),
+    /// 친구가 방에서 나가거나 통화를 끊음
+    PeerLeft { name: String },
+    /// 연결이 끊김 (다시 시도함)
+    ConnectionLost { name: String, reason: String },
+    /// 참고할 만한 문제
+    Warning(String),
+    /// 시그널링 서버 연결이 끊겨 통화 엔진이 멈춤
+    Stopped { reason: String },
+}
+
+/// 코드로 소리를 넣는 입구 ([`AudioMode::Synthetic`] 전용).
+#[derive(Clone)]
+pub struct LocalAudio {
+    source: NativeAudioSource,
+}
+
+impl LocalAudio {
+    /// 48kHz 모노 샘플을 넣는다. 10ms(480개) 단위로 넣는 것이 가장 좋다.
+    pub async fn push(&self, samples: &[i16]) -> Result<()> {
+        let frame = AudioFrame {
+            data: samples.into(),
+            sample_rate: AUDIO_SAMPLE_RATE,
+            num_channels: AUDIO_CHANNELS,
+            samples_per_channel: samples.len() as u32,
+        };
+        self.source
+            .capture_frame(&frame)
+            .await
+            .map_err(|e| anyhow!("오디오 프레임 넣기 실패: {e:?}"))
+    }
+}
+
+/// 상대 소리를 받는 출구 ([`AudioMode::Synthetic`] 전용).
+pub struct RemoteAudio {
+    stream: NativeAudioStream,
+}
+
+impl std::fmt::Debug for RemoteAudio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RemoteAudio")
+    }
+}
+
+impl RemoteAudio {
+    /// 다음 10ms 프레임(48kHz 모노). 트랙이 끝나면 `None`.
+    pub async fn next_frame(&mut self) -> Option<Vec<i16>> {
+        self.stream.next().await.map(|f| f.data.to_vec())
+    }
+}
+
+/// 진행 중인 통화를 조종하는 손잡이.
+pub struct CallHandle {
+    commands: mpsc::UnboundedSender<Command>,
+    local_audio: Option<LocalAudio>,
+    task: JoinHandle<()>,
+}
+
+enum Command {
+    SendText(String),
+    HangUp,
+}
+
+impl CallHandle {
+    /// 데이터 채널로 채팅 메시지를 보낸다.
+    pub fn send_text(&self, text: impl Into<String>) -> Result<()> {
+        self.commands
+            .send(Command::SendText(text.into()))
+            .map_err(|_| anyhow!("통화가 이미 끝남"))
+    }
+
+    /// 코드로 소리를 넣는 입구 ([`AudioMode::Synthetic`]일 때만 있음).
+    pub fn local_audio(&self) -> Option<LocalAudio> {
+        self.local_audio.clone()
+    }
+
+    /// 상대에게 종료를 알리고 통화를 끝낸다.
+    pub async fn hang_up(self) {
+        let _ = self.commands.send(Command::HangUp);
+        let _ = self.task.await;
+    }
+}
+
+/// 내 컴퓨터의 오디오 장치 이름들.
+#[derive(Debug, Clone, Default)]
+pub struct AudioDevices {
+    pub microphones: Vec<String>,
+    pub speakers: Vec<String>,
+}
+
+/// 마이크와 스피커 목록을 읽는다.
+pub fn list_audio_devices() -> Result<AudioDevices> {
+    let factory = PeerConnectionFactory::default();
+    if !factory.acquire_platform_adm() {
+        bail!("오디오 장치를 열 수 없음");
+    }
+    let count = |n: i16| u16::try_from(n.max(0)).unwrap_or(0);
+    let devices = AudioDevices {
+        microphones: (0..count(factory.recording_devices()))
+            .map(|i| factory.recording_device_name(i))
+            .collect(),
+        speakers: (0..count(factory.playout_devices()))
+            .map(|i| factory.playout_device_name(i))
+            .collect(),
+    };
+    factory.release_platform_adm();
+    Ok(devices)
+}
+
+/// 시그널링 서버에 접속하고 통화 엔진을 시작한다.
+///
+/// 서버 접속이나 오디오 장치 준비가 실패하면 바로 오류를 돌려준다. 그 뒤의 일은 이벤트로 알린다.
+pub async fn start_call(
+    identity: Arc<Identity>,
+    friends: Friends,
+    config: CallConfig,
+) -> Result<(CallHandle, mpsc::UnboundedReceiver<CallEvent>)> {
+    let factory = PeerConnectionFactory::default();
+    let (audio, local_audio) = match &config.audio {
+        AudioMode::Device { mic, speaker } => {
+            if !factory.acquire_platform_adm() {
+                bail!("오디오 장치를 열 수 없음 (마이크나 스피커가 연결되어 있는지 확인)");
+            }
+            factory.set_adm_recording_enabled(true);
+            factory.set_adm_playout_enabled(true);
+            if let Some(i) = mic {
+                if !factory.set_recording_device(*i) {
+                    factory.release_platform_adm();
+                    bail!("마이크 {i}번을 쓸 수 없음 (`jojal devices`로 번호 확인)");
+                }
+            }
+            if let Some(i) = speaker {
+                if !factory.set_playout_device(*i) {
+                    factory.release_platform_adm();
+                    bail!("스피커 {i}번을 쓸 수 없음 (`jojal devices`로 번호 확인)");
+                }
+            }
+            (EngineAudio::Device, None)
+        }
+        AudioMode::Synthetic => {
+            let options = AudioSourceOptions {
+                echo_cancellation: false,
+                noise_suppression: false,
+                auto_gain_control: false,
+            };
+            let source = NativeAudioSource::new(options, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, 100);
+            (
+                EngineAudio::Synthetic(source.clone()),
+                Some(LocalAudio { source }),
+            )
+        }
+    };
+
+    let joined =
+        match SignalingClient::connect(&config.server_url, &config.room, identity.clone()).await {
+            Ok(j) => j,
+            Err(e) => {
+                if matches!(audio, EngineAudio::Device) {
+                    factory.release_platform_adm();
+                }
+                return Err(e);
+            }
+        };
+
+    let mut rtc_config = RtcConfiguration::default();
+    rtc_config.ice_servers = config
+        .ice_servers
+        .iter()
+        .map(|s| IceServer {
+            urls: s.urls.clone(),
+            username: s.username.clone(),
+            password: s.password.clone(),
+        })
+        .collect();
+
+    let (events_tx, events_rx) = mpsc::unbounded_channel();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+    let (pc_tx, pc_rx) = mpsc::unbounded_channel();
+    let engine = Engine {
+        factory,
+        rtc_config,
+        audio,
+        me: identity.public_key(),
+        signaling: joined.client,
+        friends,
+        present: HashSet::new(),
+        current: None,
+        pending: VecDeque::new(),
+        generation: 0,
+        retry: None,
+        pc_tx,
+        events: events_tx,
+    };
+    let task = tokio::spawn(engine.run(joined.peers, joined.events, cmd_rx, pc_rx));
+    Ok((
+        CallHandle {
+            commands: cmd_tx,
+            local_audio,
+            task,
+        },
+        events_rx,
+    ))
+}
+
+enum EngineAudio {
+    Device,
+    Synthetic(NativeAudioSource),
+}
+
+/// libwebrtc 콜백에서 엔진으로 넘어오는 일. 콜백은 다른 스레드에서 불리므로 채널로 넘긴다.
+enum PcEvent {
+    Candidate {
+        mid: String,
+        mline_index: i32,
+        candidate: String,
+    },
+    State(PeerConnectionState),
+    DataChannel(DataChannel),
+    DataChannelOpen,
+    Message(Vec<u8>),
+    Track(MediaStreamTrack),
+}
+
+/// 원격 SDP보다 먼저 온 ICE 후보.
+struct PendingCandidate {
+    from: PublicKey,
+    session: String,
+    mid: String,
+    mline_index: i32,
+    candidate: String,
+}
+
+/// 친구 한 명과의 연결 하나.
+struct Session {
+    generation: u64,
+    peer: PublicKey,
+    pc: PeerConnection,
+    offerer: bool,
+    /// 원격 SDP를 받은 상대 세션 (받기 전에는 None)
+    remote_session: Option<String>,
+    data_channel: Option<DataChannel>,
+    started: Instant,
+    connected: bool,
+}
+
+struct Engine {
+    factory: PeerConnectionFactory,
+    rtc_config: RtcConfiguration,
+    audio: EngineAudio,
+    me: PublicKey,
+    signaling: SignalingClient,
+    friends: Friends,
+    /// 지금 방에 있는 피어들
+    present: HashSet<PublicKey>,
+    current: Option<Session>,
+    pending: VecDeque<PendingCandidate>,
+    generation: u64,
+    retry: Option<(Instant, PublicKey)>,
+    pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
+    events: mpsc::UnboundedSender<CallEvent>,
+}
+
+impl Engine {
+    async fn run(
+        mut self,
+        peers: Vec<PublicKey>,
+        mut signals: mpsc::UnboundedReceiver<SignalingEvent>,
+        mut commands: mpsc::UnboundedReceiver<Command>,
+        mut pc_events: mpsc::UnboundedReceiver<(u64, PcEvent)>,
+    ) {
+        self.emit(CallEvent::Joined {
+            others_in_room: peers.len(),
+        });
+        for peer in peers {
+            self.on_peer_present(peer).await;
+        }
+        if !self.present.iter().any(|p| self.friends.contains(p)) {
+            self.emit(CallEvent::WaitingForFriend);
+        }
+
+        loop {
+            let retry_sleep: Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+                match self.retry {
+                    Some((at, _)) => Box::pin(tokio::time::sleep_until(at.into())),
+                    None => Box::pin(std::future::pending()),
+                };
+            tokio::select! {
+                ev = signals.recv() => {
+                    match ev {
+                        Some(SignalingEvent::Disconnected(reason)) => {
+                            self.teardown();
+                            self.emit(CallEvent::Stopped { reason });
+                            break;
+                        }
+                        Some(ev) => self.on_signaling(ev).await,
+                        None => {
+                            self.teardown();
+                            self.emit(CallEvent::Stopped { reason: "시그널링 연결이 끊김".into() });
+                            break;
+                        }
+                    }
+                }
+                cmd = commands.recv() => {
+                    match cmd {
+                        Some(Command::SendText(text)) => self.send_text(&text),
+                        Some(Command::HangUp) | None => {
+                            if let Some(s) = &self.current {
+                                let _ = self.signaling.send(s.peer, SignalBody::Bye);
+                                // Bye가 서버로 나갈 시간을 잠깐 준다.
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                            self.teardown();
+                            break;
+                        }
+                    }
+                }
+                Some((generation, ev)) = pc_events.recv() => {
+                    if self.current.as_ref().map(|s| s.generation) == Some(generation) {
+                        self.on_pc_event(ev).await;
+                    }
+                }
+                _ = retry_sleep => {
+                    let (_, peer) = self.retry.take().expect("retry가 있을 때만 깨어남");
+                    if self.current.is_none() && self.present.contains(&peer) {
+                        self.connect_to(peer).await;
+                    }
+                }
+            }
+        }
+        if matches!(self.audio, EngineAudio::Device) {
+            self.factory.release_platform_adm();
+        }
+    }
+
+    fn emit(&self, event: CallEvent) {
+        let _ = self.events.send(event);
+    }
+
+    fn name(&self, key: &PublicKey) -> String {
+        self.friends.display_name(key)
+    }
+
+    /// 내가 제안(offer)을 보내는 쪽인지. 공개키가 작은 쪽이 보낸다.
+    fn i_offer_to(&self, peer: &PublicKey) -> bool {
+        self.me < *peer
+    }
+
+    async fn on_peer_present(&mut self, peer: PublicKey) {
+        if peer == self.me {
+            return;
+        }
+        self.present.insert(peer);
+        if !self.friends.contains(&peer) {
+            self.emit(CallEvent::StrangerIgnored { key: peer });
+            return;
+        }
+        if self.current.is_some() {
+            // 1단계는 1:1이라 이미 통화 중이면 다른 친구는 연결하지 않는다.
+            self.emit(CallEvent::Warning(format!(
+                "{} 님이 방에 들어왔지만 이미 통화 중이라 연결하지 않음 (그룹 통화는 4단계)",
+                self.name(&peer)
+            )));
+            return;
+        }
+        self.emit(CallEvent::Connecting {
+            name: self.name(&peer),
+        });
+        if self.i_offer_to(&peer) {
+            self.connect_to(peer).await;
+        }
+        // 아니면 상대의 제안을 기다린다.
+    }
+
+    async fn connect_to(&mut self, peer: PublicKey) {
+        if let Err(e) = self.start_offer(peer).await {
+            self.teardown();
+            self.emit(CallEvent::Warning(format!("연결 시작 실패: {e:#}")));
+            self.retry = Some((Instant::now() + RETRY_DELAY, peer));
+        }
+    }
+
+    async fn on_signaling(&mut self, ev: SignalingEvent) {
+        match ev {
+            SignalingEvent::PeerJoined(peer) => self.on_peer_present(peer).await,
+            SignalingEvent::PeerLeft(peer) => {
+                self.present.remove(&peer);
+                if self.current.as_ref().map(|s| s.peer) == Some(peer) {
+                    self.teardown();
+                    self.emit(CallEvent::PeerLeft {
+                        name: self.name(&peer),
+                    });
+                    self.emit(CallEvent::WaitingForFriend);
+                }
+            }
+            SignalingEvent::Signal {
+                from,
+                session,
+                body,
+            } => {
+                if !self.friends.contains(&from) {
+                    log::warn!("친구가 아닌 {} 의 시그널을 무시함", from.short());
+                    return;
+                }
+                if let Err(e) = self.on_signal(from, session, body).await {
+                    self.emit(CallEvent::Warning(format!(
+                        "{} 님과 연결 정보 교환 실패: {e:#}",
+                        self.name(&from)
+                    )));
+                }
+            }
+            SignalingEvent::ServerError { code, message } => {
+                log::debug!("서버 오류 {code:?}: {message}");
+            }
+            SignalingEvent::Disconnected(_) => unreachable!("run()에서 처리함"),
+        }
+    }
+
+    async fn on_signal(
+        &mut self,
+        from: PublicKey,
+        session: String,
+        body: SignalBody,
+    ) -> Result<()> {
+        match body {
+            SignalBody::Offer { sdp } => {
+                if self.i_offer_to(&from) {
+                    bail!("내가 제안하는 쪽인데 상대가 제안을 보냄 (버전이 다를 수 있음)");
+                }
+                match &self.current {
+                    Some(s) if s.peer != from => {
+                        bail!("이미 다른 친구와 통화 중");
+                    }
+                    // 같은 친구의 새 제안: 상대가 다시 시작했거나 재연결하는 것이므로 새로 만든다.
+                    Some(_) => self.teardown(),
+                    None => {}
+                }
+                self.retry = None;
+                self.emit(CallEvent::Connecting {
+                    name: self.name(&from),
+                });
+                let pc = self.new_session(from, false)?;
+                let offer = SessionDescription::parse(&sdp, SdpType::Offer)
+                    .map_err(|e| anyhow!("제안 SDP 해석 실패: {e:?}"))?;
+                pc.set_remote_description(offer)
+                    .await
+                    .map_err(|e| anyhow!("원격 SDP 설정 실패: {e:?}"))?;
+                self.set_remote_session(&session);
+                self.add_audio_track(&pc)?;
+                let answer = pc
+                    .create_answer(Default::default())
+                    .await
+                    .map_err(|e| anyhow!("응답 만들기 실패: {e:?}"))?;
+                pc.set_local_description(answer.clone())
+                    .await
+                    .map_err(|e| anyhow!("내 SDP 설정 실패: {e:?}"))?;
+                self.signaling.send(
+                    from,
+                    SignalBody::Answer {
+                        sdp: answer.to_string(),
+                    },
+                )?;
+                self.flush_pending().await;
+            }
+            SignalBody::Answer { sdp } => {
+                let Some(s) = &self.current else {
+                    return Ok(());
+                };
+                if s.peer != from || !s.offerer || s.remote_session.is_some() {
+                    return Ok(());
+                }
+                let pc = s.pc.clone();
+                let answer = SessionDescription::parse(&sdp, SdpType::Answer)
+                    .map_err(|e| anyhow!("응답 SDP 해석 실패: {e:?}"))?;
+                pc.set_remote_description(answer)
+                    .await
+                    .map_err(|e| anyhow!("원격 SDP 설정 실패: {e:?}"))?;
+                self.set_remote_session(&session);
+                self.flush_pending().await;
+            }
+            SignalBody::Candidate {
+                mid,
+                mline_index,
+                candidate,
+            } => {
+                let ready = self
+                    .current
+                    .as_ref()
+                    .filter(|s| s.peer == from && s.remote_session.as_deref() == Some(&session))
+                    .map(|s| s.pc.clone());
+                match ready {
+                    Some(pc) => add_candidate(&pc, &mid, mline_index, &candidate).await,
+                    None => {
+                        if self.pending.len() >= MAX_PENDING_CANDIDATES {
+                            self.pending.pop_front();
+                        }
+                        self.pending.push_back(PendingCandidate {
+                            from,
+                            session,
+                            mid,
+                            mline_index,
+                            candidate,
+                        });
+                    }
+                }
+            }
+            SignalBody::Bye => {
+                if self.current.as_ref().map(|s| s.peer) == Some(from) {
+                    self.teardown();
+                    self.emit(CallEvent::PeerLeft {
+                        name: self.name(&from),
+                    });
+                    self.emit(CallEvent::WaitingForFriend);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn set_remote_session(&mut self, session: &str) {
+        if let Some(s) = &mut self.current {
+            s.remote_session = Some(session.to_owned());
+        }
+    }
+
+    /// 원격 SDP를 받은 뒤, 미리 와 있던 같은 세션의 후보를 반영한다.
+    async fn flush_pending(&mut self) {
+        let Some(s) = &self.current else { return };
+        let (peer, pc) = (s.peer, s.pc.clone());
+        let Some(session) = s.remote_session.clone() else {
+            return;
+        };
+        let mut keep = VecDeque::new();
+        let mut apply = Vec::new();
+        for c in self.pending.drain(..) {
+            if c.from == peer && c.session == session {
+                apply.push(c);
+            } else if c.from != peer {
+                keep.push_back(c);
+            }
+        }
+        self.pending = keep;
+        for c in apply {
+            add_candidate(&pc, &c.mid, c.mline_index, &c.candidate).await;
+        }
+    }
+
+    /// 내 소리 트랙을 연결에 붙인다.
+    ///
+    /// 제안하는 쪽은 제안을 만들기 전에, 응답하는 쪽은 원격 제안을 넣은 뒤에 붙인다.
+    /// 그래야 응답하는 쪽이 제안의 오디오 자리를 그대로 써서 주고받기(sendrecv)가 된다.
+    fn add_audio_track(&self, pc: &PeerConnection) -> Result<()> {
+        let track = match &self.audio {
+            EngineAudio::Device => self.factory.create_device_audio_track("jojal-mic"),
+            EngineAudio::Synthetic(source) => self
+                .factory
+                .create_audio_track("jojal-audio", source.clone()),
+        };
+        pc.add_track(MediaStreamTrack::Audio(track), &["jojal"])
+            .map(|_| ())
+            .map_err(|e| anyhow!("오디오 트랙 추가 실패: {e:?}"))
+    }
+
+    /// 피어 연결을 만들고 콜백을 붙인다.
+    fn new_session(&mut self, peer: PublicKey, offerer: bool) -> Result<PeerConnection> {
+        self.generation += 1;
+        let generation = self.generation;
+        let pc = self
+            .factory
+            .create_peer_connection(self.rtc_config.clone())
+            .map_err(|e| anyhow!("피어 연결 만들기 실패: {e:?}"))?;
+
+        let tx = self.pc_tx.clone();
+        pc.on_ice_candidate(Some(Box::new(move |c: IceCandidate| {
+            let _ = tx.send((
+                generation,
+                PcEvent::Candidate {
+                    mid: c.sdp_mid(),
+                    mline_index: c.sdp_mline_index(),
+                    candidate: c.candidate(),
+                },
+            ));
+        })));
+        let tx = self.pc_tx.clone();
+        pc.on_connection_state_change(Some(Box::new(move |state| {
+            let _ = tx.send((generation, PcEvent::State(state)));
+        })));
+        let tx = self.pc_tx.clone();
+        pc.on_data_channel(Some(Box::new(move |dc| {
+            let _ = tx.send((generation, PcEvent::DataChannel(dc)));
+        })));
+        let tx = self.pc_tx.clone();
+        pc.on_track(Some(Box::new(move |ev| {
+            let _ = tx.send((generation, PcEvent::Track(ev.track)));
+        })));
+
+        self.current = Some(Session {
+            generation,
+            peer,
+            pc: pc.clone(),
+            offerer,
+            remote_session: None,
+            data_channel: None,
+            started: Instant::now(),
+            connected: false,
+        });
+        Ok(pc)
+    }
+
+    async fn start_offer(&mut self, peer: PublicKey) -> Result<()> {
+        let pc = self.new_session(peer, true)?;
+        self.add_audio_track(&pc)?;
+        let dc = pc
+            .create_data_channel("jojal", DataChannelInit::default())
+            .map_err(|e| anyhow!("데이터 채널 만들기 실패: {e:?}"))?;
+        self.attach_data_channel(dc);
+        let offer = pc
+            .create_offer(OfferOptions {
+                // 기본값(Some(false))이면 "보내기만" 제안이 되어 상대 소리를 받지 못한다.
+                offer_to_receive_audio: None,
+                offer_to_receive_video: None,
+                ..OfferOptions::default()
+            })
+            .await
+            .map_err(|e| anyhow!("제안 만들기 실패: {e:?}"))?;
+        pc.set_local_description(offer.clone())
+            .await
+            .map_err(|e| anyhow!("내 SDP 설정 실패: {e:?}"))?;
+        self.signaling
+            .send(
+                peer,
+                SignalBody::Offer {
+                    sdp: offer.to_string(),
+                },
+            )
+            .context("제안 보내기 실패")
+    }
+
+    fn attach_data_channel(&mut self, dc: DataChannel) {
+        let Some(s) = &mut self.current else { return };
+        let generation = s.generation;
+        let tx = self.pc_tx.clone();
+        dc.on_state_change(Some(Box::new(move |state| {
+            if state == DataChannelState::Open {
+                let _ = tx.send((generation, PcEvent::DataChannelOpen));
+            }
+        })));
+        let tx = self.pc_tx.clone();
+        dc.on_message(Some(Box::new(move |buf| {
+            let _ = tx.send((generation, PcEvent::Message(buf.data.to_vec())));
+        })));
+        // 콜백을 붙이기 전에 이미 열렸을 수도 있다.
+        if dc.state() == DataChannelState::Open {
+            let _ = self.pc_tx.send((generation, PcEvent::DataChannelOpen));
+        }
+        s.data_channel = Some(dc);
+    }
+
+    async fn on_pc_event(&mut self, ev: PcEvent) {
+        let Some(s) = &self.current else { return };
+        let peer = s.peer;
+        match ev {
+            PcEvent::Candidate {
+                mid,
+                mline_index,
+                candidate,
+            } => {
+                let body = SignalBody::Candidate {
+                    mid,
+                    mline_index,
+                    candidate,
+                };
+                if let Err(e) = self.signaling.send(peer, body) {
+                    log::warn!("ICE 후보 보내기 실패: {e}");
+                }
+            }
+            PcEvent::State(state) => {
+                log::debug!("연결 상태: {state:?}");
+                match state {
+                    PeerConnectionState::Connected => {
+                        let elapsed = s.started.elapsed();
+                        if let Some(s) = &mut self.current {
+                            s.connected = true;
+                        }
+                        self.emit(CallEvent::Connected {
+                            name: self.name(&peer),
+                            elapsed,
+                        });
+                    }
+                    PeerConnectionState::Failed => {
+                        let was_connected = s.connected;
+                        self.teardown();
+                        self.emit(CallEvent::ConnectionLost {
+                            name: self.name(&peer),
+                            reason: if was_connected {
+                                "연결이 끊김".into()
+                            } else {
+                                "직접 연결 실패 (공유기 사이 구멍 뚫기 실패일 수 있음. STUN/TURN 서버 필요)".into()
+                            },
+                        });
+                        if self.present.contains(&peer) && self.i_offer_to(&peer) {
+                            self.retry = Some((Instant::now() + RETRY_DELAY, peer));
+                        } else {
+                            self.emit(CallEvent::WaitingForFriend);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            PcEvent::DataChannel(dc) => {
+                if !s.offerer && dc.label() == "jojal" {
+                    self.attach_data_channel(dc);
+                }
+            }
+            PcEvent::DataChannelOpen => self.emit(CallEvent::ChatReady {
+                name: self.name(&peer),
+            }),
+            PcEvent::Message(data) => {
+                if data.len() > MAX_CHAT_BYTES {
+                    log::warn!("너무 긴 채팅 메시지를 버림 ({} 바이트)", data.len());
+                    return;
+                }
+                self.emit(CallEvent::Chat {
+                    name: self.name(&peer),
+                    text: String::from_utf8_lossy(&data).into_owned(),
+                });
+            }
+            PcEvent::Track(track) => {
+                if let (EngineAudio::Synthetic(_), MediaStreamTrack::Audio(audio)) =
+                    (&self.audio, track)
+                {
+                    let stream = NativeAudioStream::new(
+                        audio,
+                        AUDIO_SAMPLE_RATE as i32,
+                        AUDIO_CHANNELS as i32,
+                    );
+                    self.emit(CallEvent::RemoteAudio(RemoteAudio { stream }));
+                }
+                // 장치 모드에서는 libwebrtc가 받은 소리를 바로 스피커로 내보낸다.
+            }
+        }
+    }
+
+    fn send_text(&self, text: &str) {
+        let Some(dc) = self.current.as_ref().and_then(|s| s.data_channel.as_ref()) else {
+            self.emit(CallEvent::Warning("아직 연결되지 않아 보낼 수 없음".into()));
+            return;
+        };
+        if text.len() > MAX_CHAT_BYTES {
+            self.emit(CallEvent::Warning(format!(
+                "메시지가 너무 김 (최대 {MAX_CHAT_BYTES} 바이트)"
+            )));
+            return;
+        }
+        if let Err(e) = dc.send(text.as_bytes(), false) {
+            self.emit(CallEvent::Warning(format!("메시지 보내기 실패: {e:?}")));
+        }
+    }
+
+    /// 현재 연결을 닫는다. 이후 그 연결의 콜백은 세대 번호가 달라 무시된다.
+    fn teardown(&mut self) {
+        if let Some(s) = self.current.take() {
+            if let Some(dc) = &s.data_channel {
+                dc.close();
+            }
+            s.pc.close();
+        }
+    }
+}
+
+async fn add_candidate(pc: &PeerConnection, mid: &str, mline_index: i32, candidate: &str) {
+    match IceCandidate::parse(mid, mline_index, candidate) {
+        Ok(c) => {
+            if let Err(e) = pc.add_ice_candidate(c).await {
+                log::debug!("ICE 후보 추가 실패: {e:?}");
+            }
+        }
+        Err(e) => log::debug!("ICE 후보 해석 실패: {e:?}"),
+    }
+}

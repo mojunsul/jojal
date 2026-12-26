@@ -1,0 +1,217 @@
+//! 내 신원 키와 친구 목록을 디스크에 저장하고 읽는다.
+//!
+//! 기본 위치는 운영체제의 앱 설정 폴더다.
+//! - macOS: `~/Library/Application Support/jojal`
+//! - Windows: `%APPDATA%\jojal\config`
+//! - Linux: `~/.config/jojal`
+//!
+//! 한 컴퓨터에서 여러 신원을 시험할 때는 `JOJAL_HOME` 환경 변수나 CLI의 `--home`으로 바꾼다.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use jojal_protocol::{Identity, PublicKey};
+use serde::{Deserialize, Serialize};
+
+const IDENTITY_FILE: &str = "identity.key";
+const FRIENDS_FILE: &str = "friends.json";
+
+/// 친구 한 명.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Friend {
+    /// 내가 붙인 이름
+    pub name: String,
+    /// 친구 기기의 공개키
+    pub key: PublicKey,
+}
+
+/// 친구 목록. 여기 있는 공개키하고만 통화를 연결한다.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Friends {
+    pub friends: Vec<Friend>,
+}
+
+impl Friends {
+    /// 공개키로 친구를 찾는다.
+    pub fn get(&self, key: &PublicKey) -> Option<&Friend> {
+        self.friends.iter().find(|f| &f.key == key)
+    }
+
+    /// 친구인지 본다.
+    pub fn contains(&self, key: &PublicKey) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// 화면에 보여줄 이름. 친구가 아니면 공개키 앞부분.
+    pub fn display_name(&self, key: &PublicKey) -> String {
+        self.get(key)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| format!("모르는 키 {}", key.short()))
+    }
+
+    /// 친구를 추가한다. 같은 이름이나 같은 키가 있으면 실패한다.
+    pub fn add(&mut self, name: &str, key: PublicKey) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("이름이 비어 있음");
+        }
+        if let Some(f) = self.get(&key) {
+            bail!("이 키는 이미 '{}'(으)로 등록되어 있음", f.name);
+        }
+        if self.friends.iter().any(|f| f.name == name) {
+            bail!("'{name}' 이름의 친구가 이미 있음");
+        }
+        self.friends.push(Friend {
+            name: name.to_owned(),
+            key,
+        });
+        Ok(())
+    }
+
+    /// 이름으로 친구를 지운다. 지웠으면 true.
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.friends.len();
+        self.friends.retain(|f| f.name != name);
+        before != self.friends.len()
+    }
+}
+
+/// 신원 키와 친구 목록이 들어 있는 폴더.
+#[derive(Debug, Clone)]
+pub struct Profile {
+    dir: PathBuf,
+}
+
+impl Profile {
+    /// 기본 폴더(`JOJAL_HOME` 또는 운영체제 설정 폴더)를 쓴다.
+    pub fn default_location() -> Result<Self> {
+        if let Some(home) = std::env::var_os("JOJAL_HOME") {
+            return Ok(Self::at(PathBuf::from(home)));
+        }
+        let dirs = directories::ProjectDirs::from("", "", "jojal")
+            .context("설정 폴더 위치를 찾을 수 없음")?;
+        Ok(Self::at(dirs.config_dir().to_path_buf()))
+    }
+
+    /// 지정한 폴더를 쓴다.
+    pub fn at(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    /// 폴더 경로.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// 저장된 신원을 읽고, 없으면 새로 만들어 저장한다. 새로 만들었으면 두 번째 값이 true.
+    pub fn load_or_create_identity(&self) -> Result<(Identity, bool)> {
+        let path = self.dir.join(IDENTITY_FILE);
+        if path.exists() {
+            let text = fs::read_to_string(&path)
+                .with_context(|| format!("{} 읽기 실패", path.display()))?;
+            let id = Identity::from_secret_string(&text)
+                .with_context(|| format!("{} 의 키 형식이 올바르지 않음", path.display()))?;
+            return Ok((id, false));
+        }
+        let id = Identity::generate()?;
+        fs::create_dir_all(&self.dir)
+            .with_context(|| format!("{} 폴더 만들기 실패", self.dir.display()))?;
+        write_private(&path, &(id.to_secret_string() + "\n"))?;
+        Ok((id, true))
+    }
+
+    /// 친구 목록을 읽는다. 파일이 없으면 빈 목록.
+    pub fn load_friends(&self) -> Result<Friends> {
+        let path = self.dir.join(FRIENDS_FILE);
+        if !path.exists() {
+            return Ok(Friends::default());
+        }
+        let text =
+            fs::read_to_string(&path).with_context(|| format!("{} 읽기 실패", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("{} 형식 오류", path.display()))
+    }
+
+    /// 친구 목록을 저장한다.
+    pub fn save_friends(&self, friends: &Friends) -> Result<()> {
+        fs::create_dir_all(&self.dir)
+            .with_context(|| format!("{} 폴더 만들기 실패", self.dir.display()))?;
+        let path = self.dir.join(FRIENDS_FILE);
+        let text = serde_json::to_string_pretty(friends)? + "\n";
+        fs::write(&path, text).with_context(|| format!("{} 쓰기 실패", path.display()))
+    }
+}
+
+/// 나만 읽을 수 있게 파일을 쓴다 (유닉스 계열은 권한 600).
+fn write_private(path: &Path, contents: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("{} 만들기 실패", path.display()))?;
+        f.write_all(contents.as_bytes())?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows는 사용자 폴더(%APPDATA%)의 기본 권한이 이미 본인 전용이다.
+        fs::write(path, contents).with_context(|| format!("{} 만들기 실패", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_is_created_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::at(dir.path());
+        let (a, created) = profile.load_or_create_identity().unwrap();
+        assert!(created);
+        let (b, created) = profile.load_or_create_identity().unwrap();
+        assert!(!created);
+        assert_eq!(a.public_key(), b.public_key());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::at(dir.path());
+        profile.load_or_create_identity().unwrap();
+        let mode = fs::metadata(dir.path().join(IDENTITY_FILE))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn friends_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::at(dir.path());
+        assert!(profile.load_friends().unwrap().friends.is_empty());
+
+        let key = Identity::generate().unwrap().public_key();
+        let mut friends = Friends::default();
+        friends.add("민수", key).unwrap();
+        assert!(friends
+            .add("민수", Identity::generate().unwrap().public_key())
+            .is_err());
+        assert!(friends.add("다른이름", key).is_err());
+        profile.save_friends(&friends).unwrap();
+
+        let loaded = profile.load_friends().unwrap();
+        assert_eq!(loaded, friends);
+        assert_eq!(loaded.display_name(&key), "민수");
+        assert!(friends.remove("민수"));
+        assert!(!friends.contains(&key));
+    }
+}

@@ -2,9 +2,22 @@
 //!
 //! 캡처, 압축, 암호화, 전송 같은 무거운 일은 모두 이 크레이트가 맡고,
 //! CLI와 UI는 이 크레이트를 불러 쓰기만 한다.
+//!
+//! - [`profile`]: 내 신원 키와 친구 목록 저장
+//! - [`signaling`]: 시그널링 서버 클라이언트 (서명된 시그널 주고받기)
+//! - [`call`]: 1:1 음성 통화 엔진 (libwebrtc)
+//! - [`audio`]: 시험음 등 소리 도우미
+
+pub mod audio;
+pub mod call;
+pub mod profile;
+pub mod signaling;
+
+pub use jojal_protocol as protocol;
+pub use jojal_protocol::{Identity, PublicKey};
 
 /// 한 통화에 들어올 수 있는 최대 인원.
-pub const MAX_PARTICIPANTS: usize = 8;
+pub const MAX_PARTICIPANTS: usize = jojal_protocol::MAX_ROOM_PEERS;
 
 /// 이 빌드의 버전 문자열.
 pub fn version() -> &'static str {

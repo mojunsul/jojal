@@ -1,0 +1,7 @@
+# 미리 빌드된 libwebrtc는 Windows에서 C 런타임을 정적으로(/MT) 링크한다.
+# Rust 쪽도 같은 방식으로 맞추지 않으면 LNK2038(RuntimeLibrary 불일치)로 링크가 실패한다.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
