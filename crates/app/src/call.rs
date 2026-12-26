@@ -78,6 +78,7 @@ async fn run(
                             handle.hang_up().await;
                         }
                         remote_sharing = false;
+                        remote.clear();
                         ui(&window, |w| {
                             reset_share(w);
                             reset_peer(w);
@@ -127,16 +128,19 @@ async fn run(
                 if !mine && !remote_sharing {
                     continue;
                 }
-                let stats = handle.stats().await.unwrap_or_default();
+                let peers = handle.stats().await.unwrap_or_default();
                 let mut lines = Vec::new();
                 if mine {
-                    if let Some(l) = stats.send_line() {
-                        lines.push(format!("보내기 {l}"));
+                    for p in &peers {
+                        if let Some(l) = p.stats.send_line() {
+                            lines.push(format!("보내기 → {} {l}", p.name));
+                        }
                     }
                 }
-                if remote_sharing {
-                    if let Some(l) = stats.recv_line() {
-                        lines.push(format!("받기 {l}"));
+                if let Some(sharer) = remote.sharer() {
+                    let stats = peers.iter().find(|p| p.name == sharer);
+                    if let Some(l) = stats.and_then(|p| p.stats.recv_line()) {
+                        lines.push(format!("받기 ← {sharer} {l}"));
                     }
                 }
                 let text = lines.join("\n");
@@ -144,19 +148,34 @@ async fn run(
             }
             ev = event => {
                 match ev {
-                    Some(CallEvent::RemoteVideo(video)) => {
-                        tokio::spawn(show_remote(video, remote.clone()));
+                    Some(CallEvent::RemoteVideo { name, video }) => {
+                        tokio::spawn(show_remote(name, video, remote.clone()));
                     }
                     Some(ev) => {
                         let stopped = matches!(ev, CallEvent::Stopped { .. });
                         match &ev {
-                            CallEvent::RemoteShare { sharing, .. } => remote_sharing = *sharing,
-                            CallEvent::PeerLeft { .. }
-                            | CallEvent::ConnectionLost { .. }
-                            | CallEvent::Stopped { .. } => remote_sharing = false,
+                            CallEvent::RemoteShare { name, sharing } => {
+                                remote.set_sharing(name, *sharing);
+                                remote_sharing = remote.sharer().is_some();
+                            }
+                            CallEvent::PeerLeft { name } | CallEvent::ConnectionLost { name, .. } => {
+                                remote.set_sharing(name, false);
+                                remote_sharing = remote.sharer().is_some();
+                            }
+                            CallEvent::Stopped { .. } => {
+                                remote.clear();
+                                remote_sharing = false;
+                            }
                             _ => {}
                         }
                         show_event(&window, ev);
+                        let showing = remote_sharing;
+                        ui(&window, move |w| {
+                            w.set_remote_sharing(showing);
+                            if !showing && !w.get_sharing() {
+                                w.set_share_stats("".into());
+                            }
+                        });
                         if stopped {
                             call = None;
                         }
@@ -270,14 +289,10 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         }
         CallEvent::ChatReady { .. } => ui(window, |w| w.set_chat_ready(true)),
         CallEvent::Chat { name, text } => ui(window, move |w| push_chat(w, &name, &text, false)),
-        CallEvent::RemoteAudio(_) => {}
+        CallEvent::RemoteAudio { .. } => {}
         // 받은 화면은 통화 조종 태스크가 따로 그린다.
-        CallEvent::RemoteVideo(_) => {}
+        CallEvent::RemoteVideo { .. } => {}
         CallEvent::RemoteShare { name, sharing } => ui(window, move |w| {
-            w.set_remote_sharing(sharing);
-            if !sharing {
-                w.set_share_stats("".into());
-            }
             w.set_status_text(
                 if sharing {
                     format!("{name} 님이 화면을 공유하고 있어요")
@@ -309,14 +324,12 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
             );
         }),
         CallEvent::PeerLeft { name } => ui(window, move |w| {
-            w.set_remote_sharing(false);
             w.set_peer_state("나갔어요".into());
             w.set_peer_connected(false);
             w.set_chat_ready(false);
             w.set_status_text(format!("{name} 님이 나갔어요").into());
         }),
         CallEvent::ConnectionLost { name, reason } => ui(window, move |w| {
-            w.set_remote_sharing(false);
             w.set_peer_connected(false);
             w.set_chat_ready(false);
             w.set_peer_state("연결 끊김".into());

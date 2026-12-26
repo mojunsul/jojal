@@ -138,10 +138,14 @@ fn refresh(weak: Weak<AppWindow>, rt: &tokio::runtime::Handle) {
 }
 
 /// 상대 화면을 그릴 자리 (한 칸). UI가 바쁘면 오래된 프레임은 버린다.
+///
+/// 그룹 통화에서 여러 명이 공유하면 가장 나중에 공유를 시작한 사람의 화면을 보여 준다.
 pub struct RemoteSlot {
     pending: Mutex<Option<SharedPixelBuffer<Rgba8Pixel>>>,
     scheduled: AtomicBool,
     window: Weak<AppWindow>,
+    /// 공유 중인 친구들 (시작한 순서, 마지막이 화면에 나오는 사람)
+    sharers: Mutex<Vec<String>>,
 }
 
 impl RemoteSlot {
@@ -150,7 +154,33 @@ impl RemoteSlot {
             pending: Mutex::new(None),
             scheduled: AtomicBool::new(false),
             window,
+            sharers: Mutex::new(Vec::new()),
         })
+    }
+
+    /// 친구가 공유를 켜거나 껐다.
+    pub fn set_sharing(&self, name: &str, sharing: bool) {
+        let mut s = self.sharers.lock().unwrap_or_else(|e| e.into_inner());
+        s.retain(|n| n != name);
+        if sharing {
+            s.push(name.to_owned());
+        }
+    }
+
+    /// 지금 화면에 보여 줄 친구.
+    pub fn sharer(&self) -> Option<String> {
+        self.sharers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last()
+            .cloned()
+    }
+
+    pub fn clear(&self) {
+        self.sharers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     fn submit(self: &Arc<Self>, buffer: SharedPixelBuffer<Rgba8Pixel>) {
@@ -172,9 +202,13 @@ impl RemoteSlot {
     }
 }
 
-/// 상대 화면 프레임을 받아 RGBA로 바꿔 화면에 넣는다. 연결이 끝나면 끝난다.
-pub async fn show_remote(mut video: RemoteVideo, slot: Arc<RemoteSlot>) {
+/// 친구 화면 프레임을 받아 RGBA로 바꿔 화면에 넣는다. 그 친구가 지금 보여 줄 사람일 때만 넣는다.
+/// 연결이 끝나면 끝난다.
+pub async fn show_remote(name: String, mut video: RemoteVideo, slot: Arc<RemoteSlot>) {
     while let Some(frame) = video.next_frame().await {
+        if slot.sharer().as_deref() != Some(name.as_str()) {
+            continue;
+        }
         let (w, h) = (frame.buffer.width(), frame.buffer.height());
         if w == 0 || h == 0 {
             continue;

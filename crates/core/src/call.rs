@@ -1,19 +1,20 @@
-//! 1:1 통화 엔진.
+//! 통화 엔진 (1:1과 최대 8명 그룹 통화).
 //!
 //! 시그널링 서버로 친구를 찾고, libwebrtc로 직접(P2P) 연결해 음성, 화면 공유, 데이터 채널을 주고받는다.
+//! 그룹 통화는 방에 있는 친구 모두와 각각 직접 연결하는 메시(mesh)다. 8명이면 기기마다 연결 7개.
 //! 화면 공유가 어떻게 붙는지는 [`crate::share`]에 적어 두었다.
 //!
 //! 흐름:
 //! 1. 시그널링 서버의 방에 들어간다.
-//! 2. 방에 친구가 있으면(또는 들어오면) 연결을 시작한다. 공개키가 더 작은 쪽이 제안(offer)을
+//! 2. 방에 친구가 있으면(또는 들어오면) 친구마다 연결을 시작한다. 공개키가 더 작은 쪽이 제안(offer)을
 //!    보내고 다른 쪽이 응답(answer)한다. 둘 다 동시에 제안하는 충돌을 이렇게 피한다.
 //! 3. SDP와 ICE 후보는 신원 키로 서명되어 오가므로, 서버가 인증서 지문을 바꿔치기할 수 없다.
 //!    DTLS-SRTP 키는 두 기기 사이에서만 만들어진다.
-//! 4. 연결이 끊기면 정리하고 다시 기다린다. 상대가 다시 들어오면 새로 연결한다.
+//! 4. 한 친구와 연결이 끊기면 그 연결만 정리한다. 다시 들어오면 새로 연결한다.
 //!
 //! 친구 목록에 없는 공개키가 보낸 시그널은 모두 무시한다.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -129,11 +130,11 @@ pub enum CallEvent {
     ChatReady { name: String },
     /// 채팅 메시지를 받음
     Chat { name: String, text: String },
-    /// 상대 소리가 들어오기 시작함 ([`AudioMode::Synthetic`]일 때만)
-    RemoteAudio(RemoteAudio),
-    /// 상대 화면 공유 영상이 들어올 자리가 생김 (연결마다 한 번).
-    /// 상대가 공유를 켜야 프레임이 온다.
-    RemoteVideo(RemoteVideo),
+    /// 친구 소리가 들어오기 시작함 ([`AudioMode::Synthetic`]일 때만, 친구마다)
+    RemoteAudio { name: String, audio: RemoteAudio },
+    /// 친구 화면 공유 영상이 들어올 자리가 생김 (연결마다 한 번).
+    /// 친구가 공유를 켜야 프레임이 온다.
+    RemoteVideo { name: String, video: RemoteVideo },
     /// 상대가 화면 공유를 켜거나 끔
     RemoteShare { name: String, sharing: bool },
     /// 내 화면 공유의 첫 화면을 찍음
@@ -212,7 +213,7 @@ enum Command {
         reason: Option<String>,
     },
     /// 통계 읽기
-    Stats(oneshot::Sender<CallStats>),
+    Stats(oneshot::Sender<Vec<PeerStats>>),
     /// 캡처 스레드가 알린 일
     Capture(CaptureEvent),
     HangUp,
@@ -266,9 +267,9 @@ impl CallHandle {
         }
     }
 
-    /// 지금 연결의 화면 공유 숫자 (해상도, fps, 비트레이트, 인코더, 업로드 여유).
-    /// 연결이 없으면 빈 값을 돌려준다. 비트레이트는 지난번에 부른 뒤로의 평균이다.
-    pub async fn stats(&self) -> Result<CallStats> {
+    /// 친구별 화면 공유 숫자 (해상도, fps, 비트레이트, 인코더, 업로드 여유). 이름 순.
+    /// 연결이 없으면 빈 목록. 비트레이트는 지난번에 부른 뒤로의 평균이다.
+    pub async fn stats(&self) -> Result<Vec<PeerStats>> {
         let (tx, rx) = oneshot::channel();
         self.commands
             .send(Command::Stats(tx))
@@ -311,6 +312,13 @@ impl Drop for CallHandle {
         // 손잡이를 버리면 캡처 스레드도 멈춘다.
         self.share.stop();
     }
+}
+
+/// 친구 한 명과의 연결 통계.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PeerStats {
+    pub name: String,
+    pub stats: CallStats,
 }
 
 /// 내 컴퓨터의 오디오 장치 이름들.
@@ -462,17 +470,16 @@ pub async fn start_call(
         signaling: joined.client,
         friends,
         present: HashSet::new(),
-        current: None,
-        pending: VecDeque::new(),
+        sessions: HashMap::new(),
+        pending: HashMap::new(),
         generation: 0,
-        retry: None,
+        retry: HashMap::new(),
         muted: false,
         share: share.clone(),
         sharing: false,
         share_fps: crate::capture::DEFAULT_FPS,
         share_settings: config.share.clone(),
         encoders: encoders.clone(),
-        stats_history: StatsHistory::default(),
         tone_task,
         pc_tx,
         events: events_tx,
@@ -521,14 +528,13 @@ enum PcEvent {
 
 /// 원격 SDP보다 먼저 온 ICE 후보.
 struct PendingCandidate {
-    from: PublicKey,
     session: String,
     mid: String,
     mline_index: i32,
     candidate: String,
 }
 
-/// 친구 한 명과의 연결 하나.
+/// 친구 한 명과의 연결 하나. 그룹 통화에서는 방의 친구마다 하나씩 있다(메시).
 struct Session {
     generation: u64,
     peer: PublicKey,
@@ -545,6 +551,8 @@ struct Session {
     video_sender: Option<RtpSender>,
     /// 상대 화면 영상 자리를 이미 UI에 넘겼는지
     remote_video_sent: bool,
+    /// 비트레이트 계산용 지난 통계
+    stats_history: StatsHistory,
     started: Instant,
     connected: bool,
 }
@@ -558,21 +566,23 @@ struct Engine {
     friends: Friends,
     /// 지금 방에 있는 피어들
     present: HashSet<PublicKey>,
-    current: Option<Session>,
-    pending: VecDeque<PendingCandidate>,
+    /// 친구별 연결 (최대 7개)
+    sessions: HashMap<PublicKey, Session>,
+    /// 원격 SDP보다 먼저 온 ICE 후보 (친구별)
+    pending: HashMap<PublicKey, VecDeque<PendingCandidate>>,
     generation: u64,
-    retry: Option<(Instant, PublicKey)>,
+    /// 다시 연결을 시도할 친구와 시각
+    retry: HashMap<PublicKey, Instant>,
     /// 내 소리를 꺼 두었는지
     muted: bool,
     /// 내 화면 공유 (캡처와 영상 소스)
     share: Arc<LocalShare>,
-    /// 상대에게 알린 내 공유 상태
+    /// 상대들에게 알린 내 공유 상태
     sharing: bool,
     /// 내 공유 fps (보내는 최대 프레임 수)
     share_fps: u32,
     share_settings: ShareSettings,
     encoders: EncoderInfo,
-    stats_history: StatsHistory,
     /// 시험음 모드에서 소리를 계속 넣는 태스크
     tone_task: Option<JoinHandle<()>>,
     pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
@@ -598,22 +608,23 @@ impl Engine {
         }
 
         loop {
+            let next_retry = self.retry.values().min().copied();
             let retry_sleep: Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-                match self.retry {
-                    Some((at, _)) => Box::pin(tokio::time::sleep_until(at.into())),
+                match next_retry {
+                    Some(at) => Box::pin(tokio::time::sleep_until(at.into())),
                     None => Box::pin(std::future::pending()),
                 };
             tokio::select! {
                 ev = signals.recv() => {
                     match ev {
                         Some(SignalingEvent::Disconnected(reason)) => {
-                            self.teardown();
+                            self.teardown_all();
                             self.emit(CallEvent::Stopped { reason });
                             break;
                         }
                         Some(ev) => self.on_signaling(ev).await,
                         None => {
-                            self.teardown();
+                            self.teardown_all();
                             self.emit(CallEvent::Stopped { reason: "시그널링 연결이 끊김".into() });
                             break;
                         }
@@ -626,7 +637,7 @@ impl Engine {
                         Some(Command::ShareChanged { sharing, fps, reason }) => {
                             if let Some(fps) = fps {
                                 self.share_fps = fps;
-                                self.apply_video_params();
+                                self.apply_video_params_all();
                             }
                             self.on_share_changed(sharing, reason)
                         }
@@ -636,25 +647,42 @@ impl Engine {
                         }
                         Some(Command::Capture(ev)) => self.on_capture_event(ev),
                         Some(Command::HangUp) | None => {
-                            if let Some(s) = &self.current {
-                                let _ = self.signaling.send(s.peer, SignalBody::Bye);
+                            let peers: Vec<PublicKey> = self.sessions.keys().copied().collect();
+                            for peer in &peers {
+                                let _ = self.signaling.send(*peer, SignalBody::Bye);
+                            }
+                            if !peers.is_empty() {
                                 // Bye가 서버로 나갈 시간을 잠깐 준다.
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                             }
-                            self.teardown();
+                            self.teardown_all();
                             break;
                         }
                     }
                 }
                 Some((generation, ev)) = pc_events.recv() => {
-                    if self.current.as_ref().map(|s| s.generation) == Some(generation) {
-                        self.on_pc_event(ev).await;
+                    let peer = self
+                        .sessions
+                        .values()
+                        .find(|s| s.generation == generation)
+                        .map(|s| s.peer);
+                    if let Some(peer) = peer {
+                        self.on_pc_event(peer, ev).await;
                     }
                 }
                 _ = retry_sleep => {
-                    let (_, peer) = self.retry.take().expect("retry가 있을 때만 깨어남");
-                    if self.current.is_none() && self.present.contains(&peer) {
-                        self.connect_to(peer).await;
+                    let now = Instant::now();
+                    let due: Vec<PublicKey> = self
+                        .retry
+                        .iter()
+                        .filter(|(_, at)| **at <= now)
+                        .map(|(p, _)| *p)
+                        .collect();
+                    for peer in due {
+                        self.retry.remove(&peer);
+                        if !self.sessions.contains_key(&peer) && self.present.contains(&peer) {
+                            self.connect_to(peer).await;
+                        }
                     }
                 }
             }
@@ -680,6 +708,13 @@ impl Engine {
         self.me < *peer
     }
 
+    /// 방에 연결된(또는 연결 중인) 친구가 아무도 없으면 기다린다고 알린다.
+    fn maybe_waiting(&self) {
+        if self.sessions.is_empty() {
+            self.emit(CallEvent::WaitingForFriend);
+        }
+    }
+
     async fn on_peer_present(&mut self, peer: PublicKey) {
         if peer == self.me {
             return;
@@ -689,11 +724,14 @@ impl Engine {
             self.emit(CallEvent::StrangerIgnored { key: peer });
             return;
         }
-        if self.current.is_some() {
-            // 1단계는 1:1이라 이미 통화 중이면 다른 친구는 연결하지 않는다.
+        if self.sessions.contains_key(&peer) {
+            return;
+        }
+        if self.sessions.len() + 1 >= crate::MAX_PARTICIPANTS {
             self.emit(CallEvent::Warning(format!(
-                "{} 님이 방에 들어왔지만 이미 통화 중이라 연결하지 않음 (그룹 통화는 4단계)",
-                self.name(&peer)
+                "{} 님이 들어왔지만 이미 최대 {}명이라 연결하지 않음",
+                self.name(&peer),
+                crate::MAX_PARTICIPANTS
             )));
             return;
         }
@@ -708,9 +746,12 @@ impl Engine {
 
     async fn connect_to(&mut self, peer: PublicKey) {
         if let Err(e) = self.start_offer(peer).await {
-            self.teardown();
-            self.emit(CallEvent::Warning(format!("연결 시작 실패: {e:#}")));
-            self.retry = Some((Instant::now() + RETRY_DELAY, peer));
+            self.teardown(&peer);
+            self.emit(CallEvent::Warning(format!(
+                "{} 님과 연결 시작 실패: {e:#}",
+                self.name(&peer)
+            )));
+            self.retry.insert(peer, Instant::now() + RETRY_DELAY);
         }
     }
 
@@ -719,12 +760,14 @@ impl Engine {
             SignalingEvent::PeerJoined(peer) => self.on_peer_present(peer).await,
             SignalingEvent::PeerLeft(peer) => {
                 self.present.remove(&peer);
-                if self.current.as_ref().map(|s| s.peer) == Some(peer) {
-                    self.teardown();
+                self.retry.remove(&peer);
+                self.pending.remove(&peer);
+                if self.sessions.contains_key(&peer) {
+                    self.teardown(&peer);
                     self.emit(CallEvent::PeerLeft {
                         name: self.name(&peer),
                     });
-                    self.emit(CallEvent::WaitingForFriend);
+                    self.maybe_waiting();
                 }
             }
             SignalingEvent::Signal {
@@ -761,31 +804,26 @@ impl Engine {
                 if self.i_offer_to(&from) {
                     bail!("내가 제안하는 쪽인데 상대가 제안을 보냄 (버전이 다를 수 있음)");
                 }
-                match &self.current {
-                    Some(s) if s.peer != from => {
-                        bail!("이미 다른 친구와 통화 중");
-                    }
+                if self.sessions.contains_key(&from) {
                     // 같은 친구의 새 제안: 상대가 다시 시작했거나 재연결하는 것이므로 새로 만든다.
-                    Some(_) => {
-                        self.teardown();
-                        self.emit(CallEvent::Connecting {
-                            name: self.name(&from),
-                        });
-                    }
-                    // 친구가 방에 들어왔을 때 이미 "연결하는 중"을 알렸다.
-                    None => {}
+                    self.teardown(&from);
+                    self.emit(CallEvent::Connecting {
+                        name: self.name(&from),
+                    });
+                } else if self.sessions.len() + 1 >= crate::MAX_PARTICIPANTS {
+                    bail!("이미 최대 {}명과 통화 중", crate::MAX_PARTICIPANTS);
                 }
-                self.retry = None;
+                self.retry.remove(&from);
                 let pc = self.new_session(from, false)?;
                 let offer = SessionDescription::parse(&sdp, SdpType::Offer)
                     .map_err(|e| anyhow!("제안 SDP 해석 실패: {e:?}"))?;
                 pc.set_remote_description(offer)
                     .await
                     .map_err(|e| anyhow!("원격 SDP 설정 실패: {e:?}"))?;
-                self.set_remote_session(&session);
-                self.add_audio_track(&pc)?;
-                self.add_screen_track(&pc)?;
-                self.open_control_channel(&pc)?;
+                self.set_remote_session(&from, &session);
+                self.add_audio_track(&from, &pc)?;
+                self.add_screen_track(&from, &pc)?;
+                self.open_control_channel(&from, &pc)?;
                 let answer = pc
                     .create_answer(Default::default())
                     .await
@@ -793,20 +831,20 @@ impl Engine {
                 pc.set_local_description(answer.clone())
                     .await
                     .map_err(|e| anyhow!("내 SDP 설정 실패: {e:?}"))?;
-                self.apply_video_params();
+                self.apply_video_params(&from);
                 self.signaling.send(
                     from,
                     SignalBody::Answer {
                         sdp: answer.to_string(),
                     },
                 )?;
-                self.flush_pending().await;
+                self.flush_pending(&from).await;
             }
             SignalBody::Answer { sdp } => {
-                let Some(s) = &self.current else {
+                let Some(s) = self.sessions.get(&from) else {
                     return Ok(());
                 };
-                if s.peer != from || !s.offerer || s.remote_session.is_some() {
+                if !s.offerer || s.remote_session.is_some() {
                     return Ok(());
                 }
                 let pc = s.pc.clone();
@@ -815,9 +853,9 @@ impl Engine {
                 pc.set_remote_description(answer)
                     .await
                     .map_err(|e| anyhow!("원격 SDP 설정 실패: {e:?}"))?;
-                self.set_remote_session(&session);
-                self.apply_video_params();
-                self.flush_pending().await;
+                self.set_remote_session(&from, &session);
+                self.apply_video_params(&from);
+                self.flush_pending(&from).await;
             }
             SignalBody::Candidate {
                 mid,
@@ -825,18 +863,18 @@ impl Engine {
                 candidate,
             } => {
                 let ready = self
-                    .current
-                    .as_ref()
-                    .filter(|s| s.peer == from && s.remote_session.as_deref() == Some(&session))
+                    .sessions
+                    .get(&from)
+                    .filter(|s| s.remote_session.as_deref() == Some(&session))
                     .map(|s| s.pc.clone());
                 match ready {
                     Some(pc) => add_candidate(&pc, &mid, mline_index, &candidate).await,
                     None => {
-                        if self.pending.len() >= MAX_PENDING_CANDIDATES {
-                            self.pending.pop_front();
+                        let queue = self.pending.entry(from).or_default();
+                        if queue.len() >= MAX_PENDING_CANDIDATES {
+                            queue.pop_front();
                         }
-                        self.pending.push_back(PendingCandidate {
-                            from,
+                        queue.push_back(PendingCandidate {
                             session,
                             mid,
                             mline_index,
@@ -846,42 +884,37 @@ impl Engine {
                 }
             }
             SignalBody::Bye => {
-                if self.current.as_ref().map(|s| s.peer) == Some(from) {
-                    self.teardown();
+                if self.sessions.contains_key(&from) {
+                    self.teardown(&from);
                     self.emit(CallEvent::PeerLeft {
                         name: self.name(&from),
                     });
-                    self.emit(CallEvent::WaitingForFriend);
+                    self.maybe_waiting();
                 }
             }
         }
         Ok(())
     }
 
-    fn set_remote_session(&mut self, session: &str) {
-        if let Some(s) = &mut self.current {
+    fn set_remote_session(&mut self, peer: &PublicKey, session: &str) {
+        if let Some(s) = self.sessions.get_mut(peer) {
             s.remote_session = Some(session.to_owned());
         }
     }
 
     /// 원격 SDP를 받은 뒤, 미리 와 있던 같은 세션의 후보를 반영한다.
-    async fn flush_pending(&mut self) {
-        let Some(s) = &self.current else { return };
-        let (peer, pc) = (s.peer, s.pc.clone());
+    async fn flush_pending(&mut self, peer: &PublicKey) {
+        let Some(s) = self.sessions.get(peer) else {
+            return;
+        };
+        let pc = s.pc.clone();
         let Some(session) = s.remote_session.clone() else {
             return;
         };
-        let mut keep = VecDeque::new();
-        let mut apply = Vec::new();
-        for c in self.pending.drain(..) {
-            if c.from == peer && c.session == session {
-                apply.push(c);
-            } else if c.from != peer {
-                keep.push_back(c);
-            }
-        }
-        self.pending = keep;
-        for c in apply {
+        let Some(queue) = self.pending.remove(peer) else {
+            return;
+        };
+        for c in queue.into_iter().filter(|c| c.session == session) {
             add_candidate(&pc, &c.mid, c.mline_index, &c.candidate).await;
         }
     }
@@ -890,7 +923,7 @@ impl Engine {
     ///
     /// 제안하는 쪽은 제안을 만들기 전에, 응답하는 쪽은 원격 제안을 넣은 뒤에 붙인다.
     /// 그래야 응답하는 쪽이 제안의 오디오 자리를 그대로 써서 주고받기(sendrecv)가 된다.
-    fn add_audio_track(&mut self, pc: &PeerConnection) -> Result<()> {
+    fn add_audio_track(&mut self, peer: &PublicKey, pc: &PeerConnection) -> Result<()> {
         let track = match &self.audio {
             EngineAudio::Device => self.factory.create_device_audio_track("jojal-mic"),
             EngineAudio::Tone(source) | EngineAudio::Synthetic(source) => self
@@ -900,7 +933,7 @@ impl Engine {
         track.set_enabled(!self.muted);
         pc.add_track(MediaStreamTrack::Audio(track.clone()), &["jojal"])
             .map_err(|e| anyhow!("오디오 트랙 추가 실패: {e:?}"))?;
-        if let Some(s) = &mut self.current {
+        if let Some(s) = self.sessions.get_mut(peer) {
             s.local_track = Some(track);
         }
         Ok(())
@@ -908,8 +941,9 @@ impl Engine {
 
     /// 화면 공유 영상 트랙을 연결에 붙인다. 오디오 트랙과 같은 때에 붙인다.
     ///
-    /// 공유하지 않을 때는 이 트랙에 프레임이 들어가지 않아 영상 데이터가 나가지 않는다.
-    fn add_screen_track(&mut self, pc: &PeerConnection) -> Result<()> {
+    /// 모든 연결의 트랙이 같은 영상 소스를 쓴다. 공유하지 않을 때는 소스에 프레임이 들어가지 않아
+    /// 영상 데이터가 나가지 않는다. 연결마다 인코더가 따로 있어서, 친구마다 그 회선에 맞는 화질로 간다.
+    fn add_screen_track(&mut self, peer: &PublicKey, pc: &PeerConnection) -> Result<()> {
         let track = self
             .factory
             .create_video_track("jojal-screen", self.share.source.clone());
@@ -932,7 +966,7 @@ impl Engine {
             }
             None => log::warn!("화면 공유 트랙의 송수신 자리를 찾지 못함"),
         }
-        if let Some(s) = &mut self.current {
+        if let Some(s) = self.sessions.get_mut(peer) {
             s.video_sender = Some(sender);
         }
         Ok(())
@@ -940,8 +974,12 @@ impl Engine {
 
     /// 화면 공유 영상의 최대 비트레이트, 최대 fps, 낮추는 방식을 정한다.
     /// 협상이 끝난 뒤와 공유 fps가 바뀔 때 부른다.
-    fn apply_video_params(&self) {
-        let Some(sender) = self.current.as_ref().and_then(|s| s.video_sender.as_ref()) else {
+    fn apply_video_params(&self, peer: &PublicKey) {
+        let Some(sender) = self
+            .sessions
+            .get(peer)
+            .and_then(|s| s.video_sender.as_ref())
+        else {
             return;
         };
         let mut params = sender.parameters();
@@ -959,26 +997,50 @@ impl Engine {
         }
     }
 
-    async fn read_stats(&mut self) -> CallStats {
-        let Some(pc) = self.current.as_ref().map(|s| s.pc.clone()) else {
-            return CallStats::default();
-        };
-        match pc.get_stats().await {
-            Ok(stats) => summarize(&stats, &mut self.stats_history),
-            Err(e) => {
-                log::debug!("통계 읽기 실패: {e:?}");
-                CallStats::default()
-            }
+    fn apply_video_params_all(&self) {
+        for peer in self.sessions.keys() {
+            self.apply_video_params(peer);
         }
     }
 
-    /// 내 공유 상태가 바뀌었을 때: 상대에게 알리고, 멈췄으면 UI에 알린다.
+    /// 친구별 통계. 이름 순으로 돌려준다.
+    async fn read_stats(&mut self) -> Vec<PeerStats> {
+        let mut out = Vec::new();
+        let peers: Vec<(PublicKey, PeerConnection)> = self
+            .sessions
+            .values()
+            .map(|s| (s.peer, s.pc.clone()))
+            .collect();
+        for (peer, pc) in peers {
+            let stats = match pc.get_stats().await {
+                Ok(raw) => match self.sessions.get_mut(&peer) {
+                    Some(s) => summarize(&raw, &mut s.stats_history),
+                    None => continue,
+                },
+                Err(e) => {
+                    log::debug!("통계 읽기 실패: {e:?}");
+                    CallStats::default()
+                }
+            };
+            out.push(PeerStats {
+                name: self.name(&peer),
+                stats,
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    /// 내 공유 상태가 바뀌었을 때: 모두에게 알리고, 멈췄으면 UI에 알린다.
     fn on_share_changed(&mut self, sharing: bool, reason: Option<String>) {
         if self.sharing == sharing {
             return;
         }
         self.sharing = sharing;
-        self.send_control(&ControlMessage::Share { sharing });
+        let msg = ControlMessage::Share { sharing };
+        for peer in self.sessions.keys() {
+            self.send_control(peer, &msg);
+        }
         if !sharing {
             self.emit(CallEvent::ShareStopped { reason });
         }
@@ -1001,10 +1063,10 @@ impl Engine {
     }
 
     /// 제어 채널이 열려 있으면 메시지를 보낸다 (안 열렸으면 열릴 때 지금 상태를 보낸다).
-    fn send_control(&self, msg: &ControlMessage) {
+    fn send_control(&self, peer: &PublicKey, msg: &ControlMessage) {
         let Some(dc) = self
-            .current
-            .as_ref()
+            .sessions
+            .get(peer)
             .and_then(|s| s.control_channel.as_ref())
         else {
             return;
@@ -1020,8 +1082,10 @@ impl Engine {
     /// 음소거를 바꾼다. 트랙을 끄면 libwebrtc가 조용한 소리를 대신 보낸다.
     fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
-        if let Some(track) = self.current.as_ref().and_then(|s| s.local_track.as_ref()) {
-            track.set_enabled(!muted);
+        for s in self.sessions.values() {
+            if let Some(track) = &s.local_track {
+                track.set_enabled(!muted);
+            }
         }
     }
 
@@ -1041,7 +1105,6 @@ impl Engine {
         }) {
             log::debug!("시작 비트레이트 설정 실패: {e:?}");
         }
-        self.stats_history = StatsHistory::default();
 
         let tx = self.pc_tx.clone();
         pc.on_ice_candidate(Some(Box::new(move |c: IceCandidate| {
@@ -1067,32 +1130,36 @@ impl Engine {
             let _ = tx.send((generation, PcEvent::Track(ev.track)));
         })));
 
-        self.current = Some(Session {
-            generation,
+        self.sessions.insert(
             peer,
-            pc: pc.clone(),
-            offerer,
-            remote_session: None,
-            data_channel: None,
-            control_channel: None,
-            local_track: None,
-            video_sender: None,
-            remote_video_sent: false,
-            started: Instant::now(),
-            connected: false,
-        });
+            Session {
+                generation,
+                peer,
+                pc: pc.clone(),
+                offerer,
+                remote_session: None,
+                data_channel: None,
+                control_channel: None,
+                local_track: None,
+                video_sender: None,
+                remote_video_sent: false,
+                stats_history: StatsHistory::default(),
+                started: Instant::now(),
+                connected: false,
+            },
+        );
         Ok(pc)
     }
 
     async fn start_offer(&mut self, peer: PublicKey) -> Result<()> {
         let pc = self.new_session(peer, true)?;
-        self.add_audio_track(&pc)?;
-        self.add_screen_track(&pc)?;
+        self.add_audio_track(&peer, &pc)?;
+        self.add_screen_track(&peer, &pc)?;
         let dc = pc
             .create_data_channel("jojal", DataChannelInit::default())
             .map_err(|e| anyhow!("데이터 채널 만들기 실패: {e:?}"))?;
-        self.attach_data_channel(dc);
-        self.open_control_channel(&pc)?;
+        self.attach_data_channel(&peer, dc);
+        self.open_control_channel(&peer, &pc)?;
         let offer = pc
             .create_offer(OfferOptions {
                 // 기본값(Some(false))이면 "보내기만" 제안이 되어 상대 소리를 받지 못한다.
@@ -1115,8 +1182,10 @@ impl Engine {
             .context("제안 보내기 실패")
     }
 
-    fn attach_data_channel(&mut self, dc: DataChannel) {
-        let Some(s) = &mut self.current else { return };
+    fn attach_data_channel(&mut self, peer: &PublicKey, dc: DataChannel) {
+        let Some(s) = self.sessions.get_mut(peer) else {
+            return;
+        };
         let generation = s.generation;
         let tx = self.pc_tx.clone();
         dc.on_state_change(Some(Box::new(move |state| {
@@ -1137,7 +1206,7 @@ impl Engine {
 
     /// 제어 채널을 연다. 두 쪽이 같은 번호로 미리 약속해 각자 만드는(negotiated) 채널이라,
     /// 상대가 만든 채널을 넘겨받는 동안 첫 메시지를 놓치는 일이 없다.
-    fn open_control_channel(&mut self, pc: &PeerConnection) -> Result<()> {
+    fn open_control_channel(&mut self, peer: &PublicKey, pc: &PeerConnection) -> Result<()> {
         let control = pc
             .create_data_channel(
                 CONTROL_LABEL,
@@ -1148,12 +1217,14 @@ impl Engine {
                 },
             )
             .map_err(|e| anyhow!("제어 채널 만들기 실패: {e:?}"))?;
-        self.attach_control_channel(control);
+        self.attach_control_channel(peer, control);
         Ok(())
     }
 
-    fn attach_control_channel(&mut self, dc: DataChannel) {
-        let Some(s) = &mut self.current else { return };
+    fn attach_control_channel(&mut self, peer: &PublicKey, dc: DataChannel) {
+        let Some(s) = self.sessions.get_mut(peer) else {
+            return;
+        };
         let generation = s.generation;
         let tx = self.pc_tx.clone();
         dc.on_state_change(Some(Box::new(move |state| {
@@ -1171,9 +1242,11 @@ impl Engine {
         s.control_channel = Some(dc);
     }
 
-    async fn on_pc_event(&mut self, ev: PcEvent) {
-        let Some(s) = &self.current else { return };
-        let peer = s.peer;
+    async fn on_pc_event(&mut self, peer: PublicKey, ev: PcEvent) {
+        let Some(s) = self.sessions.get(&peer) else {
+            return;
+        };
+        let offerer = s.offerer;
         match ev {
             PcEvent::Candidate {
                 mid,
@@ -1190,11 +1263,11 @@ impl Engine {
                 }
             }
             PcEvent::State(state) => {
-                log::debug!("연결 상태: {state:?}");
+                log::debug!("{} 연결 상태: {state:?}", peer.short());
                 match state {
                     PeerConnectionState::Connected => {
                         let elapsed = s.started.elapsed();
-                        if let Some(s) = &mut self.current {
+                        if let Some(s) = self.sessions.get_mut(&peer) {
                             s.connected = true;
                         }
                         self.emit(CallEvent::Connected {
@@ -1204,7 +1277,7 @@ impl Engine {
                     }
                     PeerConnectionState::Failed => {
                         let was_connected = s.connected;
-                        self.teardown();
+                        self.teardown(&peer);
                         self.emit(CallEvent::ConnectionLost {
                             name: self.name(&peer),
                             reason: if was_connected {
@@ -1214,18 +1287,18 @@ impl Engine {
                             },
                         });
                         if self.present.contains(&peer) && self.i_offer_to(&peer) {
-                            self.retry = Some((Instant::now() + RETRY_DELAY, peer));
+                            self.retry.insert(peer, Instant::now() + RETRY_DELAY);
                         } else {
-                            self.emit(CallEvent::WaitingForFriend);
+                            self.maybe_waiting();
                         }
                     }
                     _ => {}
                 }
             }
             PcEvent::DataChannel(dc) => {
-                if !s.offerer {
+                if !offerer {
                     match dc.label().as_str() {
-                        "jojal" => self.attach_data_channel(dc),
+                        "jojal" => self.attach_data_channel(&peer, dc),
                         other => log::debug!("모르는 데이터 채널 '{other}' 무시"),
                     }
                 }
@@ -1233,7 +1306,7 @@ impl Engine {
             PcEvent::ControlOpen => {
                 // 연결 전에 공유를 시작했을 수 있으니 지금 상태를 알려 준다.
                 if self.sharing {
-                    self.send_control(&ControlMessage::Share { sharing: true });
+                    self.send_control(&peer, &ControlMessage::Share { sharing: true });
                 }
             }
             PcEvent::ControlMessage(data) => match ControlMessage::decode(&data) {
@@ -1264,41 +1337,56 @@ impl Engine {
                             AUDIO_SAMPLE_RATE as i32,
                             AUDIO_CHANNELS as i32,
                         );
-                        self.emit(CallEvent::RemoteAudio(RemoteAudio { stream }));
+                        self.emit(CallEvent::RemoteAudio {
+                            name: self.name(&peer),
+                            audio: RemoteAudio { stream },
+                        });
                     }
-                    // 장치 모드에서는 libwebrtc가 받은 소리를 바로 스피커로 내보낸다.
+                    // 장치 모드에서는 libwebrtc가 받은 소리를 섞어서 바로 스피커로 내보낸다.
                 }
                 MediaStreamTrack::Video(video) => {
                     if !s.remote_video_sent {
-                        if let Some(s) = &mut self.current {
+                        if let Some(s) = self.sessions.get_mut(&peer) {
                             s.remote_video_sent = true;
                         }
-                        self.emit(CallEvent::RemoteVideo(RemoteVideo::new(video)));
+                        self.emit(CallEvent::RemoteVideo {
+                            name: self.name(&peer),
+                            video: RemoteVideo::new(video),
+                        });
                     }
                 }
             },
         }
     }
 
+    /// 열린 채팅 채널 모두에 보낸다.
     fn send_text(&self, text: &str) {
-        let Some(dc) = self.current.as_ref().and_then(|s| s.data_channel.as_ref()) else {
-            self.emit(CallEvent::Warning("아직 연결되지 않아 보낼 수 없음".into()));
-            return;
-        };
         if text.len() > MAX_CHAT_BYTES {
             self.emit(CallEvent::Warning(format!(
                 "메시지가 너무 김 (최대 {MAX_CHAT_BYTES} 바이트)"
             )));
             return;
         }
-        if let Err(e) = dc.send(text.as_bytes(), false) {
-            self.emit(CallEvent::Warning(format!("메시지 보내기 실패: {e:?}")));
+        let open: Vec<&DataChannel> = self
+            .sessions
+            .values()
+            .filter_map(|s| s.data_channel.as_ref())
+            .filter(|dc| dc.state() == DataChannelState::Open)
+            .collect();
+        if open.is_empty() {
+            self.emit(CallEvent::Warning("아직 연결되지 않아 보낼 수 없음".into()));
+            return;
+        }
+        for dc in open {
+            if let Err(e) = dc.send(text.as_bytes(), false) {
+                self.emit(CallEvent::Warning(format!("메시지 보내기 실패: {e:?}")));
+            }
         }
     }
 
-    /// 현재 연결을 닫는다. 이후 그 연결의 콜백은 세대 번호가 달라 무시된다.
-    fn teardown(&mut self) {
-        if let Some(s) = self.current.take() {
+    /// 한 친구와의 연결을 닫는다. 이후 그 연결의 콜백은 세대 번호가 없어 무시된다.
+    fn teardown(&mut self, peer: &PublicKey) {
+        if let Some(s) = self.sessions.remove(peer) {
             if let Some(dc) = &s.data_channel {
                 dc.close();
             }
@@ -1306,6 +1394,13 @@ impl Engine {
                 dc.close();
             }
             s.pc.close();
+        }
+    }
+
+    fn teardown_all(&mut self) {
+        let peers: Vec<PublicKey> = self.sessions.keys().copied().collect();
+        for peer in peers {
+            self.teardown(&peer);
         }
     }
 }

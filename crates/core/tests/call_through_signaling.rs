@@ -54,7 +54,7 @@ impl Peer {
             while let Some(ev) = self.events.recv().await {
                 self.log.push(format!("{ev:?}"));
                 let hit = pred(&ev);
-                if let CallEvent::RemoteAudio(audio) = ev {
+                if let CallEvent::RemoteAudio { audio, .. } = ev {
                     self.remote_audio = Some(audio);
                 }
                 if hit {
@@ -189,13 +189,13 @@ async fn two_friends_talk_through_local_signaling() {
     let tone_b = spawn_tone(&b.handle, 660.0);
     if a.remote_audio.is_none() {
         a.wait("A 원격 소리", 10, |e| {
-            matches!(e, CallEvent::RemoteAudio(_))
+            matches!(e, CallEvent::RemoteAudio { .. })
         })
         .await;
     }
     if b.remote_audio.is_none() {
         b.wait("B 원격 소리", 10, |e| {
-            matches!(e, CallEvent::RemoteAudio(_))
+            matches!(e, CallEvent::RemoteAudio { .. })
         })
         .await;
     }
