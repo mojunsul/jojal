@@ -432,3 +432,29 @@ async fn zz_probe_mac() {
     probe_one("small-then-small", (640, 360, 15), Some((640, 360, 15))).await;
     probe_one("big-then-small30", (1280, 720, 30), Some((640, 360, 30))).await;
 }
+
+/// 임시 조사 2: 공유 세션을 한 프로세스에서 여러 번 열고 닫으면 뒤로 갈수록 느려지는지.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zz_probe_mac_repeat() {
+    for round in 0..6 {
+        let (mut a, mut b) = connected_pair(&format!("repeat-{round}")).await;
+        if b.video.is_none() {
+            b.wait("영상 자리", 10, |e| {
+                matches!(e, CallEvent::RemoteVideo(_))
+            })
+            .await;
+        }
+        a.handle.start_share(pattern(1280, 720, 30)).unwrap();
+        let (got, _, _) = watch(b.video.as_mut().unwrap(), 3).await;
+        let fps = a
+            .handle
+            .stats()
+            .await
+            .ok()
+            .and_then(|s| s.video_send)
+            .map(|v| v.fps);
+        println!("PROBE2 round {round}: 받은 {got}장, 보낸 fps {fps:?}");
+        a.handle.hang_up().await;
+        b.handle.hang_up().await;
+    }
+}

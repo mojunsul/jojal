@@ -102,7 +102,7 @@ jobs:
         # 통화 시험은 한 프로세스에서 libwebrtc 연결을 여럿 띄운다. 느린 CI 기기(특히 Mac)에서
         # 여러 시험이 한꺼번에 돌면 CPU가 모자라 영상이 멎으므로 하나씩 돌린다.
         shell: bash
-        run: cargo test -p jojal-core --test screen_share zz_probe_mac -- --nocapture
+        run: cargo test -p jojal-core --test screen_share zz_probe_mac -- --nocapture --test-threads=1
       - name: 실제 화면 캡처 시험 (Linux, 가상 화면 Xvfb)
         if: runner.os == 'Linux'
         env:
