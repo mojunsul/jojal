@@ -49,6 +49,11 @@ jobs:
         run: cargo build --workspace --all-targets
       - name: 테스트 (두 피어가 로컬 시그널링 서버를 거쳐 통화하는 테스트 포함)
         run: cargo test --workspace
+      - name: 실제 화면 캡처 시험 (Linux, 가상 화면 Xvfb)
+        if: runner.os == 'Linux'
+        env:
+          JOJAL_SCREEN_TEST: "1"
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" cargo test -p jojal-core --lib real_screen -- --nocapture
       - name: 실행 파일 크기 (release)
         shell: bash
         run: |
@@ -84,6 +89,17 @@ jobs:
           app=target/release/jojal-app
           run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
           out=$(run $app --home "$RUNNER_TEMP/jojal" --bench --seconds 10 --renderer software --source loopback --report "bench-${RUNNER_OS}-loopback.json")
+          echo "$out"
+          { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      # M3: 화면 캡처가 러너에서 되는지 참고로 본다. Mac 러너는 화면 기록 권한이 없어 실패할 수 있다.
+      - name: 화면 캡처 확인 (참고용)
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          cli=target/release/jojal
+          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
+          out=$( { run $cli sources; run $cli capture-test --share-source screen --seconds 3; } 2>&1 ) || true
           echo "$out"
           { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: 측정 결과 올리기

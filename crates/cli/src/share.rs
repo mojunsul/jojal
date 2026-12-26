@@ -1,0 +1,274 @@
+//! 화면 공유 관련 명령: 찍을 수 있는 화면·창 목록, 캡처 시험.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use jojal_core::capture::{
+    has_system_picker, list_sources, CaptureConfig, CaptureEvent, CaptureTarget, ScreenCapture,
+    SourceKind, DEFAULT_FPS,
+};
+use jojal_core::video::{rgba_len, write_rgba, I420Buffer, VideoBuffer};
+
+use crate::probe::ProcessProbe;
+
+/// 무엇을 공유할지 고르는 옵션 (`capture-test`와 `call --share`가 같이 쓴다).
+#[derive(clap::Args, Debug, Clone)]
+pub struct ShareArgs {
+    /// 공유할 대상: window(창 하나), screen(화면 전체), picker(Mac의 고르기 화면), test(시험 영상)
+    #[arg(long = "share-source", value_enum, default_value_t = ShareSource::default_for_os())]
+    pub source: ShareSource,
+
+    /// 화면이나 창 번호 (`jojal sources`로 확인). 없으면 첫 번째
+    #[arg(long = "share-id")]
+    pub id: Option<u64>,
+
+    /// 1초에 찍을 장 수 (1~60). 글자·문서 공유는 30이면 충분하고 60은 업로드가 1.5~2배 든다
+    #[arg(long = "share-fps", default_value_t = DEFAULT_FPS,
+          value_parser = clap::value_parser!(u32).range(1..=60))]
+    pub fps: u32,
+
+    /// 최대 크기 (예: 1920x1080). 이보다 큰 화면은 비율을 지키며 줄인다
+    #[arg(long = "share-max", default_value = "1920x1080", value_parser = parse_size)]
+    pub max_size: (u32, u32),
+
+    /// 마우스 커서를 찍지 않는다
+    #[arg(long = "share-no-cursor")]
+    pub no_cursor: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ShareSource {
+    Window,
+    Screen,
+    Picker,
+    Test,
+}
+
+impl ShareSource {
+    /// 기본은 "창 하나". Mac은 운영체제 고르기 화면으로 창을 고른다.
+    pub fn default_for_os() -> Self {
+        if has_system_picker() {
+            ShareSource::Picker
+        } else {
+            ShareSource::Window
+        }
+    }
+}
+
+impl ShareArgs {
+    pub fn to_config(&self) -> CaptureConfig {
+        let (w, h) = self.max_size;
+        let target = match self.source {
+            ShareSource::Window => CaptureTarget::Window(self.id),
+            ShareSource::Screen => CaptureTarget::Screen(self.id),
+            ShareSource::Picker => CaptureTarget::Picker,
+            ShareSource::Test => CaptureTarget::TestPattern {
+                width: w & !1,
+                height: h & !1,
+            },
+        };
+        CaptureConfig {
+            target,
+            fps: self.fps,
+            max_size: self.max_size,
+            include_cursor: !self.no_cursor,
+        }
+    }
+}
+
+pub fn parse_size(s: &str) -> Result<(u32, u32), String> {
+    let (w, h) = s
+        .split_once(['x', 'X', '×'])
+        .ok_or_else(|| format!("'{s}': 너비x높이 형식이어야 함 (예: 1920x1080)"))?;
+    let w: u32 = w
+        .trim()
+        .parse()
+        .map_err(|_| format!("'{w}': 숫자가 아님"))?;
+    let h: u32 = h
+        .trim()
+        .parse()
+        .map_err(|_| format!("'{h}': 숫자가 아님"))?;
+    if !(64..=7680).contains(&w) || !(64..=4320).contains(&h) {
+        return Err(format!("{w}x{h}: 64x64 ~ 7680x4320 사이여야 함"));
+    }
+    Ok((w, h))
+}
+
+/// `jojal sources`: 찍을 수 있는 화면과 창 목록.
+pub fn sources() -> Result<()> {
+    for kind in [SourceKind::Screen, SourceKind::Window] {
+        println!("{}:", kind.label());
+        match list_sources(kind) {
+            Ok(list) if list.is_empty() => println!("  (없음)"),
+            Ok(list) => {
+                for s in list {
+                    if s.title.is_empty() {
+                        println!("  {}", s.id);
+                    } else {
+                        println!("  {}: {}", s.id, s.title);
+                    }
+                }
+            }
+            Err(e) => println!("  읽을 수 없음: {e:#}"),
+        }
+    }
+    if has_system_picker() {
+        println!();
+        println!("Mac은 --share-source picker(기본)로 macOS가 띄우는 고르기 화면에서 창을 고를 수 있어요.");
+        println!("목록이 비어 있으면 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 기록에서");
+        println!("터미널(또는 jojal)을 켠 뒤 터미널을 다시 열어 주세요.");
+    }
+    Ok(())
+}
+
+#[derive(clap::Args, Debug)]
+pub struct CaptureTestArgs {
+    #[command(flatten)]
+    pub share: ShareArgs,
+
+    /// 몇 초 동안 잴지
+    #[arg(long, default_value_t = 5)]
+    pub seconds: u64,
+
+    /// 마지막으로 찍은 화면을 BMP 그림 파일로 저장한다 (찍힌 모습 확인용)
+    #[arg(long)]
+    pub snapshot: Option<PathBuf>,
+}
+
+/// `jojal capture-test`: 캡처만 돌려서 실제로 찍히는 장 수와 CPU 사용률을 잰다.
+pub fn capture_test(args: CaptureTestArgs) -> Result<()> {
+    let config = args.share.to_config();
+    println!(
+        "{}을(를) {}fps로 {}초 동안 찍어요 (최대 {}x{})",
+        config.target.label(),
+        config.fps,
+        args.seconds,
+        config.max_size.0,
+        config.max_size.1
+    );
+    if config.target == CaptureTarget::Picker {
+        println!("macOS 고르기 화면이 뜨면 공유할 창을 골라 주세요.");
+    }
+    let last: Arc<Mutex<Option<I420Buffer>>> = Arc::new(Mutex::new(None));
+    let keep = args.snapshot.is_some();
+    let slot = last.clone();
+    let mut probe = ProcessProbe::new();
+    let capture = ScreenCapture::start(
+        config,
+        move |frame| {
+            if keep {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(frame.buffer);
+            }
+        },
+        |ev| match ev {
+            CaptureEvent::Started { width, height } => println!("첫 화면: {width}x{height}"),
+            CaptureEvent::Resized { width, height } => println!("크기 바뀜: {width}x{height}"),
+            CaptureEvent::Failed(msg) => eprintln!("캡처 멈춤: {msg}"),
+        },
+    )?;
+    let started = Instant::now();
+    let mut cpu = Vec::new();
+    while started.elapsed() < Duration::from_secs(args.seconds) {
+        std::thread::sleep(Duration::from_secs(1));
+        if let Some((c, _)) = probe.sample() {
+            cpu.push(c);
+        }
+    }
+    let elapsed = started.elapsed().as_secs_f64();
+    let c = capture.counters();
+    capture.stop();
+
+    let avg_cpu = if cpu.is_empty() {
+        f32::NAN
+    } else {
+        cpu.iter().sum::<f32>() / cpu.len() as f32
+    };
+    println!(
+        "찍은 장 수: {} ({:.1}fps)",
+        c.frames,
+        c.frames as f64 / elapsed
+    );
+    println!("건너뜀(바뀐 것 없음 등): {}", c.skipped);
+    println!(
+        "한 장당 캡처 {:.2}ms, I420 변환·줄이기 {:.2}ms",
+        c.capture_ms, c.convert_ms
+    );
+    println!("이 프로그램 CPU 사용률: {avg_cpu:.0}% (코어 하나 = 100%)");
+
+    if let Some(path) = args.snapshot {
+        let frame = last.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match frame {
+            Some(f) => {
+                save_bmp(&f, &path)?;
+                println!("마지막 화면을 저장했어요: {}", path.display());
+            }
+            None => bail!("찍힌 화면이 없어 저장하지 못했어요"),
+        }
+    }
+    if c.frames == 0 {
+        bail!("한 장도 찍지 못했어요 (Mac이면 화면 기록 권한을 확인해 주세요)");
+    }
+    Ok(())
+}
+
+/// I420 프레임을 24비트 BMP로 저장한다 (Mac, Windows 기본 그림 보기로 열린다).
+fn save_bmp(frame: &I420Buffer, path: &Path) -> Result<()> {
+    let (w, h) = (frame.width(), frame.height());
+    let mut rgba = vec![0u8; rgba_len(w, h)];
+    write_rgba(frame, &mut rgba);
+    let row = (w as usize * 3).div_ceil(4) * 4;
+    let image_size = row * h as usize;
+    let mut out = Vec::with_capacity(54 + image_size);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(54 + image_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(w as i32).to_le_bytes());
+    // 높이를 음수로 쓰면 위쪽 줄부터 저장한다.
+    out.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(image_size as u32).to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&2835u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for y in 0..h as usize {
+        let start = out.len();
+        for x in 0..w as usize {
+            let i = (y * w as usize + x) * 4;
+            out.extend_from_slice(&[rgba[i + 2], rgba[i + 1], rgba[i]]);
+        }
+        out.resize(start + row, 0);
+    }
+    std::fs::write(path, out).with_context(|| format!("{} 저장 실패", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_parse() {
+        assert_eq!(parse_size("1920x1080"), Ok((1920, 1080)));
+        assert_eq!(parse_size("1280×720"), Ok((1280, 720)));
+        assert!(parse_size("10x10").is_err());
+        assert!(parse_size("abc").is_err());
+    }
+
+    #[test]
+    fn bmp_has_right_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bmp");
+        let frame = I420Buffer::new_black(66, 40);
+        save_bmp(&frame, &path).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        // 한 줄 66*3=198 → 4의 배수로 200
+        assert_eq!(data.len(), 54 + 200 * 40);
+        assert_eq!(&data[..2], b"BM");
+    }
+}
