@@ -2,7 +2,7 @@
 //!
 //! 한 프로세스 안에 피어 A와 B를 만들고, 우리 시그널링을 흉내 낸 채널로
 //! SDP와 ICE 후보를 "문자열"로 주고받는다. 실제 시그널링 서버도 문자열만
-//! 전달하면 되므로, 여기서 되면 G3S 시그널링 서버로 그대로 옮길 수 있다.
+//! 전달하면 되므로, 여기서 되면 서버 PC의 시그널링 서버로 그대로 옮길 수 있다.
 //!
 //! 확인 항목:
 //! 1. 두 피어가 Connected 상태가 되는가
@@ -147,7 +147,7 @@ fn estimate_hz(samples: &[i16], sample_rate: u32) -> f32 {
 #[tokio::main]
 async fn main() -> Result<()> {
     let started = Instant::now();
-    // ICE 서버 없이(호스트 후보만) 시작한다. 실제 앱에서는 G3S의 STUN/TURN을 넣는다.
+    // ICE 서버 없이(호스트 후보만) 시작한다. 실제 앱에서는 서버 PC의 STUN/TURN을 넣는다.
     let factory = PeerConnectionFactory::default();
     let a = factory.create_peer_connection(RtcConfiguration::default())?;
     let b = factory.create_peer_connection(RtcConfiguration::default())?;
@@ -156,7 +156,7 @@ async fn main() -> Result<()> {
     let state_a = connection_watch(&a, "A");
     let state_b = connection_watch(&b, "B");
 
-    // A -> B, B -> A 시그널 통로 (G3S 시그널링 서버 자리)
+    // A -> B, B -> A 시그널 통로 (서버 PC의 시그널링 서버 자리)
     let (to_b, from_a) = mpsc::unbounded_channel::<Signal>();
     let (to_a, from_b) = mpsc::unbounded_channel::<Signal>();
     forward_candidates(&a, to_b.clone());

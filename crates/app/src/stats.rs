@@ -1,0 +1,347 @@
+//! 영상 표시 성능 기록.
+//!
+//! 프레임 하나가 지나는 길:
+//! 1. 만들어짐(시험 영상) 또는 받아서 풀림(되돌려 받기) → `captured_at`
+//! 2. RGBA로 바뀜 → `convert`
+//! 3. UI 스레드가 이미지로 받아 화면 속성에 넣음 → [`VideoStats::on_shown`]
+//! 4. 화면에 그려짐 → [`VideoStats::on_rendered`] (GPU 그리기에서만 알 수 있음)
+//!
+//! "표시된 프레임"은 4번(그릴 수 없으면 3번)까지 간 서로 다른 프레임이다.
+//! 만들어졌지만 UI가 가져가기 전에 다음 프레임이 와서 버려진 것은 "버린 프레임"으로 센다.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+/// 프레임 하나에 붙어 다니는 정보.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameMeta {
+    /// 이 실행에서 몇 번째 프레임인지
+    pub id: u64,
+    /// 만들어진(또는 보낸) 시각
+    pub captured_at: Instant,
+    /// RGBA로 바꾸는 데 걸린 시간
+    pub convert: Duration,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Default)]
+struct Inner {
+    produced: u64,
+    dropped: u64,
+    /// UI에 들어가 있는(다음에 그려질) 프레임
+    shown: Option<FrameMeta>,
+    last_presented_id: Option<u64>,
+    last_present_at: Option<Instant>,
+    presented: u64,
+    intervals_ms: Vec<f32>,
+    latencies_ms: Vec<f32>,
+    converts_ms: Vec<f32>,
+    cpu_samples: Vec<f32>,
+    rss_samples_mb: Vec<f32>,
+    last_size: (u32, u32),
+    since: Option<Instant>,
+}
+
+/// 영상 표시 성능을 모으는 곳. 여러 스레드에서 함께 쓴다.
+pub struct VideoStats {
+    inner: Mutex<Inner>,
+    /// 화면에 그려진 시각을 알 수 있는지 (GPU 그리기에서만 가능)
+    render_hook: Mutex<bool>,
+}
+
+impl VideoStats {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(Inner::default()),
+            render_hook: Mutex::new(false),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 화면에 그려진 시각을 알 수 있게 되었음을 기록한다.
+    pub fn set_render_hook(&self, available: bool) {
+        *self.render_hook.lock().unwrap_or_else(|e| e.into_inner()) = available;
+    }
+
+    pub fn has_render_hook(&self) -> bool {
+        *self.render_hook.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 지금까지 모은 것을 비우고 새로 잰다 (예열이 끝났을 때).
+    pub fn reset(&self) {
+        let mut s = self.lock();
+        let shown = s.shown;
+        *s = Inner {
+            shown,
+            since: Some(Instant::now()),
+            ..Inner::default()
+        };
+    }
+
+    /// 새 프레임이 만들어졌다.
+    pub fn on_produced(&self, meta: &FrameMeta) {
+        let mut s = self.lock();
+        s.since.get_or_insert_with(Instant::now);
+        s.produced += 1;
+        s.converts_ms.push(meta.convert.as_secs_f32() * 1000.0);
+        s.last_size = (meta.width, meta.height);
+    }
+
+    /// UI가 가져가기 전에 다음 프레임이 와서 이전 프레임을 버렸다.
+    pub fn on_dropped(&self) {
+        self.lock().dropped += 1;
+    }
+
+    /// UI 스레드가 프레임을 화면 속성에 넣었다.
+    pub fn on_shown(&self, meta: FrameMeta) {
+        let hook = self.has_render_hook();
+        let mut s = self.lock();
+        s.shown = Some(meta);
+        if !hook {
+            Self::present(&mut s, Instant::now());
+        }
+    }
+
+    /// 화면 한 장을 다 그렸다 (GPU 그리기일 때 Slint가 부름).
+    pub fn on_rendered(&self) {
+        let mut s = self.lock();
+        Self::present(&mut s, Instant::now());
+    }
+
+    fn present(s: &mut Inner, now: Instant) {
+        let Some(meta) = s.shown else { return };
+        if s.last_presented_id == Some(meta.id) {
+            return; // 같은 프레임을 다시 그린 것 (창 크기 변경 등)
+        }
+        s.last_presented_id = Some(meta.id);
+        s.presented += 1;
+        if let Some(prev) = s.last_present_at {
+            s.intervals_ms
+                .push(now.duration_since(prev).as_secs_f32() * 1000.0);
+        }
+        s.last_present_at = Some(now);
+        s.latencies_ms
+            .push(now.duration_since(meta.captured_at).as_secs_f32() * 1000.0);
+    }
+
+    /// 1초마다 이 프로세스의 CPU와 메모리를 기록한다.
+    pub fn add_process_sample(&self, cpu_percent: f32, rss_mb: f32) {
+        let mut s = self.lock();
+        s.cpu_samples.push(cpu_percent);
+        s.rss_samples_mb.push(rss_mb);
+    }
+
+    /// 지금까지 모은 것으로 요약을 만든다.
+    pub fn summary(&self, target_fps: u32) -> Summary {
+        let s = self.lock();
+        let secs = s
+            .since
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(0.0)
+            .max(0.001);
+        let target_interval = 1000.0 / target_fps.max(1) as f32;
+        let stutters = s
+            .intervals_ms
+            .iter()
+            .filter(|&&i| i > target_interval * 1.5)
+            .count() as u64;
+        Summary {
+            seconds: secs,
+            width: s.last_size.0,
+            height: s.last_size.1,
+            target_fps,
+            produced_fps: s.produced as f32 / secs,
+            presented_fps: s.presented as f32 / secs,
+            produced: s.produced,
+            presented: s.presented,
+            dropped: s.dropped,
+            stutters,
+            interval_ms: Percentiles::of(&s.intervals_ms),
+            latency_ms: Percentiles::of(&s.latencies_ms),
+            convert_ms: Percentiles::of(&s.converts_ms),
+            cpu_percent: Percentiles::of(&s.cpu_samples),
+            rss_mb: Percentiles::of(&s.rss_samples_mb),
+            measured_at_render: self.has_render_hook(),
+        }
+    }
+}
+
+/// 몇 가지 백분위수 (밀리초, 퍼센트, MB 등).
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct Percentiles {
+    pub avg: f32,
+    pub p50: f32,
+    pub p95: f32,
+    pub p99: f32,
+    pub max: f32,
+}
+
+impl Percentiles {
+    fn of(values: &[f32]) -> Self {
+        if values.is_empty() {
+            return Self::default();
+        }
+        let mut v = values.to_vec();
+        v.sort_by(|a, b| a.total_cmp(b));
+        let at = |q: f32| v[((v.len() - 1) as f32 * q).round() as usize];
+        Self {
+            avg: v.iter().sum::<f32>() / v.len() as f32,
+            p50: at(0.50),
+            p95: at(0.95),
+            p99: at(0.99),
+            max: *v.last().unwrap(),
+        }
+    }
+}
+
+/// 측정 요약.
+#[derive(Debug, Clone, Serialize)]
+pub struct Summary {
+    pub seconds: f32,
+    pub width: u32,
+    pub height: u32,
+    pub target_fps: u32,
+    pub produced_fps: f32,
+    pub presented_fps: f32,
+    pub produced: u64,
+    pub presented: u64,
+    pub dropped: u64,
+    /// 다음 프레임이 목표 간격의 1.5배보다 늦게 그려진 횟수
+    pub stutters: u64,
+    /// 새 프레임이 그려진 간격
+    pub interval_ms: Percentiles,
+    /// 만들어진(보낸) 때부터 그려질 때까지
+    pub latency_ms: Percentiles,
+    /// RGBA 변환 시간 (프레임당)
+    pub convert_ms: Percentiles,
+    /// 이 프로세스의 CPU 사용률 (100% = 코어 하나)
+    pub cpu_percent: Percentiles,
+    /// 이 프로세스가 쓰는 실제 메모리
+    pub rss_mb: Percentiles,
+    /// 지연을 "그리기 끝"에서 쟀는지 (아니면 UI에 넣은 시각)
+    pub measured_at_render: bool,
+}
+
+impl Summary {
+    /// 1080p 30fps "끊김 없음" 기준: 목표의 95% 이상 표시, 끊김 1% 미만, 95% 간격이 목표의 1.5배 안.
+    pub fn smooth(&self) -> bool {
+        let target_interval = 1000.0 / self.target_fps.max(1) as f32;
+        self.presented_fps >= self.target_fps as f32 * 0.95
+            && (self.stutters as f32) < (self.presented.max(1) as f32 * 0.01)
+            && self.interval_ms.p95 <= target_interval * 1.5
+    }
+
+    /// 화면 왼쪽 위에 겹쳐 보여줄 짧은 글.
+    pub fn overlay(&self, renderer: &str, source: &str) -> String {
+        format!(
+            "{source} · {renderer}\n\
+             {}x{} 목표 {}fps\n\
+             표시 {:.1}fps  (만듦 {:.1}, 버림 {})\n\
+             간격 p95 {:.1}ms  최대 {:.1}ms  끊김 {}\n\
+             지연 평균 {:.1}ms  p95 {:.1}ms\n\
+             변환 {:.2}ms  CPU {:.0}%  메모리 {:.0}MB",
+            self.width,
+            self.height,
+            self.target_fps,
+            self.presented_fps,
+            self.produced_fps,
+            self.dropped,
+            self.interval_ms.p95,
+            self.interval_ms.max,
+            self.stutters,
+            self.latency_ms.avg,
+            self.latency_ms.p95,
+            self.convert_ms.avg,
+            self.cpu_percent.avg,
+            self.rss_mb.max,
+        )
+    }
+}
+
+/// 이 프로세스의 CPU와 메모리를 읽는 도구.
+pub struct ProcessProbe {
+    system: Option<System>,
+    pid: Option<Pid>,
+}
+
+impl ProcessProbe {
+    pub fn new() -> Self {
+        let mut probe = Self {
+            system: System::new().ok(),
+            pid: sysinfo::get_current_pid().ok(),
+        };
+        // CPU 사용률은 두 번 읽은 차이로 계산하므로 한 번 미리 읽어 둔다.
+        probe.sample();
+        probe
+    }
+
+    /// (CPU %, 실제 메모리 MB). 읽을 수 없으면 `None`.
+    pub fn sample(&mut self) -> Option<(f32, f32)> {
+        let pid = self.pid?;
+        let system = self.system.as_mut()?;
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing().with_cpu().with_memory(),
+        );
+        let p = system.process(pid)?;
+        Some((p.cpu_usage(), p.memory() as f32 / (1024.0 * 1024.0)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(id: u64) -> FrameMeta {
+        FrameMeta {
+            id,
+            captured_at: Instant::now(),
+            convert: Duration::from_micros(500),
+            width: 1920,
+            height: 1080,
+        }
+    }
+
+    #[test]
+    fn same_frame_rendered_twice_counts_once() {
+        let stats = VideoStats::new();
+        stats.set_render_hook(true);
+        stats.reset();
+        stats.on_produced(&meta(1));
+        stats.on_shown(meta(1));
+        stats.on_rendered();
+        stats.on_rendered();
+        let s = stats.summary(30);
+        assert_eq!(s.presented, 1);
+        assert_eq!(s.produced, 1);
+    }
+
+    #[test]
+    fn slow_frames_count_as_stutters() {
+        let stats = VideoStats::new();
+        stats.reset();
+        for id in 0..3 {
+            stats.on_shown(meta(id));
+            std::thread::sleep(Duration::from_millis(if id == 1 { 80 } else { 5 }));
+        }
+        let s = stats.summary(30);
+        assert_eq!(s.presented, 3);
+        assert_eq!(s.stutters, 1, "{s:?}");
+    }
+
+    #[test]
+    fn percentiles_of_simple_list() {
+        let p = Percentiles::of(&[1.0, 2.0, 3.0, 4.0, 100.0]);
+        assert_eq!(p.p50, 3.0);
+        assert_eq!(p.max, 100.0);
+        assert!((p.avg - 22.0).abs() < 1e-3);
+    }
+}

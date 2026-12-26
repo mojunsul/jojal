@@ -1,6 +1,6 @@
 [package]
 name = "jojal-signaling"
-description = "G3S에서 돌리는 Jojal 시그널링 서버"
+description = "서버 PC에서 돌리는 Jojal 시그널링 서버"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

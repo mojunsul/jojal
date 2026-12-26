@@ -1,0 +1,48 @@
+[package]
+name = "jojal-app"
+description = "Jojal 데스크톱 앱 (2단계: Slint 통화 화면과 1080p 영상 표시 시험)"
+version.workspace = true
+edition.workspace = true
+# Slint 1.19는 Rust 1.95 이상이 필요하다 (다른 크레이트는 1.85).
+rust-version = "1.95"
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "jojal-app"
+path = "src/main.rs"
+
+[dependencies]
+jojal-core = { path = "../core" }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 이 프로세스의 CPU 사용률과 메모리만 읽는다.
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+# 가볍게 쓰려고 기본 기능을 끄고 필요한 것만 켠다.
+# - backend-winit: 창 만들기 (Mac, Windows, Linux)
+# - renderer-femtovg: OpenGL로 GPU 그리기 (기본)
+# - renderer-software: GPU 없이 CPU로 그리기 (비교와 예비용)
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "compat-1-2",
+    "backend-winit",
+    "renderer-femtovg",
+    "renderer-software",
+    # "accessibility",
+] }
+
+[build-dependencies]
+slint-build = "1.19"
+
+# 워크스페이스는 unsafe 코드를 forbid로 막지만, Slint가 만들어 주는 코드는 안쪽에서
+# allow(unsafe_code)를 쓰므로 이 크레이트만 deny로 둔다 (직접 쓴 코드의 unsafe는 여전히 막힘).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

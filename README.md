@@ -8,7 +8,7 @@
 - **가볍고 빠르게:** 네트워크(통화, 화면 공유)와 화면 그리기 모두
 - **플랫폼:** 1차 macOS, Windows · 2차 Android, iOS
 - **인원:** 보통 5명 이하, 최대 8명
-- **비용:** 상시 서버비 0원. 꼭 필요한 연결 도우미(시그널링, TURN)는 집 미니 PC(G3S)에서
+- **비용:** 상시 서버비 0원. 꼭 필요한 연결 도우미(시그널링, TURN)는 집 서버 PC에서
 - **보안:** 모든 통화는 종단 간 암호화, 친구로 등록한 사람만 연결
 
 ## 기술 스택
@@ -17,8 +17,8 @@
 | --- | --- |
 | 코어 | Rust |
 | 미디어 엔진 | libwebrtc (LiveKit의 Rust 바인딩). 안 맞으면 str0m |
-| NAT 통과 | WebRTC ICE + G3S의 coturn (STUN/TURN) |
-| 시그널링·신원 | G3S의 작은 Rust 웹소켓 서버 + 기기별 ed25519 키 서명 |
+| NAT 통과 | WebRTC ICE + 서버 PC의 coturn (STUN/TURN) |
+| 시그널링·신원 | 서버 PC의 작은 Rust 웹소켓 서버 + 기기별 ed25519 키 서명 |
 | 채팅·제어 메시지 | WebRTC 데이터 채널 |
 | UI | Slint (2단계에서 검증) |
 
@@ -29,19 +29,19 @@ crates/
   protocol/    jojal-protocol: 신원 키(ed25519)와 시그널링 메시지 형식. 서버와 클라이언트가 함께 씀
   core/        jojal-core: 통화 엔진(libwebrtc), 시그널링 클라이언트, 신원·친구 목록 저장
   cli/         jojal-cli: 터미널에서 1:1 음성 통화 (실행 파일 이름 `jojal`)
-  signaling/   jojal-signaling: G3S에서 돌릴 시그널링 서버 (libwebrtc 없이 가볍게 빌드됨)
+  app/         jojal-app: Slint 데스크톱 앱. 통화 화면과 1080p 영상 표시 측정 (2단계)
+  signaling/   jojal-signaling: 서버 PC에서 돌릴 시그널링 서버 (libwebrtc 없이 가볍게 빌드됨)
 spikes/libwebrtc-p2p/      1단계 첫 확인: LiveKit 서버 없이 libwebrtc P2P가 되는지 본 실험
 .github/workflows/ci.yml   macOS, Windows, Linux 빌드·테스트와 의존성 취약점 검사
 ```
 
-UI 앱 크레이트(`crates/app`)는 2단계(Slint UI 검증)에서 추가합니다.
-UI는 화면을 그리는 일만 하고 나머지는 모두 `jojal-core`가 맡기 때문에,
-UI를 바꾸거나 모바일로 옮겨도 코어는 그대로 씁니다.
+앱(`crates/app`)은 화면을 그리는 일만 하고 나머지는 모두 `jojal-core`가 맡기 때문에,
+UI를 바꾸거나 모바일로 옮겨도 코어는 그대로 씁니다. 화면 모양은 `crates/app/ui/app.slint` 한 파일에 있습니다.
 
 ## 1단계: 터미널에서 1:1 음성 통화해 보기
 
 같은 공유기(같은 집, 같은 와이파이)에 있는 컴퓨터 두 대로 시험합니다.
-서로 다른 집끼리는 시그널링 서버를 인터넷에 열고 STUN/TURN(coturn)을 G3S에 올린 뒤에 됩니다(다음 작업).
+서로 다른 집끼리는 시그널링 서버를 인터넷에 열고 STUN/TURN(coturn)을 서버 PC에 올린 뒤에 됩니다(다음 작업).
 
 ### 준비 (두 컴퓨터 모두)
 
@@ -118,7 +118,7 @@ jojal call --server ws://192.168.0.10:8787 --room 우리방
 - 서버는 접속 수, 메시지 크기(64KB), 메시지 속도, 방 인원(8명)에 상한이 있습니다.
 
 아직 안 되는 것: 시그널링 서버와의 연결이 암호화(wss)되지 않습니다. 메시지가 서명되어 있어 가로채기는 막지만,
-누가 어느 방에 들어왔는지는 같은 네트워크에서 보일 수 있습니다. G3S에 올릴 때 HTTPS(TLS)를 붙입니다.
+누가 어느 방에 들어왔는지는 같은 네트워크에서 보일 수 있습니다. 서버 PC에 올릴 때 HTTPS(TLS)를 붙입니다.
 
 ### Quick start (English)
 
@@ -145,9 +145,96 @@ CC=clang-21 CXX=clang++-21 cargo build --release -p jojal-cli -p jojal-signaling
 
 시그널링 서버만 빌드할 때는 libwebrtc가 필요 없어서 이 준비 없이 `cargo build --release -p jojal-signaling`로 됩니다.
 
+## 2단계: 앱 화면으로 통화하고 1080p 영상 표시 재 보기
+
+2단계 목표는 두 가지입니다. Slint로 통화 화면을 만들고, Slint가 1080p 30fps 영상을 끊김 없이 그리는지 재서
+UI를 Slint로 확정할지 정합니다(끊기면 Flutter로 같은 화면을 만들어 비교). 영상 통화와 화면 공유는 3단계라,
+지금은 실제 영상 대신 **시험 영상**을 띄워서 잽니다.
+
+### 빌드
+
+Slint가 Rust 1.95 이상을 요구합니다. 오래된 Rust면 먼저 `rustup update`를 실행하세요.
+
+```sh
+cargo build --release -p jojal-app
+```
+
+실행 파일은 `target/release/jojal-app`(Windows는 `jojal-app.exe`)입니다.
+신원 키와 친구 목록은 CLI(`jojal`)와 같은 폴더를 쓰므로, 1단계에서 추가한 친구가 그대로 보입니다.
+
+### 앱으로 통화하기
+
+1. 1단계처럼 한 컴퓨터에서 시그널링 서버를 켭니다: `target/release/jojal-signaling`
+2. 앱을 켭니다: `target/release/jojal-app`
+3. 왼쪽에서 친구를 확인합니다. 없으면 상대 공개키와 이름을 넣고 **추가**. 내 공개키는 **복사** 버튼으로 복사해 상대에게 보냅니다.
+4. 서버 주소(예: `ws://192.168.0.10:8787`)와 방 이름을 넣고 **통화 시작**.
+   상대는 앱이든 CLI(`jojal call ...`)든 상관없습니다.
+5. 연결되면 가운데 칸이 초록 테두리로 바뀌고, 오른쪽에서 채팅할 수 있습니다.
+   **음소거**를 누르면 상대에게 소리가 가지 않습니다. **끊기**로 끝냅니다.
+
+- 마이크·스피커는 왼쪽 **소리**에서 고릅니다. 마이크가 없는 컴퓨터는 **마이크 대신 시험음 보내기**를 켜세요(CLI의 `--tone`과 같음).
+- 서버 주소, 방 이름, 장치 선택은 다음에 켤 때 그대로 남아 있습니다(신원 키 폴더의 `app.json`).
+- 같은 컴퓨터에서 신원 두 개로 시험하려면 `--home`으로 폴더를 나눕니다: `jojal-app --home /tmp/a`
+- 터미널 창이 함께 뜨는데, 측정 결과와 로그를 보려고 2단계에서는 일부러 남겨 두었습니다.
+
+### 1080p 영상 표시 재기
+
+앱 아래쪽 **1080p 시험** 버튼을 누르면 가운데에 1080p 30fps 시험 영상이 뜨고, 왼쪽 위에 숫자가 1초마다 바뀝니다.
+옆의 목록에서 영상 종류를 고를 수 있습니다.
+
+- **시험 영상 (화면 표시만):** 영상을 만들어 RGBA로 바꾼 뒤 바로 화면에 넣습니다. **UI가 그리는 성능**만 봅니다.
+- **압축해서 되돌려 받기:** 같은 영상을 이 컴퓨터 안의 연결 두 개로 실제로 압축(VP8 등)해 보내고 받아서 풉니다.
+  3단계에서 상대 화면 공유를 받을 때와 같은 길이라, 복호화까지 포함한 비용과 지연을 봅니다.
+
+화면을 보는 대신 정해진 시간만 재고 결과를 출력하게 할 수도 있습니다.
+
+```sh
+target/release/jojal-app --bench                       # 시험 영상, GPU 그리기, 15초
+target/release/jojal-app --bench --source loopback     # 압축해서 되돌려 받기
+target/release/jojal-app --bench --renderer software   # GPU 대신 CPU로 그리기 (비교용)
+target/release/jojal-app --bench --report mac.json     # 결과를 JSON으로도 저장
+```
+
+`--size 1280x720`, `--fps 60`, `--seconds 30`으로 조건을 바꿀 수 있습니다. 처음 2초는 예열이라 빼고 잽니다.
+
+| 항목 | 뜻 |
+| --- | --- |
+| 표시 fps | 화면에 실제로 그려진 서로 다른 프레임 수(초당). 목표 30에 가까워야 함 |
+| 버린 프레임 | 화면이 그리기 전에 다음 프레임이 와서 건너뛴 수 |
+| 프레임 간격, 끊김 | 새 프레임이 그려진 간격. 목표 간격(33ms)의 1.5배보다 길면 끊김 1번 |
+| 지연 | 영상이 만들어진(되돌려 받기는 보낸) 때부터 화면에 그려질 때까지 |
+| RGBA 변환 | 영상 프레임(I420)을 화면용 RGBA로 바꾸는 시간 |
+| CPU | 앱 전체의 CPU 사용률. 100%가 코어 하나 |
+| 메모리 | 앱이 실제로 쓰는 메모리 |
+| 판정 | 표시 fps가 목표의 95% 이상, 끊김이 1% 미만, 간격 95%가 목표의 1.5배 안이면 "끊김 없음" |
+
+화면 위쪽 왼편의 흰·검은 칸은 프레임 번호(2진수)이고, 가운데 흰 상자가 튀면 눈으로도 끊김이 보입니다.
+CPU 그리기(`--renderer software`)는 "다 그렸다" 신호가 없어서, 지연을 UI에 넣은 시각까지만 잽니다.
+
+**부탁:** Mac과 Windows에서 아래 두 줄을 실행해 결과를 알려 주세요. Slint 확정 여부는 이 숫자로 정합니다.
+
+```sh
+target/release/jojal-app --bench
+target/release/jojal-app --bench --source loopback
+```
+
+### Linux에서 앱을 빌드할 때
+
+1단계 준비에 더해 화면 라이브러리가 필요합니다.
+
+```sh
+sudo apt-get install libxkbcommon-dev libxkbcommon-x11-0 libfontconfig1-dev libegl1
+```
+
+### Slint 라이선스
+
+Slint는 GPL-3.0 또는 무료 로열티 프리 라이선스 중 하나를 골라 씁니다. 로열티 프리 라이선스는 앱 안에
+"Made with Slint" 표시(Slint의 `AboutSlint`)를 보여 주는 조건이 있어서, 앱의 **정보** 버튼에 넣어 두었습니다.
+오픈소스로 할지 정할 때 함께 정하면 됩니다.
+
 ## 개발
 
-Rust stable이 필요합니다 ([rustup](https://rustup.rs)으로 설치). Rust 1.85 이상.
+Rust stable이 필요합니다 ([rustup](https://rustup.rs)으로 설치). Rust 1.85 이상, 앱(`jojal-app`)은 1.95 이상.
 
 ```sh
 cargo build --workspace     # 빌드
@@ -162,8 +249,8 @@ Windows는 libwebrtc가 C 런타임을 정적으로(/MT) 링크하므로 `.cargo
 ## 단계별 계획
 
 0. **준비:** 저장소, 워크스페이스, CI
-1. **1:1 음성 (CLI):** 신원 키, 친구 추가, libwebrtc 직접 연결과 음성, G3S 시그널링·coturn ← 지금 (같은 공유기 안 통화까지 됨, G3S 배포와 coturn은 다음)
-2. **Slint UI 검증:** 통화 화면과 1080p 영상 표시 성능 측정
+1. **1:1 음성 (CLI):** 신원 키, 친구 추가, libwebrtc 직접 연결과 음성, 서버 PC의 시그널링·coturn (같은 공유기 안 통화까지 됨, 서버 PC 배포와 coturn은 다음)
+2. **Slint UI 검증:** 통화 화면과 1080p 영상 표시 성능 측정 ← 지금 (앱 통화 화면과 측정 도구까지 됨, Mac·Windows 실측 결과로 확정)
 3. **1:1 화면 공유:** 화면 캡처, 하드웨어 인코딩, 화질 자동 조절
 4. **그룹 통화 (최대 8명):** 메시 연결, 그룹 키, simulcast, 차단·강퇴
 5. **화면 공유 포워딩:** 업로드가 모자랄 때만 업로드가 좋은 참가자를 거쳐 전달
