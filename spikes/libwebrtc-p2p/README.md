@@ -40,7 +40,9 @@ cd spikes/libwebrtc-p2p
 cargo run --release
 ```
 
-macOS와 Windows는 추가 준비가 필요 없습니다.
+macOS는 추가 준비가 필요 없습니다.
+Windows는 libwebrtc가 C 런타임을 정적으로(/MT) 링크하므로, Rust도 `+crt-static`으로 맞춥니다.
+이 설정은 `.cargo/config.toml`에 들어 있어 따로 할 일은 없습니다.
 **Linux는 clang 21 이상이 필요합니다.** 미리 빌드된 libwebrtc가 Chromium의 libc++로 만들어져서
 Ubuntu 24.04 기본 clang 18로는 빌드가 멈춥니다.
 
