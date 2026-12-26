@@ -36,6 +36,11 @@ slint = { version = "1.19", default-features = false, features = [
     # "accessibility",
 ] }
 
+[features]
+# Skia 그리기 (Mac은 Metal, Windows는 Direct3D로 GPU를 씀). 빌드가 무거워 기본으로는 끄고,
+# 비교할 때만 `cargo build --release -p jojal-app --features skia`로 켠다.
+skia = ["slint/renderer-skia"]
+
 [build-dependencies]
 slint-build = "1.19"
 

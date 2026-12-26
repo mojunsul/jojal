@@ -210,12 +210,29 @@ target/release/jojal-app --bench --report mac.json     # 결과를 JSON으로도
 
 화면 위쪽 왼편의 흰·검은 칸은 프레임 번호(2진수)이고, 가운데 흰 상자가 튀면 눈으로도 끊김이 보입니다.
 CPU 그리기(`--renderer software`)는 "다 그렸다" 신호가 없어서, 지연을 UI에 넣은 시각까지만 잽니다.
+GPU를 열지 못하면 앱이 알아서 CPU 그리기로 바꾸고, 결과의 "그리기" 줄에 그렇게 적습니다.
 
-**부탁:** Mac과 Windows에서 아래 두 줄을 실행해 결과를 알려 주세요. Slint 확정 여부는 이 숫자로 정합니다.
+### GPU 그리기 방식 비교: OpenGL과 Skia
+
+기본 GPU 그리기는 OpenGL(Slint의 femtovg)입니다. macOS는 OpenGL을 오래전에 지원 중단해서 느릴 수 있어서,
+Mac은 Metal, Windows는 Direct3D를 쓰는 **Skia** 그리기로도 재 볼 수 있게 해 두었습니다.
+Skia는 빌드가 무겁고(처음에 미리 빌드된 Skia 파일을 내려받음) 앱이 약 9MB 커져서 기본 빌드에서는 뺐습니다.
 
 ```sh
+cargo build --release -p jojal-app --features skia
+target/release/jojal-app --bench --renderer skia
+```
+
+Flutter로 바꾸기 전에 Slint 안에서 고를 수 있는 길이라, OpenGL이 느리면 Skia 결과를 먼저 봅니다.
+
+**부탁:** Mac과 Windows에서 아래를 실행해 결과를 알려 주세요. Slint 확정 여부는 이 숫자로 정합니다.
+
+```sh
+cargo build --release -p jojal-app --features skia
 target/release/jojal-app --bench
+target/release/jojal-app --bench --renderer skia
 target/release/jojal-app --bench --source loopback
+target/release/jojal-app --bench --fps 60
 ```
 
 ### Linux에서 앱을 빌드할 때
