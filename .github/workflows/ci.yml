@@ -1,9 +1,12 @@
 name: CI
 
+# PR에서는 꼭 필요한 것(포맷, clippy, 시험)만 빨리 돌린다.
+# release 빌드와 1080p 측정처럼 무거운 일은 main에 들어갈 때와 손으로 돌릴 때(Actions 탭의 Run workflow)만 한다.
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,9 +21,57 @@ env:
   # libwebrtc 링크가 깨진다. 경고는 clippy의 -D warnings로 막는다.
 
 jobs:
+  # PR에서 바뀐 파일을 보고 무엇을 돌릴지 정한다.
+  # - 문서(.md, docs/)만 바뀌면 빌드와 시험을 건너뛴다.
+  # - 시그널링 서버(crates/signaling)만 바뀌면 앱(jojal-app)은 빌드하지 않는다.
+  #   protocol은 core와 앱이 같이 쓰므로 바뀌면 전부 돌린다.
+  changes:
+    name: 바뀐 곳 확인
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.f.outputs.code }}
+      app: ${{ steps.f.outputs.app }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: f
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "app=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files=$(git diff --name-only "$BASE" "$HEAD")
+          echo "바뀐 파일:"; echo "$files"
+          code=false; app=false
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              *.md|docs/*|LICENSE*) ;;
+              crates/signaling/*) code=true ;;
+              *) code=true; app=true ;;
+            esac
+          done <<< "$files"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "app=$app" >> "$GITHUB_OUTPUT"
+          echo "빌드·시험: $code, 앱 포함: $app" >> "$GITHUB_STEP_SUMMARY"
+
   check:
     name: 빌드와 테스트 (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.os }}
+    env:
+      # 앱을 건너뛸 때 cargo에 넘길 옵션
+      SKIP_APP: ${{ needs.changes.outputs.app == 'true' && ' ' || '--exclude jojal-app' }}
+      # PR이 아니면(main, 손으로 돌림) 무거운 측정까지 한다
+      HEAVY: ${{ github.event_name != 'pull_request' }}
     strategy:
       fail-fast: false
       matrix:
@@ -44,12 +95,14 @@ jobs:
       - name: 포맷 검사
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: 빌드
-        run: cargo build --workspace --all-targets
+        shell: bash
+        run: cargo clippy --workspace $SKIP_APP --all-targets -- -D warnings
+      # 따로 cargo build를 돌리지 않는다. clippy가 모든 대상을 검사하고, cargo test가 시험과 실행 파일을 빌드한다.
       - name: 테스트 (두 피어가 로컬 시그널링 서버를 거쳐 통화하는 테스트 포함)
-        run: cargo test --workspace
+        shell: bash
+        run: cargo test --workspace $SKIP_APP
       - name: 실행 파일 크기 (release)
+        if: env.HEAVY == 'true'
         shell: bash
         run: |
           cargo build --release -p jojal-cli -p jojal-signaling -p jojal-app
@@ -60,6 +113,7 @@ jobs:
       # CI 러너는 GPU가 없는 가상 머신이라 숫자는 참고용이다 (실제 판단은 내 Mac, Windows에서).
       # 러너에 따라 창을 못 띄울 수 있어 실패해도 CI 전체는 통과로 둔다.
       - name: 1080p 영상 표시 측정 (CPU 그리기)
+        if: env.HEAVY == 'true'
         continue-on-error: true
         shell: bash
         run: |
@@ -69,6 +123,7 @@ jobs:
           echo "$out"
           { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: 1080p 영상 표시 측정 (GPU 그리기)
+        if: env.HEAVY == 'true'
         continue-on-error: true
         shell: bash
         run: |
@@ -78,6 +133,7 @@ jobs:
           echo "$out"
           { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: 1080p 압축 후 되돌려 받기 측정 (CPU 그리기)
+        if: env.HEAVY == 'true'
         continue-on-error: true
         shell: bash
         run: |
@@ -87,7 +143,7 @@ jobs:
           echo "$out"
           { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: 측정 결과 올리기
-        if: always()
+        if: always() && env.HEAVY == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: bench-${{ runner.os }}
@@ -96,6 +152,8 @@ jobs:
 
   audit:
     name: 의존성 취약점 검사
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
