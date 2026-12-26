@@ -215,6 +215,11 @@ async fn share_starts_streams_and_stops() {
     }
     let (got, _, size) = watch(a.video.as_mut().unwrap(), 3).await;
     println!("A가 받은 프레임 {got}개, 크기 {size:?}");
+    if got < 5 {
+        // 실패할 때 원인을 보도록 양쪽 숫자를 남긴다 (인코더 이름, 보낸·버린 프레임 수).
+        println!("B 통계: {:?}", b.handle.stats().await);
+        println!("A 통계: {:?}", a.handle.stats().await);
+    }
     assert!(got >= 5, "3초에 프레임이 와야 함 ({got}개)");
 
     b.handle.hang_up().await;
