@@ -81,7 +81,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # 캐시는 main에서만 저장하고 PR은 main 캐시를 읽기만 한다.
+      # PR 브랜치마다 libwebrtc가 든 큰 캐시를 저장하면 저장소 캐시 한도(10GB)를 넘어 서로 밀어내서
+      # 결국 모두 처음부터 빌드하게 된다 (스택 PR 10여 개를 한꺼번에 돌렸을 때 실제로 그랬음).
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: clang 21과 glib, X11 헤더, 화면 라이브러리 설치 (Linux만)
         if: runner.os == 'Linux'
         run: |
