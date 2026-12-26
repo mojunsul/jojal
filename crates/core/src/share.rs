@@ -4,7 +4,8 @@
 //! 공유하지 않을 때는 그 트랙에 프레임을 넣지 않으므로 영상 데이터는 나가지 않는다.
 //! 공유를 시작하면 캡처한 화면을 그 트랙에 넣기만 하면 되어, 연결을 다시 협상(SDP 재교환)하지 않는다.
 //!
-//! 공유를 켜고 끈 사실은 채팅과 별도인 제어용 데이터 채널(`jojal-control`)로 상대에게 알린다.
+//! 공유를 켜고 끈 사실은 채팅과 별도인 제어용 데이터 채널(`jojal-control`, 두 쪽이 번호 100으로
+//! 미리 약속해 각자 만드는 채널)로 상대에게 알린다.
 //! 받는 쪽은 그 알림으로 "공유 중" 화면을 띄우고 닫는다.
 
 use std::sync::{Arc, Mutex};
@@ -22,6 +23,9 @@ use crate::capture::{CaptureConfig, CaptureEvent, ScreenCapture};
 
 /// 제어용 데이터 채널 이름.
 pub(crate) const CONTROL_LABEL: &str = "jojal-control";
+/// 제어용 데이터 채널 번호. 두 쪽이 이 번호로 각자 채널을 만든다(negotiated).
+/// 채팅 채널은 libwebrtc가 0, 1, 2…를 자동으로 고르므로 겹치지 않게 크게 잡는다.
+pub(crate) const CONTROL_CHANNEL_ID: i32 = 100;
 /// 공유 전 영상 소스의 자리 크기 (픽셀). 실제 크기는 첫 화면을 찍을 때 정해진다.
 const IDLE_SIZE: u32 = 16;
 /// 제어 메시지 최대 크기.
