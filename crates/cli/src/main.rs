@@ -100,6 +100,12 @@ struct CallArgs {
     /// 쓸 스피커 번호 (`jojal devices`로 확인, 기본은 시스템 기본 장치)
     #[arg(long)]
     speaker: Option<u16>,
+
+    /// 마이크 대신 시험음(0.5초 삐, 0.5초 쉼)을 보낸다. 높이를 Hz로 줄 수 있다 (기본 440).
+    /// 상대 소리는 그대로 스피커로 들린다. 마이크 없는 컴퓨터에서 소리 전달을 확인할 때 쓴다.
+    #[arg(long, value_name = "HZ", num_args = 0..=1, default_missing_value = "440",
+          value_parser = clap::value_parser!(u32).range(50..=4000), conflicts_with = "mic")]
+    tone: Option<u32>,
 }
 
 #[tokio::main]
@@ -204,13 +210,20 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
             password: args.ice_password,
         }]
     };
+    let tone = args.tone;
     let config = CallConfig {
         server_url: args.server,
         room: args.room.clone(),
         ice_servers,
-        audio: AudioMode::Device {
-            mic: args.mic,
-            speaker: args.speaker,
+        audio: match args.tone {
+            Some(hz) => AudioMode::Tone {
+                hz,
+                speaker: args.speaker,
+            },
+            None => AudioMode::Device {
+                mic: args.mic,
+                speaker: args.speaker,
+            },
         },
     };
 
@@ -220,6 +233,9 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
         "방 '{}'에 들어왔어요. 끝내려면 Ctrl+C 또는 /quit",
         args.room
     );
+    if let Some(hz) = tone {
+        println!("마이크 대신 {hz}Hz 시험음을 보내요 (0.5초 삐, 0.5초 쉼)");
+    }
     println!("연결되면 한 줄을 입력해 채팅을 보낼 수 있어요.");
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();

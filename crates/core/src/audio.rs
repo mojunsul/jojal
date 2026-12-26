@@ -37,6 +37,38 @@ impl ToneGenerator {
     }
 }
 
+/// 0.5초 삐, 0.5초 쉼을 되풀이하는 시험음. 계속 울리는 소리보다 덜 거슬리고,
+/// 끊겼다 이어지므로 소리가 실제로 오가는지 알아보기 쉽다.
+#[derive(Debug, Clone)]
+pub struct Beeper {
+    tone: ToneGenerator,
+    frame: u32,
+}
+
+impl Beeper {
+    /// 한 번 울리는 길이와 쉬는 길이 (10ms 프레임 수).
+    pub const ON_FRAMES: u32 = 50;
+    pub const OFF_FRAMES: u32 = 50;
+
+    pub fn new(hz: f32) -> Self {
+        Self {
+            tone: ToneGenerator::new(hz, 0.2),
+            frame: 0,
+        }
+    }
+
+    /// 다음 10ms(480 샘플, 48kHz 모노). 쉬는 동안은 무음.
+    pub fn next_frame(&mut self) -> Vec<i16> {
+        let on = self.frame < Self::ON_FRAMES;
+        self.frame = (self.frame + 1) % (Self::ON_FRAMES + Self::OFF_FRAMES);
+        if on {
+            self.tone.next_frame()
+        } else {
+            vec![0; AUDIO_FRAME_SAMPLES]
+        }
+    }
+}
+
 /// 샘플이 0을 지나는 횟수로 대략의 주파수(Hz)를 잰다.
 pub fn estimate_hz(samples: &[i16]) -> f32 {
     if samples.len() < 2 {
@@ -57,6 +89,19 @@ pub fn peak(samples: &[i16]) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beeper_alternates_sound_and_silence() {
+        let mut beeper = Beeper::new(440.0);
+        for round in 0..2 {
+            for _ in 0..Beeper::ON_FRAMES {
+                assert!(peak(&beeper.next_frame()) > 1000, "{round}번째 삐가 조용함");
+            }
+            for _ in 0..Beeper::OFF_FRAMES {
+                assert_eq!(peak(&beeper.next_frame()), 0, "{round}번째 쉼에 소리가 남");
+            }
+        }
+    }
 
     #[test]
     fn tone_frequency_round_trip() {

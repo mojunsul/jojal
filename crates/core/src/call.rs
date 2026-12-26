@@ -34,6 +34,7 @@ use libwebrtc::session_description::{SdpType, SessionDescription};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::audio::Beeper;
 use crate::profile::Friends;
 use crate::signaling::{SignalingClient, SignalingEvent};
 
@@ -67,6 +68,14 @@ pub enum AudioMode {
     Device {
         /// 마이크 번호 (`None`이면 기본 장치)
         mic: Option<u16>,
+        /// 스피커 번호 (`None`이면 기본 장치)
+        speaker: Option<u16>,
+    },
+    /// 마이크 대신 시험음(0.5초 삐, 0.5초 쉼)을 보내고, 상대 소리는 스피커로 듣는다.
+    /// 마이크가 없는 컴퓨터에서 상대에게 소리가 가는지 확인할 때 쓴다.
+    Tone {
+        /// 시험음 높이 (Hz)
+        hz: u32,
         /// 스피커 번호 (`None`이면 기본 장치)
         speaker: Option<u16>,
     },
@@ -224,6 +233,7 @@ pub async fn start_call(
     config: CallConfig,
 ) -> Result<(CallHandle, mpsc::UnboundedReceiver<CallEvent>)> {
     let factory = PeerConnectionFactory::default();
+    let mut tone_task: Option<JoinHandle<()>> = None;
     let (audio, local_audio) = match &config.audio {
         AudioMode::Device { mic, speaker } => {
             if !factory.acquire_platform_adm() {
@@ -245,6 +255,45 @@ pub async fn start_call(
             }
             (EngineAudio::Device, None)
         }
+        AudioMode::Tone { hz, speaker } => {
+            if !factory.acquire_platform_adm() {
+                bail!("오디오 장치를 열 수 없음 (스피커가 연결되어 있는지 확인)");
+            }
+            // 마이크는 열지 않고 스피커만 쓴다.
+            factory.set_adm_recording_enabled(false);
+            factory.set_adm_playout_enabled(true);
+            if let Some(i) = speaker {
+                if !factory.set_playout_device(*i) {
+                    factory.release_platform_adm();
+                    bail!("스피커 {i}번을 쓸 수 없음 (`jojal devices`로 번호 확인)");
+                }
+            }
+            let source = NativeAudioSource::new(
+                AudioSourceOptions {
+                    echo_cancellation: false,
+                    noise_suppression: false,
+                    auto_gain_control: false,
+                },
+                AUDIO_SAMPLE_RATE,
+                AUDIO_CHANNELS,
+                100,
+            );
+            let pump = LocalAudio {
+                source: source.clone(),
+            };
+            let hz = *hz as f32;
+            tone_task = Some(tokio::spawn(async move {
+                let mut beeper = Beeper::new(hz);
+                let mut tick = tokio::time::interval(Duration::from_millis(10));
+                loop {
+                    tick.tick().await;
+                    if pump.push(&beeper.next_frame()).await.is_err() {
+                        break;
+                    }
+                }
+            }));
+            (EngineAudio::Tone(source), None)
+        }
         AudioMode::Synthetic => {
             let options = AudioSourceOptions {
                 echo_cancellation: false,
@@ -263,7 +312,10 @@ pub async fn start_call(
         match SignalingClient::connect(&config.server_url, &config.room, identity.clone()).await {
             Ok(j) => j,
             Err(e) => {
-                if matches!(audio, EngineAudio::Device) {
+                if let Some(t) = tone_task {
+                    t.abort();
+                }
+                if audio.uses_platform_adm() {
                     factory.release_platform_adm();
                 }
                 return Err(e);
@@ -296,6 +348,7 @@ pub async fn start_call(
         pending: VecDeque::new(),
         generation: 0,
         retry: None,
+        tone_task,
         pc_tx,
         events: events_tx,
     };
@@ -312,7 +365,15 @@ pub async fn start_call(
 
 enum EngineAudio {
     Device,
+    Tone(NativeAudioSource),
     Synthetic(NativeAudioSource),
+}
+
+impl EngineAudio {
+    /// 운영체제 오디오 장치(스피커 등)를 잡고 있는지.
+    fn uses_platform_adm(&self) -> bool {
+        matches!(self, EngineAudio::Device | EngineAudio::Tone(_))
+    }
 }
 
 /// libwebrtc 콜백에서 엔진으로 넘어오는 일. 콜백은 다른 스레드에서 불리므로 채널로 넘긴다.
@@ -364,6 +425,8 @@ struct Engine {
     pending: VecDeque<PendingCandidate>,
     generation: u64,
     retry: Option<(Instant, PublicKey)>,
+    /// 시험음 모드에서 소리를 계속 넣는 태스크
+    tone_task: Option<JoinHandle<()>>,
     pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
     events: mpsc::UnboundedSender<CallEvent>,
 }
@@ -435,7 +498,10 @@ impl Engine {
                 }
             }
         }
-        if matches!(self.audio, EngineAudio::Device) {
+        if let Some(t) = self.tone_task.take() {
+            t.abort();
+        }
+        if self.audio.uses_platform_adm() {
             self.factory.release_platform_adm();
         }
     }
@@ -539,13 +605,16 @@ impl Engine {
                         bail!("이미 다른 친구와 통화 중");
                     }
                     // 같은 친구의 새 제안: 상대가 다시 시작했거나 재연결하는 것이므로 새로 만든다.
-                    Some(_) => self.teardown(),
+                    Some(_) => {
+                        self.teardown();
+                        self.emit(CallEvent::Connecting {
+                            name: self.name(&from),
+                        });
+                    }
+                    // 친구가 방에 들어왔을 때 이미 "연결하는 중"을 알렸다.
                     None => {}
                 }
                 self.retry = None;
-                self.emit(CallEvent::Connecting {
-                    name: self.name(&from),
-                });
                 let pc = self.new_session(from, false)?;
                 let offer = SessionDescription::parse(&sdp, SdpType::Offer)
                     .map_err(|e| anyhow!("제안 SDP 해석 실패: {e:?}"))?;
@@ -659,7 +728,7 @@ impl Engine {
     fn add_audio_track(&self, pc: &PeerConnection) -> Result<()> {
         let track = match &self.audio {
             EngineAudio::Device => self.factory.create_device_audio_track("jojal-mic"),
-            EngineAudio::Synthetic(source) => self
+            EngineAudio::Tone(source) | EngineAudio::Synthetic(source) => self
                 .factory
                 .create_audio_track("jojal-audio", source.clone()),
         };
