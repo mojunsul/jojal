@@ -20,6 +20,7 @@ use clap::{Parser, Subcommand};
 use jojal_core::call::{
     list_audio_devices, start_call, AudioMode, CallConfig, CallEvent, IceServerConfig,
 };
+use jojal_core::media_key::MediaEncryption;
 use jojal_core::profile::Profile;
 use jojal_core::PublicKey;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -291,6 +292,8 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
         start_share(&handle);
     }
     // 친구별로 받은 화면 프레임 수
+    let mut secure: std::collections::HashMap<String, MediaEncryption> =
+        std::collections::HashMap::new();
     let mut received: std::collections::BTreeMap<String, std::sync::Arc<share::ReceiveCounter>> =
         Default::default();
     let mut probe = probe::ProcessProbe::new();
@@ -339,6 +342,14 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
             }
             _ = stats_tick.tick(), if args.stats_every > 0 => {
                 let peers = handle.stats().await.unwrap_or_default();
+                for p in &peers {
+                    if secure.get(&p.name) != Some(&p.encryption) {
+                        secure.insert(p.name.clone(), p.encryption);
+                        if p.encryption != MediaEncryption::Unknown {
+                            println!("🔒 {} 님 소리·영상: {}", p.name, p.encryption.label());
+                        }
+                    }
+                }
                 if let Some(c) = handle.share_counters() {
                     println!("[내 화면 캡처] 찍은 장 수 {} (캡처 {:.1}ms, 변환 {:.1}ms)", c.frames, c.capture_ms, c.convert_ms);
                     for p in &peers {

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use jojal_core::call::{start_call, AudioMode, CallConfig, CallEvent, CallHandle};
 use jojal_core::capture::CaptureConfig;
+use jojal_core::media_key::MediaEncryption;
 use jojal_core::profile::Profile;
 use jojal_core::Identity;
 use slint::{Model, VecModel, Weak};
@@ -124,11 +125,20 @@ async fn run(
             }
             _ = stats_tick.tick() => {
                 let Some((handle, _)) = &call else { continue };
+                let peers = handle.stats().await.unwrap_or_default();
+                let secure: Vec<(String, bool)> = peers
+                    .iter()
+                    .map(|p| (p.name.clone(), p.encryption == MediaEncryption::Ok))
+                    .collect();
+                ui(&window, move |w| {
+                    for (name, ok) in &secure {
+                        set_peer_secure(w, name, *ok);
+                    }
+                });
                 let mine = handle.is_sharing();
                 if !mine && !remote_sharing {
                     continue;
                 }
-                let peers = handle.stats().await.unwrap_or_default();
                 let mut lines = Vec::new();
                 if mine {
                     for p in &peers {
@@ -359,18 +369,21 @@ fn reset_peer(w: &AppWindow) {
 /// 친구 칸을 이름으로 찾아 고치거나 새로 넣는다.
 fn upsert_peer(w: &AppWindow, name: &str, state: &str, connected: bool) {
     with_peers(w, |model| {
-        let item = |sharing| PeerItem {
+        let item = |sharing, secure| PeerItem {
             name: name.into(),
             state_text: state.into(),
             connected,
             sharing,
+            secure: secure && connected,
         };
         match find_peer(model, name) {
             Some(i) => {
-                let sharing = model.row_data(i).map(|p| p.sharing).unwrap_or(false);
-                model.set_row_data(i, item(sharing));
+                let old = model.row_data(i);
+                let sharing = old.as_ref().map(|p| p.sharing).unwrap_or(false);
+                let secure = old.as_ref().map(|p| p.secure).unwrap_or(false);
+                model.set_row_data(i, item(sharing, secure));
             }
-            None => model.push(item(false)),
+            None => model.push(item(false, false)),
         }
     });
     refresh_connected(w);
@@ -382,6 +395,20 @@ fn set_peer_sharing(w: &AppWindow, name: &str, sharing: bool) {
             if let Some(mut p) = model.row_data(i) {
                 p.sharing = sharing;
                 model.set_row_data(i, p);
+            }
+        }
+    });
+}
+
+/// 친구 소리·영상을 종단 간 암호화로 풀고 있는지 칸에 표시한다.
+fn set_peer_secure(w: &AppWindow, name: &str, secure: bool) {
+    with_peers(w, |model| {
+        if let Some(i) = find_peer(model, name) {
+            if let Some(mut p) = model.row_data(i) {
+                if p.secure != secure {
+                    p.secure = secure;
+                    model.set_row_data(i, p);
+                }
             }
         }
     });

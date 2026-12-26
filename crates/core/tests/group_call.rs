@@ -11,6 +11,7 @@ use jojal_core::call::{
     start_call, AudioMode, CallConfig, CallEvent, CallHandle, RemoteAudio, RemoteVideo,
 };
 use jojal_core::capture::{CaptureConfig, CaptureTarget};
+use jojal_core::media_key::MediaEncryption;
 use jojal_core::profile::Friends;
 use jojal_core::Identity;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -348,6 +349,90 @@ async fn eight_friends_connect() {
         member.wait_connected(n - 1, 60).await;
     }
     println!("8명 모두 서로 연결됨 (연결 {}개)", n * (n - 1) / 2);
+    for member in m {
+        member.handle.hang_up().await;
+    }
+}
+
+/// 소리가 종단 간 암호화되어 오고, 한 명이 나가 키가 바뀐 뒤에도 남은 사람끼리 계속 들린다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn media_is_encrypted_and_survives_rekey() {
+    let n = 3;
+    let mut m = group("e2ee-room", n, |_, _| true).await;
+    for member in m.iter_mut() {
+        member.wait_connected(n - 1, 30).await;
+    }
+    let tones = [300.0f32, 450.0, 600.0];
+    let pumps: Vec<_> = m
+        .iter()
+        .zip(&tones)
+        .map(|(member, hz)| spawn_tone(&member.handle, *hz))
+        .collect();
+    for member in m.iter_mut() {
+        while member.audio.len() < n - 1 {
+            member
+                .wait("소리 출구", 10, |e| {
+                    matches!(e, CallEvent::RemoteAudio { .. })
+                })
+                .await;
+        }
+    }
+
+    // 다(600Hz)는 가와 나의 소리를 들어야 하고, 모든 친구의 프레임을 풀고 있어야 한다.
+    let check = |stats: &[jojal_core::call::PeerStats]| {
+        for p in stats {
+            assert_eq!(
+                p.encryption,
+                MediaEncryption::Ok,
+                "{} 프레임 풀기 상태: {:?}",
+                p.name,
+                p.encryption
+            );
+        }
+    };
+    for (from, hz) in [("가", 300.0f32), ("나", 450.0)] {
+        let (loud, got) = listen(m[2].audio.get_mut(from).unwrap(), 2).await;
+        println!("다 ← {from}: 소리 프레임 {loud}, {got:.0}Hz");
+        assert!(
+            loud > 50 && (got - hz).abs() < 25.0,
+            "{from} 소리 ({loud}, {got})"
+        );
+    }
+    let stats = m[2].handle.stats().await.unwrap();
+    assert_eq!(stats.len(), 2);
+    check(&stats);
+
+    // 가가 나가면 나와 다는 새 키로 바꾼다. 바꾼 뒤에도 서로 들린다.
+    let leaving = m.remove(0);
+    leaving.handle.hang_up().await;
+    for member in m.iter_mut() {
+        member
+            .wait(
+                "가 나감",
+                10,
+                |e| matches!(e, CallEvent::PeerLeft { name } if name == "가"),
+            )
+            .await;
+    }
+    // 새 키를 나눠 주고 바꾸기까지 1초. 넉넉히 기다린 뒤 다시 듣는다.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let (loud, got) = listen(m[1].audio.get_mut("나").unwrap(), 2).await;
+    println!("키 바꾼 뒤 다 ← 나: 소리 프레임 {loud}, {got:.0}Hz");
+    assert!(
+        loud > 50 && (got - 450.0).abs() < 25.0,
+        "키 바꾼 뒤 나 소리 ({loud}, {got})"
+    );
+    let (loud, got) = listen(m[0].audio.get_mut("다").unwrap(), 2).await;
+    println!("키 바꾼 뒤 나 ← 다: 소리 프레임 {loud}, {got:.0}Hz");
+    assert!(
+        loud > 50 && (got - 600.0).abs() < 25.0,
+        "키 바꾼 뒤 다 소리 ({loud}, {got})"
+    );
+    check(&m[1].handle.stats().await.unwrap());
+
+    for p in pumps {
+        p.abort();
+    }
     for member in m {
         member.handle.hang_up().await;
     }

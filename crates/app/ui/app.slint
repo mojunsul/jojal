@@ -18,6 +18,8 @@ export struct PeerItem {
     state-text: string,
     connected: bool,
     sharing: bool,
+    // 친구 소리·영상을 종단 간 암호화로 풀고 있음
+    secure: bool,
 }
 
 export struct FriendItem {
@@ -55,6 +57,7 @@ component PeerTile inherits Rectangle {
     in property <string> state-text;
     in property <bool> connected;
     in property <bool> sharing;
+    in property <bool> secure;
     background: Palette.panel;
     border-radius: 12px;
 
@@ -87,6 +90,12 @@ component PeerTile inherits Rectangle {
             color: root.connected ? Palette.good : Palette.muted-text;
             horizontal-alignment: center;
             font-size: 14px;
+        }
+        if root.secure: Text {
+            text: "종단 간 암호화됨";
+            color: Palette.muted-text;
+            horizontal-alignment: center;
+            font-size: 12px;
         }
     }
 }
@@ -438,6 +447,7 @@ export component AppWindow inherits Window {
                         state-text: p.state-text;
                         connected: p.connected;
                         sharing: p.sharing;
+                        secure: p.secure;
                     }
                 }
                 if root.video-on && !root.remote-sharing: Image {
