@@ -929,19 +929,15 @@ impl Engine {
             self.quit = Some(format!("방장({by} 님)이 나를 방에서 내보냈어요"));
             return;
         }
-        let Some(target) = self
-            .order
-            .iter()
-            .chain(self.sessions.keys())
-            .find(|k| k.to_string() == key)
-            .copied()
-        else {
-            // 아직 모르는 키여도 이번 통화에서는 잇지 않는다.
-            if let Ok(k) = key.parse::<PublicKey>() {
-                self.banned.insert(k);
-            }
+        // 내보내진 사람이 먼저 끊겨 서버의 "나감" 알림이 먼저 왔을 수 있다.
+        // 그래도 내보냄을 알리고, 이번 통화에서는 다시 잇지 않는다.
+        let Ok(target) = key.parse::<PublicKey>() else {
+            log::warn!("내보내기 키 형식이 틀림");
             return;
         };
+        if target == self.me || self.banned.contains(&target) {
+            return;
+        }
         self.remove_banned(target);
         self.emit(CallEvent::PeerKicked {
             name: self.name(&target),
