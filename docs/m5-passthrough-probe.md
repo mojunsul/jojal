@@ -6,7 +6,7 @@
 ## 결론
 
 된다. libwebrtc(LiveKit 0.5.2)를 다시 빌드할 필요는 없고, Rust와 C++ 사이를 잇는 webrtc-sys에
-작은 패치(C++ 약 120줄, Rust 약 110줄)만 필요하다. 세 OS(Linux, Mac, Windows) CI에서 패치가 빌드되고
+작은 패치(C++ 약 170줄, Rust 약 100줄)만 필요하다. 세 OS(Linux, Mac, Windows) CI에서 패치가 빌드되고
 VP8과 H264 둘 다 전달 시험을 통과했다.
 
 ## 무엇을 패치했나
