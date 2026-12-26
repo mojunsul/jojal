@@ -87,7 +87,11 @@ async fn hidden_ip_call_goes_through_turn() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let a = ha.stats().await.unwrap();
     println!("A 길: {:?}, RTT {:?}", a[0].stats.route, a[0].stats.rtt_ms);
-    assert_eq!(a[0].stats.route.as_deref(), Some("relay"), "A는 TURN 중계로만 나가야 함");
+    assert_eq!(
+        a[0].stats.route.as_deref(),
+        Some("relay"),
+        "A는 TURN 중계로만 나가야 함"
+    );
     ha.hang_up().await;
     hb.hang_up().await;
 }
