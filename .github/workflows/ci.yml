@@ -113,14 +113,6 @@ jobs:
         env:
           JOJAL_SCREEN_TEST: "1"
         run: xvfb-run -a -s "-screen 0 1920x1080x24" cargo test -p jojal-core --lib real_screen -- --nocapture
-      # 가벼운 정보: 이 러너에서 쓸 수 있는 영상 인코더 (디버그 빌드로 바로 확인)
-      - name: 영상 인코더 목록 (참고용)
-        continue-on-error: true
-        shell: bash
-        run: |
-          out=$(cargo run -q -p jojal-cli -- codecs 2>&1 | grep -v '^\[OpenH264\]') || true
-          echo "$out"
-          { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: 실행 파일 크기 (release)
         if: env.HEAVY == 'true'
         shell: bash
