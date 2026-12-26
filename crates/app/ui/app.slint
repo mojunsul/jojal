@@ -12,6 +12,14 @@ export struct ChatLine {
     mine: bool,
 }
 
+// 통화 중인 친구 한 명 (그룹 통화 칸)
+export struct PeerItem {
+    name: string,
+    state-text: string,
+    connected: bool,
+    sharing: bool,
+}
+
 export struct FriendItem {
     name: string,
     short-key: string,
@@ -46,6 +54,7 @@ component PeerTile inherits Rectangle {
     in property <string> name;
     in property <string> state-text;
     in property <bool> connected;
+    in property <bool> sharing;
     background: Palette.panel;
     border-radius: 12px;
 
@@ -74,8 +83,42 @@ component PeerTile inherits Rectangle {
             }
         }
         Text {
-            text: root.state-text;
+            text: root.sharing ? root.state-text + " · 화면 공유 중" : root.state-text;
             color: root.connected ? Palette.good : Palette.muted-text;
+            horizontal-alignment: center;
+            font-size: 14px;
+        }
+    }
+}
+
+// 친구가 아무도 없을 때 무대에 띄우는 안내
+component EmptyStage inherits Rectangle {
+    in property <string> text;
+    background: Palette.panel;
+    border-radius: 12px;
+    VerticalLayout {
+        alignment: center;
+        spacing: 12px;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 96px;
+                height: 96px;
+                border-radius: 48px;
+                background: Palette.line;
+                Text {
+                    text: "?";
+                    color: white;
+                    font-size: 36px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        Text {
+            text: root.text;
+            color: Palette.muted-text;
             horizontal-alignment: center;
             font-size: 14px;
         }
@@ -109,9 +152,12 @@ export component AppWindow inherits Window {
     // "idle"(통화 전), "starting"(서버 접속 중), "in-call"(방 안)
     in property <string> call-phase: "idle";
     in property <string> status-text: "친구와 같은 서버 주소, 같은 방 이름으로 통화를 시작하세요";
-    in property <string> peer-name;
-    in property <string> peer-state: "통화 전";
+    // 통화 중인 친구들 (그룹 통화면 여러 명)
+    in property <[PeerItem]> peers;
+    in property <string> idle-text: "통화 전";
     in property <bool> peer-connected;
+    // 지금 화면에 나오는 공유자 이름
+    in property <string> remote-sharer;
     in-out property <bool> muted;
     in property <[ChatLine]> chat;
     in property <bool> chat-ready;
@@ -371,12 +417,28 @@ export component AppWindow inherits Window {
                 border-radius: 12px;
                 clip: true;
 
-                if !root.video-on && !root.remote-sharing: PeerTile {
+                if !root.video-on && !root.remote-sharing && root.peers.length == 0: EmptyStage {
                     width: parent.width;
                     height: parent.height;
-                    name: root.peer-name;
-                    state-text: root.peer-state;
-                    connected: root.peer-connected;
+                    text: root.idle-text;
+                }
+                // 친구 칸: 1명이면 가득, 2명이면 2칸, 3~4명이면 2×2, 5~7명이면 3열
+                if !root.video-on && !root.remote-sharing && root.peers.length > 0: Rectangle {
+                    property <int> cols: root.peers.length <= 1 ? 1 : root.peers.length <= 4 ? 2 : 3;
+                    property <int> rows: ceil(root.peers.length / cols);
+                    property <length> gap: 8px;
+                    property <length> tile-w: (self.width - gap * (cols - 1)) / cols;
+                    property <length> tile-h: (self.height - gap * (rows - 1)) / rows;
+                    for p[i] in root.peers: PeerTile {
+                        x: mod(i, parent.cols) * (parent.tile-w + parent.gap);
+                        y: floor(i / parent.cols) * (parent.tile-h + parent.gap);
+                        width: parent.tile-w;
+                        height: parent.tile-h;
+                        name: p.name;
+                        state-text: p.state-text;
+                        connected: p.connected;
+                        sharing: p.sharing;
+                    }
                 }
                 if root.video-on && !root.remote-sharing: Image {
                     width: parent.width;
@@ -384,12 +446,27 @@ export component AppWindow inherits Window {
                     source: root.video-frame;
                     image-fit: contain;
                 }
-                // 상대가 공유한 화면 (영상 시험보다 먼저 보여준다)
+                // 친구가 공유한 화면 (영상 시험보다 먼저 보여준다)
                 if root.remote-sharing: Image {
                     width: parent.width;
                     height: parent.height;
                     source: root.remote-frame;
                     image-fit: contain;
+                }
+                if root.remote-sharing && root.remote-sharer != "": Rectangle {
+                    x: parent.width - self.width - 12px;
+                    y: 12px;
+                    width: sharer-text.preferred-width + 20px;
+                    height: 28px;
+                    background: #000000b0;
+                    border-radius: 14px;
+                    sharer-text := Text {
+                        x: 10px;
+                        text: root.remote-sharer + " 님의 화면";
+                        color: white;
+                        vertical-alignment: center;
+                        height: parent.height;
+                    }
                 }
                 if root.remote-sharing && root.show-share-stats && root.share-stats != "": Rectangle {
                     x: 12px;
