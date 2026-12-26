@@ -144,6 +144,7 @@ async fn start(
         room: room.clone(),
         ice_servers: vec![],
         audio,
+        share: Default::default(),
     };
     match start_call(identity.clone(), friends, config).await {
         Ok((handle, events)) => {

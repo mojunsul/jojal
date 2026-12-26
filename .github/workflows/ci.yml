@@ -102,12 +102,25 @@ jobs:
           out=$( { run $cli sources; run $cli capture-test --share-source screen --seconds 3; } 2>&1 ) || true
           echo "$out"
           { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      # M3: 컴퓨터 한 대 안에서 화면 공유 전체 길(시험 영상 → 압축 → 전송 → 풀기)을 잰다.
+      # 어떤 인코더(하드웨어 여부)를 쓰는지, 비트레이트 상한을 지키는지 본다. 숫자는 참고용.
+      - name: 화면 공유 1080p 측정 (참고용)
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          cli=target/release/jojal
+          out=$( { $cli codecs; $cli share-bench --share-source test --seconds 15 --report "share-${RUNNER_OS}.json"; } 2>&1 | grep -v '^\[OpenH264\]' ) || true
+          echo "$out"
+          { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: 측정 결과 올리기
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: bench-${{ runner.os }}
-          path: bench-*.json
+          path: |
+            bench-*.json
+            share-*.json
           if-no-files-found: ignore
 
   audit:

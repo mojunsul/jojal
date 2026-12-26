@@ -7,6 +7,8 @@
 //! jojal friend add 민수 <민수의 공개키>       친구 추가
 //! jojal call --server ws://192.168.0.10:8787 --room 우리방
 //! jojal sources                             공유할 수 있는 화면과 창 목록
+//! jojal codecs                              쓸 수 있는 영상 인코더 (하드웨어 여부)
+//! jojal share-bench --share-source screen   컴퓨터 한 대에서 화면 공유 비트레이트·CPU 재기
 //! jojal capture-test --seconds 5            화면 캡처만 돌려서 속도와 CPU 재기
 //! ```
 
@@ -22,6 +24,7 @@ use jojal_core::profile::Profile;
 use jojal_core::PublicKey;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+mod bench;
 mod probe;
 mod share;
 
@@ -55,8 +58,14 @@ enum Command {
     /// 공유할 수 있는 화면과 창 목록을 보여준다
     Sources,
 
+    /// 이 컴퓨터에서 쓸 수 있는 영상 인코더(하드웨어, 소프트웨어)를 보여준다
+    Codecs,
+
     /// 화면 캡처만 돌려서 찍히는 장 수, 변환 시간, CPU 사용률을 잰다
     CaptureTest(share::CaptureTestArgs),
+
+    /// 컴퓨터 한 대에서 화면 공유 전체(캡처, 압축, 전송, 풀기)를 돌려 비트레이트와 CPU를 잰다
+    ShareBench(bench::ShareBenchArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -125,6 +134,9 @@ struct CallArgs {
     #[command(flatten)]
     share_opts: share::ShareArgs,
 
+    #[command(flatten)]
+    quality: share::QualityArgs,
+
     /// 받거나 보내는 화면 공유 숫자를 몇 초마다 보여줄지 (0이면 안 보여줌)
     #[arg(long, default_value_t = 5)]
     stats_every: u64,
@@ -155,8 +167,10 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Devices => devices(),
         Command::Call(args) => call(&profile, args).await,
         Command::Sources => share::sources(),
+        Command::Codecs => share::codecs(),
         // 캡처는 자기 스레드에서 돌고, 여기서는 1초마다 숫자만 읽으므로 막아도 괜찮다.
         Command::CaptureTest(args) => tokio::task::block_in_place(|| share::capture_test(args)),
+        Command::ShareBench(args) => bench::share_bench(args).await,
     }
 }
 
@@ -250,6 +264,7 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
                 speaker: args.speaker,
             },
         },
+        share: args.quality.to_settings(),
     };
 
     println!("내 공개키: {}", identity.public_key());
@@ -276,6 +291,7 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
         start_share(&handle);
     }
     let received = std::sync::Arc::new(share::ReceiveCounter::default());
+    let mut probe = probe::ProcessProbe::new();
     let mut stats_tick =
         tokio::time::interval(std::time::Duration::from_secs(args.stats_every.max(1)));
     stats_tick.tick().await;
@@ -318,11 +334,23 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
                 }
             }
             _ = stats_tick.tick(), if args.stats_every > 0 => {
+                let stats = handle.stats().await.unwrap_or_default();
                 if let Some(c) = handle.share_counters() {
-                    println!("[내 화면 공유] 찍은 장 수 {} (캡처 {:.1}ms, 변환 {:.1}ms)", c.frames, c.capture_ms, c.convert_ms);
+                    println!("[내 화면 캡처] 찍은 장 수 {} (캡처 {:.1}ms, 변환 {:.1}ms)", c.frames, c.capture_ms, c.convert_ms);
+                    if let Some(line) = stats.send_line() {
+                        println!("[내 화면 전송] {line}");
+                    }
                 }
                 if let Some(line) = received.report() {
                     println!("[받는 화면] {line}");
+                    if let Some(line) = stats.recv_line() {
+                        println!("[받는 화면 수신] {line}");
+                    }
+                }
+                if let Some((cpu, mem)) = probe.sample() {
+                    if handle.is_sharing() || received.has_frames() {
+                        println!("[이 프로그램] CPU {cpu:.0}% (코어 하나 = 100%), 메모리 {mem:.0}MB");
+                    }
                 }
             }
             _ = tokio::signal::ctrl_c() => {
