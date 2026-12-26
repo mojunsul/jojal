@@ -48,7 +48,9 @@ jobs:
       - name: 빌드
         run: cargo build --workspace --all-targets
       - name: 테스트 (두 피어가 로컬 시그널링 서버를 거쳐 통화하는 테스트 포함)
-        run: cargo test --workspace
+        # 통화 시험은 한 프로세스에서 libwebrtc 연결을 여럿 띄운다. 느린 CI 기기(특히 Mac)에서
+        # 여러 시험이 한꺼번에 돌면 CPU가 모자라 영상이 멎으므로 하나씩 돌린다.
+        run: cargo test --workspace -- --test-threads=1
       - name: 실제 화면 캡처 시험 (Linux, 가상 화면 Xvfb)
         if: runner.os == 'Linux'
         env:
