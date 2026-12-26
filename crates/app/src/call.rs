@@ -4,13 +4,16 @@
 //! 둘 사이는 채널(UI → 엔진)과 `upgrade_in_event_loop`(엔진 → UI)로만 오간다.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use jojal_core::call::{start_call, AudioMode, CallConfig, CallEvent, CallHandle};
+use jojal_core::capture::CaptureConfig;
 use jojal_core::profile::Profile;
 use jojal_core::Identity;
 use slint::{Model, VecModel, Weak};
 use tokio::sync::mpsc;
 
+use crate::share::{show_remote, RemoteSlot};
 use crate::{AppWindow, ChatLine};
 
 /// UI가 통화 조종 태스크에 보내는 일.
@@ -25,6 +28,8 @@ pub enum UiCommand {
     HangUp,
     SetMuted(bool),
     SendChat(String),
+    StartShare(CaptureConfig),
+    StopShare,
 }
 
 /// 통화 조종 태스크를 시작하고, 일을 보낼 입구를 돌려준다.
@@ -46,6 +51,11 @@ async fn run(
     profile: Profile,
 ) {
     let mut call: Option<(CallHandle, mpsc::UnboundedReceiver<CallEvent>)> = None;
+    let remote = RemoteSlot::new(window.clone());
+    // 상대가 공유 중인지 (통계를 읽을지 정할 때 쓴다)
+    let mut remote_sharing = false;
+    let mut stats_tick = tokio::time::interval(Duration::from_secs(2));
+    stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let event = async {
             match call.as_mut() {
@@ -67,7 +77,9 @@ async fn run(
                         if let Some((handle, _)) = call.take() {
                             handle.hang_up().await;
                         }
+                        remote_sharing = false;
                         ui(&window, |w| {
+                            reset_share(w);
                             reset_peer(w);
                             w.set_call_phase("idle".into());
                             w.set_status_text("통화를 끝냈어요".into());
@@ -76,6 +88,28 @@ async fn run(
                     UiCommand::SetMuted(muted) => {
                         if let Some((handle, _)) = &call {
                             let _ = handle.set_muted(muted);
+                        }
+                    }
+                    UiCommand::StartShare(config) => {
+                        let Some((handle, _)) = &call else {
+                            ui(&window, |w| w.set_share_starting(false));
+                            continue;
+                        };
+                        // 캡처 객체를 만드는 동안 잠깐 막힐 수 있다 (권한 확인 등).
+                        let result = tokio::task::block_in_place(|| handle.start_share(config));
+                        ui(&window, move |w| {
+                            w.set_share_starting(false);
+                            match result {
+                                Ok(()) => w.set_sharing(true),
+                                Err(e) => w.set_status_text(
+                                    format!("화면 공유를 시작하지 못했어요: {e:#}").into(),
+                                ),
+                            }
+                        });
+                    }
+                    UiCommand::StopShare => {
+                        if let Some((handle, _)) = &call {
+                            handle.stop_share();
                         }
                     }
                     UiCommand::SendChat(text) => {
@@ -87,10 +121,41 @@ async fn run(
                     }
                 }
             }
+            _ = stats_tick.tick() => {
+                let Some((handle, _)) = &call else { continue };
+                let mine = handle.is_sharing();
+                if !mine && !remote_sharing {
+                    continue;
+                }
+                let stats = handle.stats().await.unwrap_or_default();
+                let mut lines = Vec::new();
+                if mine {
+                    if let Some(l) = stats.send_line() {
+                        lines.push(format!("보내기 {l}"));
+                    }
+                }
+                if remote_sharing {
+                    if let Some(l) = stats.recv_line() {
+                        lines.push(format!("받기 {l}"));
+                    }
+                }
+                let text = lines.join("\n");
+                ui(&window, move |w| w.set_share_stats(text.into()));
+            }
             ev = event => {
                 match ev {
+                    Some(CallEvent::RemoteVideo(video)) => {
+                        tokio::spawn(show_remote(video, remote.clone()));
+                    }
                     Some(ev) => {
                         let stopped = matches!(ev, CallEvent::Stopped { .. });
+                        match &ev {
+                            CallEvent::RemoteShare { sharing, .. } => remote_sharing = *sharing,
+                            CallEvent::PeerLeft { .. }
+                            | CallEvent::ConnectionLost { .. }
+                            | CallEvent::Stopped { .. } => remote_sharing = false,
+                            _ => {}
+                        }
                         show_event(&window, ev);
                         if stopped {
                             call = None;
@@ -206,19 +271,52 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         CallEvent::ChatReady { .. } => ui(window, |w| w.set_chat_ready(true)),
         CallEvent::Chat { name, text } => ui(window, move |w| push_chat(w, &name, &text, false)),
         CallEvent::RemoteAudio(_) => {}
-        // 화면 공유 화면은 M3 앱 PR에서 붙인다.
-        CallEvent::RemoteVideo(_)
-        | CallEvent::RemoteShare { .. }
-        | CallEvent::ShareStarted { .. }
-        | CallEvent::ShareResized { .. }
-        | CallEvent::ShareStopped { .. } => {}
+        // 받은 화면은 통화 조종 태스크가 따로 그린다.
+        CallEvent::RemoteVideo(_) => {}
+        CallEvent::RemoteShare { name, sharing } => ui(window, move |w| {
+            w.set_remote_sharing(sharing);
+            if !sharing {
+                w.set_share_stats("".into());
+            }
+            w.set_status_text(
+                if sharing {
+                    format!("{name} 님이 화면을 공유하고 있어요")
+                } else {
+                    format!("{name} 님이 화면 공유를 멈췄어요")
+                }
+                .into(),
+            );
+        }),
+        CallEvent::ShareStarted { width, height } => ui(window, move |w| {
+            w.set_sharing(true);
+            w.set_sharing_text(format!("내 화면을 공유하고 있어요 ({width}x{height})").into());
+        }),
+        CallEvent::ShareResized { width, height } => ui(window, move |w| {
+            w.set_sharing_text(format!("내 화면을 공유하고 있어요 ({width}x{height})").into());
+        }),
+        CallEvent::ShareStopped { reason } => ui(window, move |w| {
+            w.set_sharing(false);
+            w.set_sharing_text("내 화면을 공유하고 있어요".into());
+            if !w.get_remote_sharing() {
+                w.set_share_stats("".into());
+            }
+            w.set_status_text(
+                match reason {
+                    Some(r) => format!("화면 공유가 멈췄어요: {r}"),
+                    None => "화면 공유를 멈췄어요".to_owned(),
+                }
+                .into(),
+            );
+        }),
         CallEvent::PeerLeft { name } => ui(window, move |w| {
+            w.set_remote_sharing(false);
             w.set_peer_state("나갔어요".into());
             w.set_peer_connected(false);
             w.set_chat_ready(false);
             w.set_status_text(format!("{name} 님이 나갔어요").into());
         }),
         CallEvent::ConnectionLost { name, reason } => ui(window, move |w| {
+            w.set_remote_sharing(false);
             w.set_peer_connected(false);
             w.set_chat_ready(false);
             w.set_peer_state("연결 끊김".into());
@@ -226,11 +324,19 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         }),
         CallEvent::Warning(msg) => ui(window, move |w| w.set_status_text(msg.into())),
         CallEvent::Stopped { reason } => ui(window, move |w| {
+            reset_share(w);
             reset_peer(w);
             w.set_call_phase("idle".into());
             w.set_status_text(format!("서버 연결이 끊겨 통화가 끝났어요: {reason}").into());
         }),
     }
+}
+
+fn reset_share(w: &AppWindow) {
+    w.set_sharing(false);
+    w.set_share_starting(false);
+    w.set_remote_sharing(false);
+    w.set_share_stats("".into());
 }
 
 fn reset_peer(w: &AppWindow) {

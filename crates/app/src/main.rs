@@ -1,6 +1,7 @@
 //! `jojal-app`: Jojal 데스크톱 앱 (2단계 프로토타입).
 //!
 //! - 통화 화면: 친구 추가, 서버·방 입력, 통화 시작/끊기, 음소거, 채팅
+//! - 화면 공유: 창이나 화면을 골라 공유하고, 상대가 공유한 화면을 본다 (M3)
 //! - 1080p 영상 표시 시험: 시험 영상(또는 압축 후 되돌려 받은 영상)을 화면에 띄우고
 //!   표시 fps, 끊김, 지연, CPU, 메모리를 잰다. 3단계 화면 공유 전에 Slint가 영상을
 //!   끊김 없이 그릴 수 있는지 확인하는 것이 목적이다.
@@ -14,6 +15,7 @@
 
 mod call;
 mod settings;
+mod share;
 mod stats;
 mod video;
 
@@ -218,6 +220,7 @@ fn run(args: Args) -> Result<i32> {
         profile.clone(),
     );
     wire_call(&window, &commands, &profile);
+    share::wire(&window, &commands, rt.handle());
     wire_friends(&window, &profile, identity.public_key());
 
     // 영상 시험
