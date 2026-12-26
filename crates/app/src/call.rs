@@ -285,6 +285,7 @@ async fn start(
         ice_servers: vec![],
         audio,
         share: Default::default(),
+        hide_ip: false,
     };
     match start_call(identity.clone(), friends, config).await {
         Ok((handle, events)) => {

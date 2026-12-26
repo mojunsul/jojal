@@ -35,7 +35,9 @@ use libwebrtc::peer_connection::{
     BitrateSettings, OfferOptions, PeerConnection, PeerConnectionState,
 };
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
-use libwebrtc::peer_connection_factory::{IceServer, PeerConnectionFactory, RtcConfiguration};
+use libwebrtc::peer_connection_factory::{
+    IceServer, IceTransportsType, PeerConnectionFactory, RtcConfiguration,
+};
 use libwebrtc::rtp_sender::RtpSender;
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use tokio::sync::{mpsc, oneshot};
@@ -116,6 +118,10 @@ pub struct CallConfig {
     pub audio: AudioMode,
     /// 화면 공유 화질 (코덱, 비트레이트 상한, 낮추는 방식)
     pub share: ShareSettings,
+    /// IP 숨기기: 항상 TURN 서버(서버 PC)를 거쳐서, 친구는 내 IP 대신 TURN 서버 주소만 본다.
+    /// `ice_servers`에 `turn:`이나 `turns:` 주소가 있어야 한다. 직접 연결보다 지연이 조금 늘고
+    /// TURN 서버의 업로드를 쓴다.
+    pub hide_ip: bool,
 }
 
 /// 통화 중에 일어나는 일. CLI나 UI가 받아서 보여준다.
@@ -388,6 +394,9 @@ pub async fn start_call(
     friends: Friends,
     config: CallConfig,
 ) -> Result<(CallHandle, mpsc::UnboundedReceiver<CallEvent>)> {
+    if config.hide_ip && !has_turn_server(&config.ice_servers) {
+        bail!("IP 숨기기는 TURN 서버가 있어야 해요 (예: --ice turn:서버PC주소:3478 --ice-username ... --ice-password ...)");
+    }
     let factory = PeerConnectionFactory::default();
     let mut tone_task: Option<JoinHandle<()>> = None;
     let (audio, local_audio) = match &config.audio {
@@ -488,6 +497,10 @@ pub async fn start_call(
             password: s.password.clone(),
         })
         .collect();
+    if config.hide_ip {
+        // 내 기기는 TURN 중계 후보만 모은다. 친구에게 내 공인·사설 IP가 담긴 후보가 가지 않는다.
+        rtc_config.ice_transport_type = IceTransportsType::Relay;
+    }
 
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -497,6 +510,7 @@ pub async fn start_call(
     log::info!("영상 인코더: {encoders:?}");
     let keys = MediaKeys::new(identity.public_key().to_string())?;
     let engine = Engine {
+        hide_ip: config.hide_ip,
         keys,
         rekey: false,
         factory,
@@ -604,6 +618,8 @@ struct Session {
 }
 
 struct Engine {
+    /// IP 숨기기 (중계 후보만 보냄)
+    hide_ip: bool,
     /// 미디어 종단 간 암호화 키
     keys: MediaKeys,
     /// 누가 들어오거나 나가서 새 키를 나눠 줘야 함
@@ -1566,6 +1582,11 @@ impl Engine {
                 mline_index,
                 candidate,
             } => {
+                // IP 숨기기에서는 libwebrtc가 중계 후보만 만들지만, 혹시 다른 후보가 나와도 보내지 않는다.
+                if self.hide_ip && !is_relay_candidate(&candidate) {
+                    log::warn!("IP 숨기기 중이라 중계가 아닌 후보를 보내지 않음");
+                    return;
+                }
                 let body = SignalBody::Candidate {
                     mid,
                     mline_index,
@@ -1749,6 +1770,25 @@ impl Engine {
     }
 }
 
+/// STUN/TURN 서버 목록에 TURN 주소가 하나라도 있는지.
+fn has_turn_server(servers: &[IceServerConfig]) -> bool {
+    servers
+        .iter()
+        .flat_map(|s| &s.urls)
+        .any(|u| u.starts_with("turn:") || u.starts_with("turns:"))
+}
+
+/// ICE 후보 줄이 TURN 중계 후보인지 (`... typ relay ...`).
+fn is_relay_candidate(candidate: &str) -> bool {
+    let mut words = candidate.split_whitespace();
+    while let Some(w) = words.next() {
+        if w == "typ" {
+            return words.next() == Some("relay");
+        }
+    }
+    false
+}
+
 /// 친구 한 명이 보내는 채팅·제어 메시지의 속도 제한 (토큰 통).
 #[derive(Debug)]
 struct Inbox {
@@ -1795,5 +1835,36 @@ async fn add_candidate(pc: &PeerConnection, mid: &str, mline_index: i32, candida
             }
         }
         Err(e) => log::debug!("ICE 후보 해석 실패: {e:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_candidates_are_recognized() {
+        let relay = "candidate:1 1 udp 41885439 203.0.113.5 50000 typ relay raddr 0.0.0.0 rport 0";
+        let host = "candidate:2 1 udp 2122260223 192.168.0.10 54321 typ host generation 0";
+        let srflx = "candidate:3 1 udp 1686052607 198.51.100.7 6000 typ srflx raddr 192.168.0.10 rport 54321";
+        assert!(is_relay_candidate(relay));
+        assert!(!is_relay_candidate(host));
+        assert!(!is_relay_candidate(srflx));
+        assert!(!is_relay_candidate("garbage"));
+    }
+
+    #[test]
+    fn turn_server_is_required_to_hide_ip() {
+        let stun = IceServerConfig {
+            urls: vec!["stun:example.com:3478".into()],
+            ..Default::default()
+        };
+        let turn = IceServerConfig {
+            urls: vec!["turn:example.com:3478?transport=udp".into()],
+            ..Default::default()
+        };
+        assert!(!has_turn_server(&[]));
+        assert!(!has_turn_server(std::slice::from_ref(&stun)));
+        assert!(has_turn_server(&[stun, turn]));
     }
 }

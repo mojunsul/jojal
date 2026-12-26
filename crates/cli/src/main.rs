@@ -111,6 +111,10 @@ struct CallArgs {
     #[arg(long = "ice")]
     ice: Vec<String>,
 
+    /// IP 숨기기: 항상 TURN 서버를 거쳐 친구에게 내 IP가 보이지 않게 한다 (--ice에 turn: 주소가 있어야 함)
+    #[arg(long)]
+    hide_ip: bool,
+
     /// TURN 서버 사용자 이름
     #[arg(long, env = "JOJAL_ICE_USERNAME", default_value = "")]
     ice_username: String,
@@ -294,6 +298,7 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
             },
         },
         share: args.quality.to_settings(),
+        hide_ip: args.hide_ip,
     };
 
     println!("내 공개키: {}", identity.public_key());
