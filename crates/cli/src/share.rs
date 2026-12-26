@@ -1,10 +1,12 @@
 //! 화면 공유 관련 명령: 찍을 수 있는 화면·창 목록, 캡처 시험.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use jojal_core::call::RemoteVideo;
 use jojal_core::capture::{
     has_system_picker, list_sources, CaptureConfig, CaptureEvent, CaptureTarget, ScreenCapture,
     SourceKind, DEFAULT_FPS,
@@ -246,6 +248,52 @@ fn save_bmp(frame: &I420Buffer, path: &Path) -> Result<()> {
         out.resize(start + row, 0);
     }
     std::fs::write(path, out).with_context(|| format!("{} 저장 실패", path.display()))
+}
+
+/// 받은 화면 프레임 수와 크기 (터미널에 몇 초마다 보여준다).
+#[derive(Default)]
+pub struct ReceiveCounter {
+    frames: AtomicU64,
+    /// 너비 << 32 | 높이
+    size: AtomicU64,
+    last_report: Mutex<Option<(Instant, u64)>>,
+}
+
+impl ReceiveCounter {
+    fn on_frame(&self, width: u32, height: u32) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        self.size
+            .store(((width as u64) << 32) | height as u64, Ordering::Relaxed);
+    }
+
+    /// 지난번 보고 뒤로 받은 fps와 크기. 아직 한 장도 안 왔으면 `None`.
+    pub fn report(&self) -> Option<String> {
+        let frames = self.frames.load(Ordering::Relaxed);
+        if frames == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let mut last = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
+        let fps = match *last {
+            Some((t, n)) => (frames - n) as f64 / now.duration_since(t).as_secs_f64(),
+            None => f64::NAN,
+        };
+        *last = Some((now, frames));
+        let size = self.size.load(Ordering::Relaxed);
+        Some(format!(
+            "{}x{} {:.1}fps (모두 {frames}장)",
+            size >> 32,
+            size & 0xffff_ffff,
+            fps
+        ))
+    }
+}
+
+/// 상대 화면 프레임을 받아 세기만 한다 (터미널이라 그리지는 않음).
+pub async fn count_frames(mut video: RemoteVideo, counter: Arc<ReceiveCounter>) {
+    while let Some(frame) = video.next_frame().await {
+        counter.on_frame(frame.buffer.width(), frame.buffer.height());
+    }
 }
 
 #[cfg(test)]

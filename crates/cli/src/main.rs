@@ -117,6 +117,17 @@ struct CallArgs {
     #[arg(long, value_name = "HZ", num_args = 0..=1, default_missing_value = "440",
           value_parser = clap::value_parser!(u32).range(50..=4000), conflicts_with = "mic")]
     tone: Option<u32>,
+
+    /// 시작하자마자 화면을 공유한다 (통화 중에 `/share`, `/unshare`로 켜고 끌 수도 있음)
+    #[arg(long)]
+    share: bool,
+
+    #[command(flatten)]
+    share_opts: share::ShareArgs,
+
+    /// 받거나 보내는 화면 공유 숫자를 몇 초마다 보여줄지 (0이면 안 보여줌)
+    #[arg(long, default_value_t = 5)]
+    stats_every: u64,
 }
 
 #[tokio::main]
@@ -250,7 +261,24 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
     if let Some(hz) = tone {
         println!("마이크 대신 {hz}Hz 시험음을 보내요 (0.5초 삐, 0.5초 쉼)");
     }
-    println!("연결되면 한 줄을 입력해 채팅을 보낼 수 있어요.");
+    println!("연결되면 한 줄을 입력해 채팅을 보낼 수 있어요. /share 화면 공유 시작, /unshare 멈춤");
+    let share_config = args.share_opts.to_config();
+    let start_share = |handle: &jojal_core::call::CallHandle| {
+        if share_config.target == jojal_core::capture::CaptureTarget::Picker {
+            println!("macOS 고르기 화면이 뜨면 공유할 창을 골라 주세요.");
+        }
+        match tokio::task::block_in_place(|| handle.start_share(share_config.clone())) {
+            Ok(()) => println!("화면 공유를 시작해요: {}", share_config.target.label()),
+            Err(e) => println!("⚠️  화면 공유를 시작하지 못했어요: {e:#}"),
+        }
+    };
+    if args.share {
+        start_share(&handle);
+    }
+    let received = std::sync::Arc::new(share::ReceiveCounter::default());
+    let mut stats_tick =
+        tokio::time::interval(std::time::Duration::from_secs(args.stats_every.max(1)));
+    stats_tick.tick().await;
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdin_open = true;
@@ -258,6 +286,10 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
         tokio::select! {
             ev = events.recv() => {
                 let Some(ev) = ev else { break Ok(()) };
+                if let CallEvent::RemoteVideo(video) = ev {
+                    tokio::spawn(share::count_frames(video, received.clone()));
+                    continue;
+                }
                 if let Some(code) = print_event(ev) {
                     break code;
                 }
@@ -269,12 +301,28 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
                         if line == "/quit" || line == "/q" {
                             break Ok(());
                         }
+                        if line == "/share" {
+                            start_share(&handle);
+                            continue;
+                        }
+                        if line == "/unshare" {
+                            handle.stop_share();
+                            continue;
+                        }
                         if !line.is_empty() {
                             handle.send_text(line)?;
                         }
                     }
                     // 입력이 닫혀도(파이프 등) 통화는 계속한다.
                     _ => stdin_open = false,
+                }
+            }
+            _ = stats_tick.tick(), if args.stats_every > 0 => {
+                if let Some(c) = handle.share_counters() {
+                    println!("[내 화면 공유] 찍은 장 수 {} (캡처 {:.1}ms, 변환 {:.1}ms)", c.frames, c.capture_ms, c.convert_ms);
+                }
+                if let Some(line) = received.report() {
+                    println!("[받는 화면] {line}");
                 }
             }
             _ = tokio::signal::ctrl_c() => {
@@ -312,7 +360,24 @@ fn print_event(ev: CallEvent) -> Option<Result<()>> {
         }
         CallEvent::ChatReady { .. } => {}
         CallEvent::Chat { name, text } => println!("[{name}] {text}"),
-        CallEvent::RemoteAudio(_) => {}
+        CallEvent::RemoteAudio(_) | CallEvent::RemoteVideo(_) => {}
+        CallEvent::RemoteShare { name, sharing } => {
+            if sharing {
+                println!("🖥️  {name} 님이 화면 공유를 시작했어요");
+            } else {
+                println!("{name} 님이 화면 공유를 멈췄어요");
+            }
+        }
+        CallEvent::ShareStarted { width, height } => {
+            println!("🖥️  내 화면을 {width}x{height}로 보내기 시작했어요");
+        }
+        CallEvent::ShareResized { width, height } => {
+            println!("내 화면 공유 크기가 {width}x{height}로 바뀌었어요");
+        }
+        CallEvent::ShareStopped { reason } => match reason {
+            Some(r) => println!("⚠️  화면 공유가 멈췄어요: {r}"),
+            None => println!("화면 공유를 멈췄어요"),
+        },
         CallEvent::PeerLeft { name } => println!("{name} 님이 나갔어요"),
         CallEvent::ConnectionLost { name, reason } => {
             println!("⚠️  {name} 님과 연결이 끊겼어요: {reason}");

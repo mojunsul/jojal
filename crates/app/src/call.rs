@@ -205,6 +205,12 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         CallEvent::ChatReady { .. } => ui(window, |w| w.set_chat_ready(true)),
         CallEvent::Chat { name, text } => ui(window, move |w| push_chat(w, &name, &text, false)),
         CallEvent::RemoteAudio(_) => {}
+        // 화면 공유 화면은 M3 앱 PR에서 붙인다.
+        CallEvent::RemoteVideo(_)
+        | CallEvent::RemoteShare { .. }
+        | CallEvent::ShareStarted { .. }
+        | CallEvent::ShareResized { .. }
+        | CallEvent::ShareStopped { .. } => {}
         CallEvent::PeerLeft { name } => ui(window, move |w| {
             w.set_peer_state("나갔어요".into());
             w.set_peer_connected(false);
