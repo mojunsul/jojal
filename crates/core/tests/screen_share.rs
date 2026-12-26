@@ -437,7 +437,7 @@ async fn zz_probe_mac() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn zz_probe_mac_repeat() {
     for round in 0..6 {
-        let (mut a, mut b) = connected_pair(&format!("repeat-{round}")).await;
+        let (a, mut b) = connected_pair(&format!("repeat-{round}")).await;
         if b.video.is_none() {
             b.wait("영상 자리", 10, |e| {
                 matches!(e, CallEvent::RemoteVideo(_))
