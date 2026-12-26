@@ -94,6 +94,12 @@ impl Renderer {
             Renderer::Software => "CPU (software)",
         }
     }
+
+    /// GPU로 그리는 방식인지. GPU 방식은 "다 그렸다" 알림을 주므로, 알림이 안 되면
+    /// GPU를 못 열어 Slint가 CPU 그리기로 바꾼 것으로 본다.
+    fn is_gpu(self) -> bool {
+        !matches!(self, Renderer::Software)
+    }
 }
 
 fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -148,7 +154,6 @@ fn run(args: Args) -> Result<i32> {
     let identity = Arc::new(identity);
 
     let window = AppWindow::new().context("창을 만들지 못했어요")?;
-    window.set_renderer_name(renderer.label().into());
     window.set_my_key(identity.public_key().to_string().into());
     window.set_chat(ModelRc::new(VecModel::<ChatLine>::default()));
     show_friends(&window, &profile.load_friends().unwrap_or_default());
@@ -160,7 +165,7 @@ fn run(args: Args) -> Result<i32> {
 
     // 영상 표시 성능 기록
     let stats = Arc::new(VideoStats::new());
-    {
+    let gpu_ok = {
         let stats_for_hook = stats.clone();
         let stats = stats.clone();
         let hooked = window
@@ -176,7 +181,19 @@ fn run(args: Args) -> Result<i32> {
         if !hooked {
             log::info!("이 그리기 방식은 그리기 끝 알림을 주지 않아 UI 반영 시각으로 잼");
         }
-    }
+        hooked
+    };
+    // GPU를 골랐는데 알림이 안 되면 실제로는 CPU로 그리고 있다.
+    let renderer_label: &'static str = if renderer.is_gpu() && !gpu_ok {
+        eprintln!(
+            "{}를 열지 못해 CPU 그리기로 그리고 있어요",
+            renderer.label()
+        );
+        "CPU (software, OpenGL을 열지 못함)"
+    } else {
+        renderer.label()
+    };
+    window.set_renderer_name(renderer_label.into());
 
     // 오디오 장치 목록은 백그라운드에서 읽는다 (장치를 여는 데 시간이 걸릴 수 있음).
     if !args.bench {
@@ -284,7 +301,7 @@ fn run(args: Args) -> Result<i32> {
                 let summary = stats.summary(fps);
                 w.set_video_stats(
                     summary
-                        .overlay(renderer.label(), video_source.borrow().label())
+                        .overlay(renderer_label, video_source.borrow().label())
                         .into(),
                 );
             },
@@ -292,7 +309,7 @@ fn run(args: Args) -> Result<i32> {
     }
 
     if args.bench {
-        return run_bench(&window, &args, renderer, stats, runner);
+        return run_bench(&window, &args, renderer_label, stats, runner);
     }
 
     window.run().context("화면 실행 실패")?;
@@ -317,8 +334,8 @@ fn select_renderer(wanted: Renderer) -> Result<Renderer> {
     };
     match try_select(wanted) {
         Ok(()) => Ok(wanted),
-        Err(e) if wanted == Renderer::Gpu => {
-            eprintln!("GPU 그리기를 쓸 수 없어 CPU 그리기로 바꿔요: {e}");
+        Err(e) if wanted.is_gpu() => {
+            eprintln!("{}를 쓸 수 없어 CPU 그리기로 바꿔요: {e}", wanted.label());
             try_select(Renderer::Software)
                 .map(|_| Renderer::Software)
                 .map_err(|e| anyhow::anyhow!("화면을 열 수 없어요: {e}"))
@@ -458,7 +475,7 @@ fn wire_call(
 fn run_bench(
     window: &AppWindow,
     args: &Args,
-    renderer: Renderer,
+    renderer: &'static str,
     stats: Arc<VideoStats>,
     runner: Rc<RefCell<Option<VideoRunner>>>,
 ) -> Result<i32> {
@@ -500,7 +517,7 @@ fn run_bench(
     let report = BenchReport {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-        renderer: renderer.label(),
+        renderer,
         source: args.source.label(),
         window_px: (size.width, size.height),
         cpu_cores: std::thread::available_parallelism()
