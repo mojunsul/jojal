@@ -44,7 +44,10 @@ macOS와 Windows는 추가 준비가 필요 없습니다.
 **Linux는 clang 21 이상이 필요합니다.** 미리 빌드된 libwebrtc가 Chromium의 libc++로 만들어져서
 Ubuntu 24.04 기본 clang 18로는 빌드가 멈춥니다.
 
+glib 개발 헤더도 필요합니다.
+
 ```sh
+sudo apt-get install libglib2.0-dev libx11-dev libxext-dev
 CC=clang-21 CXX=clang++-21 cargo run --release
 ```
 

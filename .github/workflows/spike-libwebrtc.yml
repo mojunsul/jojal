@@ -30,10 +30,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: spikes/libwebrtc-p2p
-      - name: clang 21 설치 (Linux만)
+      - name: clang 21과 glib 헤더 설치 (Linux만)
         if: runner.os == 'Linux'
         working-directory: .
         run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libglib2.0-dev libx11-dev libxext-dev
           wget -q https://apt.llvm.org/llvm.sh
           sudo bash llvm.sh 21
           echo "CC=clang-21" >> "$GITHUB_ENV"
