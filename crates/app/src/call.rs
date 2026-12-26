@@ -1,0 +1,251 @@
+//! 통화 조종: UI 버튼 → jojal-core 통화 엔진, 통화 이벤트 → 화면 속성.
+//!
+//! 통화 엔진은 tokio 위에서 돌고, 화면은 Slint 이벤트 루프(메인 스레드)에서 돈다.
+//! 둘 사이는 채널(UI → 엔진)과 `upgrade_in_event_loop`(엔진 → UI)로만 오간다.
+
+use std::sync::Arc;
+
+use jojal_core::call::{start_call, AudioMode, CallConfig, CallEvent, CallHandle};
+use jojal_core::profile::Profile;
+use jojal_core::Identity;
+use slint::{Model, VecModel, Weak};
+use tokio::sync::mpsc;
+
+use crate::{AppWindow, ChatLine};
+
+/// UI가 통화 조종 태스크에 보내는 일.
+#[derive(Debug)]
+pub enum UiCommand {
+    Start {
+        server_url: String,
+        room: String,
+        audio: AudioMode,
+        muted: bool,
+    },
+    HangUp,
+    SetMuted(bool),
+    SendChat(String),
+}
+
+/// 통화 조종 태스크를 시작하고, 일을 보낼 입구를 돌려준다.
+pub fn spawn_controller(
+    rt: &tokio::runtime::Handle,
+    window: Weak<AppWindow>,
+    identity: Arc<Identity>,
+    profile: Profile,
+) -> mpsc::UnboundedSender<UiCommand> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    rt.spawn(run(rx, window, identity, profile));
+    tx
+}
+
+async fn run(
+    mut commands: mpsc::UnboundedReceiver<UiCommand>,
+    window: Weak<AppWindow>,
+    identity: Arc<Identity>,
+    profile: Profile,
+) {
+    let mut call: Option<(CallHandle, mpsc::UnboundedReceiver<CallEvent>)> = None;
+    loop {
+        let event = async {
+            match call.as_mut() {
+                Some((_, events)) => events.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            cmd = commands.recv() => {
+                let Some(cmd) = cmd else { break };
+                match cmd {
+                    UiCommand::Start { server_url, room, audio, muted } => {
+                        if call.is_some() {
+                            continue;
+                        }
+                        call = start(&window, &identity, &profile, server_url, room, audio, muted).await;
+                    }
+                    UiCommand::HangUp => {
+                        if let Some((handle, _)) = call.take() {
+                            handle.hang_up().await;
+                        }
+                        ui(&window, |w| {
+                            reset_peer(w);
+                            w.set_call_phase("idle".into());
+                            w.set_status_text("통화를 끝냈어요".into());
+                        });
+                    }
+                    UiCommand::SetMuted(muted) => {
+                        if let Some((handle, _)) = &call {
+                            let _ = handle.set_muted(muted);
+                        }
+                    }
+                    UiCommand::SendChat(text) => {
+                        if let Some((handle, _)) = &call {
+                            if handle.send_text(text.clone()).is_ok() {
+                                ui(&window, move |w| push_chat(w, "나", &text, true));
+                            }
+                        }
+                    }
+                }
+            }
+            ev = event => {
+                match ev {
+                    Some(ev) => {
+                        let stopped = matches!(ev, CallEvent::Stopped { .. });
+                        show_event(&window, ev);
+                        if stopped {
+                            call = None;
+                        }
+                    }
+                    None => {
+                        call = None;
+                        ui(&window, |w| w.set_call_phase("idle".into()));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((handle, _)) = call.take() {
+        handle.hang_up().await;
+    }
+}
+
+async fn start(
+    window: &Weak<AppWindow>,
+    identity: &Arc<Identity>,
+    profile: &Profile,
+    server_url: String,
+    room: String,
+    audio: AudioMode,
+    muted: bool,
+) -> Option<(CallHandle, mpsc::UnboundedReceiver<CallEvent>)> {
+    let fail = |msg: String| {
+        ui(window, move |w| {
+            w.set_call_phase("idle".into());
+            w.set_status_text(msg.into());
+        })
+    };
+    let friends = match profile.load_friends() {
+        Ok(f) if !f.friends.is_empty() => f,
+        Ok(_) => {
+            fail("친구가 없어요. 왼쪽에서 친구 공개키를 먼저 추가하세요".into());
+            return None;
+        }
+        Err(e) => {
+            fail(format!("친구 목록을 읽지 못했어요: {e:#}"));
+            return None;
+        }
+    };
+    ui(window, |w| {
+        w.set_call_phase("starting".into());
+        w.set_status_text("서버에 접속하는 중...".into());
+    });
+    let config = CallConfig {
+        server_url,
+        room: room.clone(),
+        ice_servers: vec![],
+        audio,
+    };
+    match start_call(identity.clone(), friends, config).await {
+        Ok((handle, events)) => {
+            if muted {
+                let _ = handle.set_muted(true);
+            }
+            ui(window, move |w| {
+                w.set_call_phase("in-call".into());
+                w.set_status_text(format!("방 '{room}'에 들어왔어요").into());
+            });
+            Some((handle, events))
+        }
+        Err(e) => {
+            fail(format!("통화를 시작하지 못했어요: {e:#}"));
+            None
+        }
+    }
+}
+
+/// 통화 이벤트를 화면에 반영한다.
+fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
+    match ev {
+        CallEvent::Joined { others_in_room } => {
+            if others_in_room > 0 {
+                ui(window, move |w| {
+                    w.set_status_text(format!("방에 {others_in_room}명이 먼저 와 있어요").into())
+                });
+            }
+        }
+        CallEvent::WaitingForFriend => ui(window, |w| {
+            w.set_status_text("친구를 기다리는 중...".into());
+            w.set_peer_state("기다리는 중".into());
+            w.set_peer_connected(false);
+            w.set_chat_ready(false);
+        }),
+        CallEvent::StrangerIgnored { key } => {
+            let short = key.short();
+            ui(window, move |w| {
+                w.set_status_text(
+                    format!("친구 목록에 없는 키({short}…)가 방에 있어요. 연결하지 않아요").into(),
+                )
+            });
+        }
+        CallEvent::Connecting { name } => ui(window, move |w| {
+            w.set_peer_name(name.clone().into());
+            w.set_peer_state("연결하는 중".into());
+            w.set_peer_connected(false);
+            w.set_status_text(format!("{name} 님과 연결하는 중...").into());
+        }),
+        CallEvent::Connected { name, elapsed } => {
+            let ms = elapsed.as_millis();
+            ui(window, move |w| {
+                w.set_peer_name(name.clone().into());
+                w.set_peer_state(format!("직접 연결됨 ({ms}ms)").into());
+                w.set_peer_connected(true);
+                w.set_status_text(format!("{name} 님과 통화 중").into());
+            });
+        }
+        CallEvent::ChatReady { .. } => ui(window, |w| w.set_chat_ready(true)),
+        CallEvent::Chat { name, text } => ui(window, move |w| push_chat(w, &name, &text, false)),
+        CallEvent::RemoteAudio(_) => {}
+        CallEvent::PeerLeft { name } => ui(window, move |w| {
+            w.set_peer_state("나갔어요".into());
+            w.set_peer_connected(false);
+            w.set_chat_ready(false);
+            w.set_status_text(format!("{name} 님이 나갔어요").into());
+        }),
+        CallEvent::ConnectionLost { name, reason } => ui(window, move |w| {
+            w.set_peer_connected(false);
+            w.set_chat_ready(false);
+            w.set_peer_state("연결 끊김".into());
+            w.set_status_text(format!("{name} 님과 연결이 끊겼어요: {reason}").into());
+        }),
+        CallEvent::Warning(msg) => ui(window, move |w| w.set_status_text(msg.into())),
+        CallEvent::Stopped { reason } => ui(window, move |w| {
+            reset_peer(w);
+            w.set_call_phase("idle".into());
+            w.set_status_text(format!("서버 연결이 끊겨 통화가 끝났어요: {reason}").into());
+        }),
+    }
+}
+
+fn reset_peer(w: &AppWindow) {
+    w.set_peer_name("".into());
+    w.set_peer_state("통화 전".into());
+    w.set_peer_connected(false);
+    w.set_chat_ready(false);
+}
+
+fn push_chat(w: &AppWindow, who: &str, text: &str, mine: bool) {
+    let chat = w.get_chat();
+    if let Some(model) = chat.as_any().downcast_ref::<VecModel<ChatLine>>() {
+        model.push(ChatLine {
+            who: who.into(),
+            text: text.into(),
+            mine,
+        });
+        w.invoke_scroll_chat_to_bottom();
+    }
+}
+
+/// UI 스레드에서 화면을 바꾼다. 창이 이미 닫혔으면 아무 일도 안 한다.
+fn ui(window: &Weak<AppWindow>, f: impl FnOnce(&AppWindow) + Send + 'static) {
+    let _ = window.upgrade_in_event_loop(move |w| f(&w));
+}

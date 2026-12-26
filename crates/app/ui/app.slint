@@ -1,0 +1,472 @@
+// Jojal 통화 화면.
+//
+// 이 파일은 화면 모양만 정한다. 통화, 키, 친구 목록, 영상 프레임 같은 실제 일은
+// Rust 쪽(src/)과 jojal-core가 하고, 여기서는 속성(property)을 받아 그리고
+// 버튼이 눌리면 콜백(callback)으로 알리기만 한다.
+
+import { Button, LineEdit, ComboBox, CheckBox, ListView, AboutSlint, VerticalBox } from "std-widgets.slint";
+
+export struct ChatLine {
+    who: string,
+    text: string,
+    mine: bool,
+}
+
+export struct FriendItem {
+    name: string,
+    short-key: string,
+}
+
+global Palette {
+    out property <color> bg: #1b1c21;
+    out property <color> panel: #24262d;
+    out property <color> panel-2: #2c2f37;
+    out property <color> line: #363944;
+    out property <color> text: #e8e9ee;
+    out property <color> muted-text: #9a9daa;
+    out property <color> accent: #5b8cff;
+    out property <color> good: #3ecf8e;
+    out property <color> warn: #f5a524;
+    out property <color> danger: #f0506e;
+}
+
+component SectionTitle inherits Text {
+    color: Palette.muted-text;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+component Card inherits Rectangle {
+    background: Palette.panel-2;
+    border-radius: 8px;
+}
+
+// 통화 상대 한 명을 보여주는 칸 (영상이 없을 때).
+component PeerTile inherits Rectangle {
+    in property <string> name;
+    in property <string> state-text;
+    in property <bool> connected;
+    background: Palette.panel;
+    border-radius: 12px;
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 12px;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 96px;
+                height: 96px;
+                border-radius: 48px;
+                background: root.connected ? Palette.accent : Palette.line;
+                border-width: root.connected ? 3px : 0px;
+                border-color: Palette.good;
+                Text {
+                    text: root.name == "" ? "?" : root.name;
+                    color: white;
+                    font-size: root.name == "" ? 36px : 22px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    width: parent.width - 12px;
+                }
+            }
+        }
+        Text {
+            text: root.state-text;
+            color: root.connected ? Palette.good : Palette.muted-text;
+            horizontal-alignment: center;
+            font-size: 14px;
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Jojal";
+    preferred-width: 1280px;
+    preferred-height: 780px;
+    min-width: 1100px;
+    min-height: 620px;
+    background: Palette.bg;
+    default-font-size: 14px;
+
+    // ── 내 정보와 친구 ──
+    in property <string> my-key;
+    in property <[FriendItem]> friends;
+    in property <string> friend-error;
+
+    // ── 연결 설정 ──
+    in-out property <string> server-url;
+    in-out property <string> room;
+    in property <[string]> microphones: ["기본 장치"];
+    in property <[string]> speakers: ["기본 장치"];
+    in-out property <int> mic-index;
+    in-out property <int> speaker-index;
+    in-out property <bool> tone-mode;
+
+    // ── 통화 상태 ──
+    // "idle"(통화 전), "starting"(서버 접속 중), "in-call"(방 안)
+    in property <string> call-phase: "idle";
+    in property <string> status-text: "친구와 같은 서버 주소, 같은 방 이름으로 통화를 시작하세요";
+    in property <string> peer-name;
+    in property <string> peer-state: "통화 전";
+    in property <bool> peer-connected;
+    in-out property <bool> muted;
+    in property <[ChatLine]> chat;
+    in property <bool> chat-ready;
+
+    // ── 1080p 영상 표시 시험 ──
+    in property <image> video-frame;
+    in property <bool> video-on;
+    in property <string> video-stats;
+    in property <[string]> video-sources: ["시험 영상 (화면 표시만)", "압축해서 되돌려 받기"];
+    in-out property <int> video-source-index;
+    in property <string> renderer-name;
+
+    callback copy-key();
+    callback add-friend(string, string);
+    callback remove-friend(string);
+    callback start-call();
+    callback hang-up();
+    callback set-muted(bool);
+    callback send-chat(string);
+    callback set-video(bool);
+
+    about-popup := PopupWindow {
+        x: (root.width - 420px) / 2;
+        y: (root.height - 300px) / 2;
+        width: 420px;
+        height: 300px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Palette.panel;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Palette.line;
+            VerticalBox {
+                Text {
+                    text: "Jojal (조잘) 2단계 프로토타입";
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: Palette.text;
+                }
+                Text {
+                    text: "화면 그리기: " + root.renderer-name;
+                    color: Palette.muted-text;
+                }
+                AboutSlint { }
+            }
+        }
+    }
+
+    HorizontalLayout {
+        // ── 왼쪽: 내 키, 친구, 연결 설정 ──
+        Rectangle {
+            width: 260px;
+            background: Palette.panel;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+
+                Text {
+                    text: "조잘";
+                    font-size: 22px;
+                    font-weight: 800;
+                    color: Palette.text;
+                }
+
+                SectionTitle { text: "내 공개키"; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    key-edit := LineEdit {
+                        text: root.my-key;
+                        read-only: true;
+                        font-size: 12px;
+                    }
+                    Button {
+                        text: "복사";
+                        clicked => {
+                            key-edit.select-all();
+                            key-edit.copy();
+                            root.copy-key();
+                        }
+                    }
+                }
+
+                SectionTitle { text: "친구"; }
+                Card {
+                    height: 132px;
+                    if root.friends.length == 0: Text {
+                        text: "아직 친구가 없어요";
+                        color: Palette.muted-text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    ListView {
+                        for f in root.friends: Rectangle {
+                            height: 36px;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 4px;
+                                spacing: 6px;
+                                Text {
+                                    text: f.name;
+                                    color: Palette.text;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+                                Text {
+                                    text: f.short-key;
+                                    color: Palette.muted-text;
+                                    font-size: 11px;
+                                    vertical-alignment: center;
+                                }
+                                TouchArea {
+                                    width: 28px;
+                                    mouse-cursor: pointer;
+                                    clicked => { root.remove-friend(f.name); }
+                                    Text {
+                                        text: "×";
+                                        color: parent.has-hover ? Palette.danger : Palette.muted-text;
+                                        font-size: 18px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                friend-name := LineEdit { placeholder-text: "친구 이름"; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    friend-key := LineEdit { placeholder-text: "친구 공개키 (43자)"; font-size: 12px; }
+                    Button {
+                        text: "추가";
+                        clicked => {
+                            root.add-friend(friend-name.text, friend-key.text);
+                            if root.friend-error == "" {
+                                friend-name.text = "";
+                                friend-key.text = "";
+                            }
+                        }
+                    }
+                }
+                if root.friend-error != "": Text {
+                    text: root.friend-error;
+                    color: Palette.danger;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+
+                SectionTitle { text: "연결"; }
+                LineEdit {
+                    placeholder-text: "서버 주소 (ws://192.168.0.10:8787)";
+                    text <=> root.server-url;
+                    enabled: root.call-phase == "idle";
+                }
+                LineEdit {
+                    placeholder-text: "방 이름";
+                    text <=> root.room;
+                    enabled: root.call-phase == "idle";
+                }
+
+                SectionTitle { text: "소리"; }
+                ComboBox {
+                    model: root.microphones;
+                    current-index <=> root.mic-index;
+                    enabled: root.call-phase == "idle" && !root.tone-mode;
+                }
+                ComboBox {
+                    model: root.speakers;
+                    current-index <=> root.speaker-index;
+                    enabled: root.call-phase == "idle";
+                }
+                CheckBox {
+                    text: "마이크 대신 시험음 보내기";
+                    checked <=> root.tone-mode;
+                    enabled: root.call-phase == "idle";
+                }
+
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+
+        // ── 가운데: 통화 화면 ──
+        VerticalLayout {
+            horizontal-stretch: 1;
+            padding: 16px;
+            spacing: 12px;
+
+            // 상태 줄
+            Rectangle {
+                height: 40px;
+                background: Palette.panel;
+                border-radius: 8px;
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 10px;
+                    Rectangle {
+                        y: (parent.height - 10px) / 2;
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: root.peer-connected ? Palette.good
+                            : root.call-phase == "idle" ? Palette.line : Palette.warn;
+                    }
+                    Text {
+                        text: root.status-text;
+                        color: Palette.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+
+            // 무대: 영상 시험 중이면 영상, 아니면 상대 칸
+            stage := Rectangle {
+                vertical-stretch: 1;
+                background: #000000;
+                border-radius: 12px;
+                clip: true;
+
+                if !root.video-on: PeerTile {
+                    width: parent.width;
+                    height: parent.height;
+                    name: root.peer-name;
+                    state-text: root.peer-state;
+                    connected: root.peer-connected;
+                }
+                if root.video-on: Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.video-frame;
+                    image-fit: contain;
+                }
+                if root.video-on: Rectangle {
+                    x: 12px;
+                    y: 12px;
+                    width: stats-text.preferred-width + 20px;
+                    height: stats-text.preferred-height + 16px;
+                    background: #000000b0;
+                    border-radius: 6px;
+                    stats-text := Text {
+                        x: 10px;
+                        y: 8px;
+                        text: root.video-stats;
+                        color: #e8ffe8;
+                        font-size: 12px;
+                        font-family: "monospace";
+                    }
+                }
+            }
+
+            // 아래 조작 줄
+            HorizontalLayout {
+                height: 44px;
+                spacing: 10px;
+                Button {
+                    text: root.call-phase == "idle" ? "통화 시작" : "끊기";
+                    primary: root.call-phase == "idle";
+                    enabled: root.call-phase != "starting";
+                    min-width: 110px;
+                    clicked => {
+                        if root.call-phase == "idle" {
+                            root.start-call();
+                        } else {
+                            root.hang-up();
+                        }
+                    }
+                }
+                Button {
+                    text: root.muted ? "음소거 풀기" : "음소거";
+                    min-width: 100px;
+                    clicked => {
+                        root.muted = !root.muted;
+                        root.set-muted(root.muted);
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                ComboBox {
+                    model: root.video-sources;
+                    current-index <=> root.video-source-index;
+                    enabled: !root.video-on;
+                    min-width: 180px;
+                }
+                Button {
+                    text: root.video-on ? "1080p 시험 끄기" : "1080p 시험";
+                    min-width: 120px;
+                    clicked => { root.set-video(!root.video-on); }
+                }
+                Button {
+                    text: "정보";
+                    clicked => { about-popup.show(); }
+                }
+            }
+        }
+
+        // ── 오른쪽: 채팅 ──
+        Rectangle {
+            width: 270px;
+            background: Palette.panel;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+                SectionTitle { text: "채팅"; }
+                Card {
+                    vertical-stretch: 1;
+                    chat-list := ListView {
+                        for line in root.chat: Rectangle {
+                            height: bubble.preferred-height + 8px;
+                            bubble := VerticalLayout {
+                                padding: 4px;
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                Text {
+                                    text: line.who;
+                                    color: line.mine ? Palette.accent : Palette.good;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                }
+                                Text {
+                                    text: line.text;
+                                    color: Palette.text;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    chat-input := LineEdit {
+                        placeholder-text: root.chat-ready ? "메시지 입력" : "연결되면 채팅할 수 있어요";
+                        enabled: root.chat-ready;
+                        accepted(text) => {
+                            if text != "" {
+                                root.send-chat(text);
+                                self.text = "";
+                            }
+                        }
+                    }
+                    Button {
+                        text: "보내기";
+                        enabled: root.chat-ready && chat-input.text != "";
+                        clicked => {
+                            root.send-chat(chat-input.text);
+                            chat-input.text = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 새 채팅이 오면 맨 아래로 내린다 (Rust에서 부름).
+    public function scroll-chat-to-bottom() {
+        chat-list.content-y = min(0px, chat-list.visible-height - chat-list.content-height);
+    }
+}
