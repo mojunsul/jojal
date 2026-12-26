@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/protocol", "crates/core", "crates/cli", "crates/signaling", "crates/app"]
+# 패치한 외부 크레이트 사본 (아래 [patch.crates-io] 참고). 우리 워크스페이스의 린트·포맷 검사에서 뺀다.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,3 +21,9 @@ all = { level = "warn", priority = -1 }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# M5 실험: 포워더가 받은 화면을 풀지 않고(암호문 그대로) 넘기려면 webrtc-sys에 작은 C++ 패치가 필요하다.
+# 패치한 사본을 vendor/에 두고 crates.io 판 대신 쓴다. (probe 브랜치 전용, 머지하지 않음)
+[patch.crates-io]
+webrtc-sys = { path = "vendor/webrtc-sys" }
+libwebrtc = { path = "vendor/libwebrtc" }
