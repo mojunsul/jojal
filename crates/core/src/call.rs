@@ -65,6 +65,9 @@ const MAX_CHAT_BYTES: usize = 4 * 1024;
 const MAX_PENDING_CANDIDATES: usize = 200;
 /// 연결이 실패했을 때 다시 시도하기까지의 시간.
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+/// 연결을 시작하고 이 시간 안에 붙지 않으면 처음부터 다시 한다.
+/// (시그널이 하나라도 사라지면 영원히 "연결하는 중"에 머물 수 있어서 둔다.)
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// STUN/TURN 서버 하나.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -608,7 +611,13 @@ impl Engine {
         }
 
         loop {
-            let next_retry = self.retry.values().min().copied();
+            let next_timeout = self
+                .sessions
+                .values()
+                .filter(|s| !s.connected)
+                .map(|s| s.started + CONNECT_TIMEOUT)
+                .min();
+            let next_retry = self.retry.values().copied().chain(next_timeout).min();
             let retry_sleep: Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
                 match next_retry {
                     Some(at) => Box::pin(tokio::time::sleep_until(at.into())),
@@ -672,6 +681,7 @@ impl Engine {
                 }
                 _ = retry_sleep => {
                     let now = Instant::now();
+                    self.expire_stuck(now);
                     let due: Vec<PublicKey> = self
                         .retry
                         .iter()
@@ -742,6 +752,27 @@ impl Engine {
             self.connect_to(peer).await;
         }
         // 아니면 상대의 제안을 기다린다.
+    }
+
+    /// 오래 "연결하는 중"인 연결을 정리한다. 제안하는 쪽이면 다시 시도한다.
+    fn expire_stuck(&mut self, now: Instant) {
+        let stuck: Vec<PublicKey> = self
+            .sessions
+            .values()
+            .filter(|s| !s.connected && now >= s.started + CONNECT_TIMEOUT)
+            .map(|s| s.peer)
+            .collect();
+        for peer in stuck {
+            log::warn!(
+                "{} 연결이 {CONNECT_TIMEOUT:?} 안에 붙지 않아 다시 시작함",
+                peer.short()
+            );
+            self.teardown(&peer);
+            self.pending.remove(&peer);
+            if self.present.contains(&peer) && self.i_offer_to(&peer) {
+                self.retry.insert(peer, now);
+            }
+        }
     }
 
     async fn connect_to(&mut self, peer: PublicKey) {
