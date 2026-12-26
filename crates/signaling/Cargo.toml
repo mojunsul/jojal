@@ -7,12 +7,25 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "jojal_signaling"
+path = "src/lib.rs"
+
 [[bin]]
 name = "jojal-signaling"
 path = "src/main.rs"
 
+# 서버는 libwebrtc가 필요 없으므로 jojal-core가 아니라 jojal-protocol만 쓴다.
 [dependencies]
-jojal-core = { path = "../core" }
+jojal-protocol = { path = "../protocol" }
+base64 = "0.23"
+clap = { version = "4", features = ["derive", "env"] }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+log = "0.4"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 
 [lints]
 workspace = true
