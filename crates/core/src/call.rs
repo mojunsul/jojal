@@ -24,6 +24,7 @@ use libwebrtc::audio_frame::AudioFrame;
 use libwebrtc::audio_source::native::NativeAudioSource;
 use libwebrtc::audio_source::AudioSourceOptions;
 use libwebrtc::audio_stream::native::NativeAudioStream;
+use libwebrtc::audio_track::RtcAudioTrack;
 use libwebrtc::data_channel::{DataChannel, DataChannelInit, DataChannelState};
 use libwebrtc::ice_candidate::IceCandidate;
 use libwebrtc::media_stream_track::MediaStreamTrack;
@@ -175,6 +176,7 @@ pub struct CallHandle {
 
 enum Command {
     SendText(String),
+    SetMuted(bool),
     HangUp,
 }
 
@@ -183,6 +185,15 @@ impl CallHandle {
     pub fn send_text(&self, text: impl Into<String>) -> Result<()> {
         self.commands
             .send(Command::SendText(text.into()))
+            .map_err(|_| anyhow!("통화가 이미 끝남"))
+    }
+
+    /// 내 소리를 끄거나 다시 켠다. 꺼 두면 상대에게는 조용한 소리만 간다.
+    ///
+    /// 연결 전에 꺼 두면 연결된 뒤에도 꺼진 채로 시작한다.
+    pub fn set_muted(&self, muted: bool) -> Result<()> {
+        self.commands
+            .send(Command::SetMuted(muted))
             .map_err(|_| anyhow!("통화가 이미 끝남"))
     }
 
@@ -348,6 +359,7 @@ pub async fn start_call(
         pending: VecDeque::new(),
         generation: 0,
         retry: None,
+        muted: false,
         tone_task,
         pc_tx,
         events: events_tx,
@@ -408,6 +420,8 @@ struct Session {
     /// 원격 SDP를 받은 상대 세션 (받기 전에는 None)
     remote_session: Option<String>,
     data_channel: Option<DataChannel>,
+    /// 내 소리 트랙 (음소거할 때 끈다)
+    local_track: Option<RtcAudioTrack>,
     started: Instant,
     connected: bool,
 }
@@ -425,6 +439,8 @@ struct Engine {
     pending: VecDeque<PendingCandidate>,
     generation: u64,
     retry: Option<(Instant, PublicKey)>,
+    /// 내 소리를 꺼 두었는지
+    muted: bool,
     /// 시험음 모드에서 소리를 계속 넣는 태스크
     tone_task: Option<JoinHandle<()>>,
     pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
@@ -474,6 +490,7 @@ impl Engine {
                 cmd = commands.recv() => {
                     match cmd {
                         Some(Command::SendText(text)) => self.send_text(&text),
+                        Some(Command::SetMuted(muted)) => self.set_muted(muted),
                         Some(Command::HangUp) | None => {
                             if let Some(s) = &self.current {
                                 let _ = self.signaling.send(s.peer, SignalBody::Bye);
@@ -725,16 +742,28 @@ impl Engine {
     ///
     /// 제안하는 쪽은 제안을 만들기 전에, 응답하는 쪽은 원격 제안을 넣은 뒤에 붙인다.
     /// 그래야 응답하는 쪽이 제안의 오디오 자리를 그대로 써서 주고받기(sendrecv)가 된다.
-    fn add_audio_track(&self, pc: &PeerConnection) -> Result<()> {
+    fn add_audio_track(&mut self, pc: &PeerConnection) -> Result<()> {
         let track = match &self.audio {
             EngineAudio::Device => self.factory.create_device_audio_track("jojal-mic"),
             EngineAudio::Tone(source) | EngineAudio::Synthetic(source) => self
                 .factory
                 .create_audio_track("jojal-audio", source.clone()),
         };
-        pc.add_track(MediaStreamTrack::Audio(track), &["jojal"])
-            .map(|_| ())
-            .map_err(|e| anyhow!("오디오 트랙 추가 실패: {e:?}"))
+        track.set_enabled(!self.muted);
+        pc.add_track(MediaStreamTrack::Audio(track.clone()), &["jojal"])
+            .map_err(|e| anyhow!("오디오 트랙 추가 실패: {e:?}"))?;
+        if let Some(s) = &mut self.current {
+            s.local_track = Some(track);
+        }
+        Ok(())
+    }
+
+    /// 음소거를 바꾼다. 트랙을 끄면 libwebrtc가 조용한 소리를 대신 보낸다.
+    fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if let Some(track) = self.current.as_ref().and_then(|s| s.local_track.as_ref()) {
+            track.set_enabled(!muted);
+        }
     }
 
     /// 피어 연결을 만들고 콜백을 붙인다.
@@ -777,6 +806,7 @@ impl Engine {
             offerer,
             remote_session: None,
             data_channel: None,
+            local_track: None,
             started: Instant::now(),
             connected: false,
         });

@@ -7,11 +7,13 @@
 //! - [`signaling`]: 시그널링 서버 클라이언트 (서명된 시그널 주고받기)
 //! - [`call`]: 1:1 음성 통화 엔진 (libwebrtc)
 //! - [`audio`]: 시험음 등 소리 도우미
+//! - [`video`]: 시험 영상, 영상 프레임을 RGBA로 바꾸기, 영상 되돌려 받기 시험
 
 pub mod audio;
 pub mod call;
 pub mod profile;
 pub mod signaling;
+pub mod video;
 
 pub use jojal_protocol as protocol;
 pub use jojal_protocol::{Identity, PublicKey};

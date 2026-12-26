@@ -202,8 +202,6 @@ async fn two_friends_talk_through_local_signaling() {
     let mut b_audio = b.remote_audio.take().unwrap();
     let ((a_loud, a_hz), (b_loud, b_hz)) =
         tokio::join!(listen(&mut a_audio, 3), listen(&mut b_audio, 3));
-    tone_a.abort();
-    tone_b.abort();
     println!("A가 받은 소리: 소리 프레임 {a_loud}개, {a_hz:.0}Hz");
     println!("B가 받은 소리: 소리 프레임 {b_loud}개, {b_hz:.0}Hz");
     assert!(
@@ -215,7 +213,25 @@ async fn two_friends_talk_through_local_signaling() {
         "A가 B의 660Hz를 못 받음"
     );
 
-    // 4. A가 끊으면 B는 상대가 나갔음을 안다.
+    // 4. A가 음소거하면 B에게 소리가 가지 않고, 풀면 다시 간다.
+    a.handle.set_muted(true).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (muted_loud, _) = listen(&mut b_audio, 2).await;
+    a.handle.set_muted(false).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (unmuted_loud, unmuted_hz) = listen(&mut b_audio, 2).await;
+    tone_a.abort();
+    tone_b.abort();
+    println!(
+        "음소거 중 B가 받은 소리 프레임 {muted_loud}개, 푼 뒤 {unmuted_loud}개 ({unmuted_hz:.0}Hz)"
+    );
+    assert!(muted_loud < 10, "음소거했는데 B에게 소리가 감");
+    assert!(
+        unmuted_loud > 30 && (unmuted_hz - 440.0).abs() < 40.0,
+        "음소거를 풀었는데 B에게 소리가 다시 가지 않음"
+    );
+
+    // 5. A가 끊으면 B는 상대가 나갔음을 안다.
     a.handle.hang_up().await;
     b.wait("B가 종료 알림 받음", 10, |e| {
         matches!(e, CallEvent::PeerLeft { .. })
