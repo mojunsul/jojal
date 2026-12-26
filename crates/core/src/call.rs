@@ -46,7 +46,7 @@ use crate::quality::{
     codec_order, encoder_info_from, receiver_video_codecs, sort_codecs, summarize, CallStats,
     EncoderInfo, ShareSettings, StatsHistory,
 };
-use crate::share::{ControlMessage, LocalShare, CONTROL_LABEL};
+use crate::share::{ControlMessage, LocalShare, CONTROL_CHANNEL_ID, CONTROL_LABEL};
 use crate::signaling::{SignalingClient, SignalingEvent};
 
 pub use crate::share::RemoteVideo;
@@ -785,6 +785,7 @@ impl Engine {
                 self.set_remote_session(&session);
                 self.add_audio_track(&pc)?;
                 self.add_screen_track(&pc)?;
+                self.open_control_channel(&pc)?;
                 let answer = pc
                     .create_answer(Default::default())
                     .await
@@ -1091,10 +1092,7 @@ impl Engine {
             .create_data_channel("jojal", DataChannelInit::default())
             .map_err(|e| anyhow!("데이터 채널 만들기 실패: {e:?}"))?;
         self.attach_data_channel(dc);
-        let control = pc
-            .create_data_channel(CONTROL_LABEL, DataChannelInit::default())
-            .map_err(|e| anyhow!("제어 채널 만들기 실패: {e:?}"))?;
-        self.attach_control_channel(control);
+        self.open_control_channel(&pc)?;
         let offer = pc
             .create_offer(OfferOptions {
                 // 기본값(Some(false))이면 "보내기만" 제안이 되어 상대 소리를 받지 못한다.
@@ -1135,6 +1133,23 @@ impl Engine {
             let _ = self.pc_tx.send((generation, PcEvent::DataChannelOpen));
         }
         s.data_channel = Some(dc);
+    }
+
+    /// 제어 채널을 연다. 두 쪽이 같은 번호로 미리 약속해 각자 만드는(negotiated) 채널이라,
+    /// 상대가 만든 채널을 넘겨받는 동안 첫 메시지를 놓치는 일이 없다.
+    fn open_control_channel(&mut self, pc: &PeerConnection) -> Result<()> {
+        let control = pc
+            .create_data_channel(
+                CONTROL_LABEL,
+                DataChannelInit {
+                    negotiated: true,
+                    id: CONTROL_CHANNEL_ID,
+                    ..DataChannelInit::default()
+                },
+            )
+            .map_err(|e| anyhow!("제어 채널 만들기 실패: {e:?}"))?;
+        self.attach_control_channel(control);
+        Ok(())
     }
 
     fn attach_control_channel(&mut self, dc: DataChannel) {
@@ -1211,7 +1226,6 @@ impl Engine {
                 if !s.offerer {
                     match dc.label().as_str() {
                         "jojal" => self.attach_data_channel(dc),
-                        CONTROL_LABEL => self.attach_control_channel(dc),
                         other => log::debug!("모르는 데이터 채널 '{other}' 무시"),
                     }
                 }
