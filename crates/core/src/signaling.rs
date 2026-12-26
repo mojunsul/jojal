@@ -14,8 +14,8 @@ use jojal_protocol::envelope::ReplayGuard;
 use jojal_protocol::identity::random_bytes;
 use jojal_protocol::wire::{join_signing_bytes, ClientMessage, ErrorCode, ServerMessage};
 use jojal_protocol::{
-    is_valid_room_name, Envelope, Identity, PublicKey, SignalBody, SignedSignal, MAX_MESSAGE_BYTES,
-    PROTOCOL_VERSION,
+    is_valid_room_name, Envelope, Identity, PublicKey, Revocation, SignalBody, SignedSignal,
+    MAX_MESSAGE_BYTES, PROTOCOL_VERSION,
 };
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -69,6 +69,40 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// 잃어버린 기기의 키 폐기 증명서를 시그널링 서버에 올린다.
+/// 서버는 그 키로 방에 들어오지 못하게 하고, 이미 방에 있으면 내보낸다.
+pub async fn submit_revocation(url: &str, revocation: &Revocation) -> Result<()> {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_MESSAGE_BYTES));
+    let (mut ws, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async_with_config(url, Some(config), true),
+    )
+    .await
+    .map_err(|_| anyhow!("시그널링 서버 접속 시간 초과: {url}"))?
+    .with_context(|| format!("시그널링 서버에 접속할 수 없음: {url}"))?;
+    match recv(&mut ws).await? {
+        ServerMessage::Challenge { .. } => {}
+        other => bail!("서버 응답이 예상과 다름: {other:?}"),
+    }
+    let msg = ClientMessage::Revoke {
+        revocation: revocation.clone(),
+    };
+    ws.send(Message::text(serde_json::to_string(&msg)?))
+        .await
+        .context("폐기 요청 보내기 실패")?;
+    let reply = recv(&mut ws).await?;
+    let _ = ws.close(None).await;
+    match reply {
+        ServerMessage::Revoked { key } if key == revocation.key => Ok(()),
+        ServerMessage::Error { code, message } => {
+            bail!("서버가 폐기를 거절함 ({code:?}): {message}")
+        }
+        other => bail!("서버 응답이 예상과 다름: {other:?}"),
+    }
 }
 
 impl SignalingClient {
@@ -175,7 +209,9 @@ impl SignalingClient {
                                 log::warn!("시그널링 서버 오류 {code:?}: {message}");
                                 SignalingEvent::ServerError { code, message }
                             }
-                            ServerMessage::Challenge { .. } | ServerMessage::Welcome { .. } => continue,
+                            ServerMessage::Challenge { .. }
+                            | ServerMessage::Welcome { .. }
+                            | ServerMessage::Revoked { .. } => continue,
                         };
                         if ev_tx.send(event).is_err() {
                             let _ = ws.close(None).await;

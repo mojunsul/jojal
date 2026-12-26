@@ -22,7 +22,9 @@ use jojal_core::call::{
 };
 use jojal_core::media_key::MediaEncryption;
 use jojal_core::profile::Profile;
+use jojal_core::signaling::submit_revocation;
 use jojal_core::PublicKey;
+use jojal_core::Revocation;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod bench;
@@ -45,6 +47,23 @@ struct Cli {
 enum Command {
     /// 내 공개키를 보여준다 (처음 실행이면 신원 키를 만든다)
     Id,
+
+    /// 이 기기를 잃어버렸을 때 쓸 키 폐기 증명서를 만든다. 다른 곳(휴대폰 메모, 종이)에 보관해 두세요
+    RevokeCert {
+        /// 증명서를 쓸 파일 (없으면 화면에만 보여 줌)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
+    /// 잃어버린 기기의 키 폐기 증명서를 적용한다: 내 친구 목록에서 그 키를 차단하고,
+    /// --server를 주면 시그널링 서버에도 올려 그 키로는 방에 들어오지 못하게 한다
+    Revoke {
+        /// 증명서 글자(jojal-revoke:로 시작) 또는 그 글자가 든 파일 경로
+        cert: String,
+        /// 시그널링 서버 주소 (예: ws://192.168.0.10:8787)
+        #[arg(long, env = "JOJAL_SERVER")]
+        server: Option<String>,
+    },
 
     /// 친구 목록 관리
     #[command(subcommand)]
@@ -178,6 +197,8 @@ async fn run(cli: Cli) -> Result<()> {
     };
     match cli.command {
         Command::Id => show_id(&profile),
+        Command::RevokeCert { out } => revoke_cert(&profile, out),
+        Command::Revoke { cert, server } => revoke(&profile, &cert, server).await,
         Command::Friend(cmd) => friend(&profile, cmd),
         Command::Devices => devices(),
         Command::Call(args) => call(&profile, args).await,
@@ -187,6 +208,65 @@ async fn run(cli: Cli) -> Result<()> {
         Command::CaptureTest(args) => tokio::task::block_in_place(|| share::capture_test(args)),
         Command::ShareBench(args) => bench::share_bench(args).await,
     }
+}
+
+fn revoke_cert(profile: &Profile, out: Option<PathBuf>) -> Result<()> {
+    let (id, _) = profile.load_or_create_identity()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let text = Revocation::create(&id, now).to_text();
+    if let Some(path) = &out {
+        std::fs::write(path, format!("{text}\n"))
+            .with_context(|| format!("{} 에 쓰지 못함", path.display()))?;
+        println!("폐기 증명서를 {} 에 저장했어요.", path.display());
+    }
+    println!("이 기기({}…)의 키 폐기 증명서:", id.public_key().short());
+    println!();
+    println!("{text}");
+    println!();
+    println!("이 기기가 아닌 곳(휴대폰 메모, 종이, 다른 컴퓨터)에 보관해 두세요.");
+    println!("이 기기를 잃어버리면 다른 기기에서 아래처럼 쓰면 됩니다:");
+    println!("  jojal revoke <증명서 파일> --server ws://서버PC주소:8787   (서버에서 막기)");
+    println!(
+        "그리고 친구들에게 증명서를 보내 `jojal revoke <증명서 파일>`을 실행해 달라고 하세요."
+    );
+    println!("증명서가 새면 누구나 이 키를 폐기할 수 있지만, 키를 훔치거나 나인 척할 수는 없어요.");
+    Ok(())
+}
+
+async fn revoke(profile: &Profile, cert: &str, server: Option<String>) -> Result<()> {
+    let text = match std::fs::read_to_string(cert) {
+        Ok(t) => t,
+        Err(_) => cert.to_owned(),
+    };
+    let revocation = Revocation::from_text(&text).map_err(|e| {
+        anyhow::anyhow!("{e}. 증명서 글자 전체(jojal-revoke:...)나 파일 경로를 넣어 주세요")
+    })?;
+    let key = revocation.key;
+    let (me, _) = profile.load_or_create_identity()?;
+    if key == me.public_key() {
+        println!("⚠️  이 증명서는 지금 이 기기의 키예요. 이 기기를 쓰지 않을 때만 폐기하세요.");
+    } else {
+        let mut friends = profile.load_friends()?;
+        match friends.apply_revocation(&revocation) {
+            Some(name) => println!(
+                "'{name}' 님의 키({}…)를 친구 목록에서 빼고 차단했어요.",
+                key.short()
+            ),
+            None => println!(
+                "친구 목록에 없는 키({}…)예요. 앞으로 만나지 않도록 차단 목록에 넣었어요.",
+                key.short()
+            ),
+        }
+        profile.save_friends(&friends)?;
+    }
+    if let Some(url) = server {
+        submit_revocation(&url, &revocation).await?;
+        println!("시그널링 서버({url})에도 폐기를 올렸어요. 이제 그 키로는 방에 들어올 수 없어요.");
+    }
+    Ok(())
 }
 
 fn show_id(profile: &Profile) -> Result<()> {

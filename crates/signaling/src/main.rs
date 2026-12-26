@@ -1,6 +1,7 @@
 //! `jojal-signaling`: Jojal 시그널링 서버 실행 파일.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use clap::Parser;
 use jojal_signaling::{serve, ServerConfig};
@@ -17,6 +18,10 @@ struct Args {
     /// 동시에 받을 최대 접속 수
     #[arg(long, default_value_t = 256)]
     max_connections: usize,
+
+    /// 폐기된 키 목록 파일. 시작할 때 읽고, 새로 폐기된 키를 덧붙인다 (없으면 만든다)
+    #[arg(long, env = "JOJAL_SIGNALING_REVOKED")]
+    revoked: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -32,6 +37,7 @@ async fn main() -> std::io::Result<()> {
     );
     let config = ServerConfig {
         max_connections: args.max_connections,
+        revoked_file: args.revoked,
         ..ServerConfig::default()
     };
 

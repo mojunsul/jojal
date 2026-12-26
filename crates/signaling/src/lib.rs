@@ -10,8 +10,9 @@
 //!
 //! 집 서버 PC에서 가볍게 돌리도록 접속 수, 메시지 크기, 메시지 속도에 상한을 둔다.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use futures_util::{SinkExt, StreamExt};
 use jojal_protocol::identity::random_bytes;
 use jojal_protocol::wire::{join_signing_bytes, ClientMessage, ErrorCode, ServerMessage};
 use jojal_protocol::{
-    is_valid_room_name, PublicKey, MAX_MESSAGE_BYTES, MAX_ROOM_PEERS, PROTOCOL_VERSION,
+    is_valid_room_name, PublicKey, Revocation, MAX_MESSAGE_BYTES, MAX_ROOM_PEERS, PROTOCOL_VERSION,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -45,6 +46,8 @@ pub struct ServerConfig {
     pub messages_per_second: f64,
     /// 순간적으로 몰려도 되는 메시지 수 (ICE 후보는 한꺼번에 나온다)
     pub message_burst: f64,
+    /// 폐기된 키 목록 파일 (폐기 증명서 한 줄에 하나). 있으면 시작할 때 읽고, 새 폐기를 덧붙인다.
+    pub revoked_file: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -56,6 +59,7 @@ impl Default for ServerConfig {
             ping_interval: Duration::from_secs(20),
             messages_per_second: 20.0,
             message_burst: 100.0,
+            revoked_file: None,
         }
     }
 }
@@ -73,6 +77,8 @@ struct State {
     rooms: HashMap<String, HashMap<PublicKey, Member>>,
     /// 다음 입장 순번
     next_join: u64,
+    /// 폐기된 키 (들어오지 못함)
+    revoked: HashSet<PublicKey>,
 }
 
 struct Shared {
@@ -84,9 +90,18 @@ struct Shared {
 
 /// 이미 열어 둔 `listener`로 서버를 돌린다. 오류가 나지 않는 한 끝나지 않는다.
 pub async fn serve(listener: TcpListener, config: ServerConfig) -> std::io::Result<()> {
+    let mut state = State::default();
+    if let Some(path) = &config.revoked_file {
+        state.revoked = load_revoked(path)?;
+        log::info!(
+            "폐기된 키 {}개를 읽음 ({})",
+            state.revoked.len(),
+            path.display()
+        );
+    }
     let shared = Arc::new(Shared {
         config,
-        state: Mutex::new(State::default()),
+        state: Mutex::new(state),
         connections: AtomicUsize::new(0),
         next_conn_id: AtomicU64::new(1),
     });
@@ -202,6 +217,21 @@ async fn handle_connection(
     let Some(first) = first else {
         return Ok(());
     };
+    if let Ok(ClientMessage::Revoke { revocation }) = serde_json::from_str::<ClientMessage>(&first)
+    {
+        let reply = match revoke(&shared, &revocation) {
+            Ok(()) => {
+                log::warn!("{addr}: 키 {} 를 폐기함", revocation.key.short());
+                ServerMessage::Revoked {
+                    key: revocation.key,
+                }
+            }
+            Err(message) => error(ErrorCode::BadSignature, message),
+        };
+        let _ = send(&mut ws, &reply).await;
+        let _ = ws.close(None).await;
+        return Ok(());
+    }
     let (room, peer) = match check_join(&first, &nonce) {
         Ok(v) => v,
         Err((code, message)) => {
@@ -280,6 +310,9 @@ fn register(
     tx: mpsc::Sender<ServerMessage>,
 ) -> Result<Vec<PublicKey>, (ErrorCode, String)> {
     let mut state = shared.state.lock().expect("상태 잠금");
+    if state.revoked.contains(&peer) {
+        return Err((ErrorCode::Revoked, "폐기된 키라 들어올 수 없음".into()));
+    }
     let members = state.rooms.entry(room.to_owned()).or_default();
     if members.contains_key(&peer) {
         return Err((ErrorCode::AlreadyJoined, "같은 키가 이미 방에 있음".into()));
@@ -308,6 +341,73 @@ fn register(
         },
     );
     Ok(existing.into_iter().map(|(_, k)| k).collect())
+}
+
+/// 폐기 증명서를 확인하고 그 키를 막는다. 방에 있으면 내보낸다.
+fn revoke(shared: &Shared, revocation: &Revocation) -> Result<(), String> {
+    revocation
+        .verify()
+        .map_err(|_| "폐기 증명서 서명이 그 키의 것이 아님".to_owned())?;
+    let key = revocation.key;
+    let mut state = shared.state.lock().expect("상태 잠금");
+    if !state.revoked.insert(key) {
+        return Ok(()); // 이미 폐기됨
+    }
+    if let Some(path) = &shared.config.revoked_file {
+        if let Err(e) = append_revoked(path, revocation) {
+            log::error!("폐기 목록 파일에 쓰지 못함 ({}): {e}", path.display());
+        }
+    }
+    // 그 키가 들어가 있는 방에서 내보낸다. 멤버를 지우면 그 접속의 보낼 통로가 닫혀 접속이 끝난다.
+    let mut empty = Vec::new();
+    for (name, members) in state.rooms.iter_mut() {
+        if let Some(member) = members.remove(&key) {
+            let _ = member.tx.try_send(ServerMessage::Error {
+                code: ErrorCode::Revoked,
+                message: "이 키가 폐기되어 방에서 내보냄".into(),
+            });
+            for other in members.values() {
+                let _ = other.tx.try_send(ServerMessage::PeerLeft { peer: key });
+            }
+        }
+        if members.is_empty() {
+            empty.push(name.clone());
+        }
+    }
+    for name in empty {
+        state.rooms.remove(&name);
+    }
+    Ok(())
+}
+
+fn load_revoked(path: &std::path::Path) -> std::io::Result<HashSet<PublicKey>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(e) => return Err(e),
+    };
+    let mut keys = HashSet::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match Revocation::from_text(line) {
+            Ok(r) => {
+                keys.insert(r.key);
+            }
+            Err(e) => log::warn!("폐기 목록 {}번째 줄을 건너뜀: {e}", i + 1),
+        }
+    }
+    Ok(keys)
+}
+
+fn append_revoked(path: &std::path::Path, revocation: &Revocation) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(f, "{}", revocation.to_text())
 }
 
 fn unregister(shared: &Shared, room: &str, peer: PublicKey, conn_id: u64) {
@@ -436,6 +536,12 @@ fn handle_client_message(
     };
     match msg {
         ClientMessage::Join { .. } => Some(error(ErrorCode::BadRequest, "이미 입장함")),
+        ClientMessage::Revoke { revocation } => match revoke(shared, &revocation) {
+            Ok(()) => Some(ServerMessage::Revoked {
+                key: revocation.key,
+            }),
+            Err(message) => Some(error(ErrorCode::BadSignature, message)),
+        },
         ClientMessage::Relay { to, envelope } => {
             let state = shared.state.lock().expect("상태 잠금");
             let target = state.rooms.get(room).and_then(|m| m.get(&to));

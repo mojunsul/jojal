@@ -23,7 +23,7 @@ pub mod signaling;
 pub mod video;
 
 pub use jojal_protocol as protocol;
-pub use jojal_protocol::{Identity, PublicKey};
+pub use jojal_protocol::{Identity, PublicKey, Revocation};
 
 /// 한 통화에 들어올 수 있는 최대 인원.
 pub const MAX_PARTICIPANTS: usize = jojal_protocol::MAX_ROOM_PEERS;
