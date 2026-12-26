@@ -106,7 +106,30 @@ async fn watch(video: &mut RemoteVideo, secs: u64) -> (usize, usize, (u32, u32))
     (got, read, size)
 }
 
+/// 영상 흐름(켜고 끄고 반대로) 시험에 쓸 코덱.
+///
+/// CI의 Mac 가상 머신은 붐빌 때 대역폭 추정이 0.4Mbps 아래로 떨어지면 VideoToolbox 하드웨어 인코더가
+/// 몇 초씩 프레임을 내지 않는다 (같은 시험을 따로 돌리거나 공유를 10번 열고 닫아도 정상).
+/// 흐름 시험은 우리 코드를 보는 것이라 Mac에서는 VP8로 돌리고, H.264 하드웨어 경로는
+/// `full_hd_share_uses_h264_under_bitrate_cap`이 계속 본다.
+fn flow_codec() -> jojal_core::quality::ShareCodec {
+    if cfg!(target_os = "macos") {
+        jojal_core::quality::ShareCodec::Vp8
+    } else {
+        jojal_core::quality::ShareCodec::Auto
+    }
+}
+
 async fn connected_pair(room: &str) -> (Peer, Peer) {
+    connected_pair_with(room, jojal_core::quality::ShareCodec::Auto).await
+}
+
+async fn connected_pair_with(room: &str, codec: jojal_core::quality::ShareCodec) -> (Peer, Peer) {
+    let config = |url: &str, room: &str| {
+        let mut c = config(url, room);
+        c.share.codec = codec;
+        c
+    };
     let url = start_server().await;
     let a_id = Arc::new(Identity::generate().unwrap());
     let b_id = Arc::new(Identity::generate().unwrap());
@@ -141,7 +164,7 @@ async fn connected_pair(room: &str) -> (Peer, Peer) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn share_starts_streams_and_stops() {
-    let (mut a, mut b) = connected_pair("share-room").await;
+    let (mut a, mut b) = connected_pair_with("share-room", flow_codec()).await;
 
     // 공유 전에는 영상 자리만 있고 프레임은 오지 않는다.
     if b.video.is_none() {
