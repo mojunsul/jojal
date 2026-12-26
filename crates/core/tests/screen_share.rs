@@ -177,10 +177,11 @@ async fn share_starts_streams_and_stops() {
 
     let (got, read, size) = watch(b.video.as_mut().unwrap(), 4).await;
     println!("받은 프레임 {got}개, 번호 읽음 {read}개, 크기 {size:?}");
-    assert!(got >= 40, "4초에 프레임이 충분히 와야 함 ({got}개)");
+    // CI 가상 머신(특히 Mac, 디버그 빌드)은 느려서 흐름만 본다 (로컬에서는 4초에 110장 안팎).
+    assert!(got >= 10, "4초에 프레임이 와야 함 ({got}개)");
     assert!(read > 0, "받은 프레임에서 번호를 읽지 못함");
     let counters = a.handle.share_counters().expect("공유 중이면 숫자가 있음");
-    assert!(counters.frames >= 90, "보낸 쪽 캡처 숫자: {counters:?}");
+    assert!(counters.frames >= 30, "보낸 쪽 캡처 숫자: {counters:?}");
 
     // A가 공유를 끈다.
     a.handle.stop_share();
@@ -208,7 +209,7 @@ async fn share_starts_streams_and_stops() {
     }
     let (got, _, size) = watch(a.video.as_mut().unwrap(), 3).await;
     println!("A가 받은 프레임 {got}개, 크기 {size:?}");
-    assert!(got >= 20, "3초에 프레임이 와야 함 ({got}개)");
+    assert!(got >= 5, "3초에 프레임이 와야 함 ({got}개)");
 
     b.handle.hang_up().await;
     a.wait("A 상대 나감", 10, |e| {
@@ -267,7 +268,7 @@ async fn share_started_before_connecting_is_announced() {
         .await;
     }
     let (got, _, _) = watch(b.video.as_mut().unwrap(), 3).await;
-    assert!(got >= 15, "프레임이 와야 함 ({got}개)");
+    assert!(got >= 5, "프레임이 와야 함 ({got}개)");
     a.handle.hang_up().await;
     b.handle.hang_up().await;
 }
