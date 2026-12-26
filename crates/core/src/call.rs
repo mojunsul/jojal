@@ -55,7 +55,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// STUN/TURN 서버 하나.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IceServerConfig {
-    /// 예: `stun:g3s.example.com:3478`, `turn:g3s.example.com:3478`
+    /// 예: `stun:server.example.com:3478`, `turn:server.example.com:3478`
     pub urls: Vec<String>,
     pub username: String,
     pub password: String,
