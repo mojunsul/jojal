@@ -32,7 +32,16 @@ fn config(url: &str, room: &str) -> CallConfig {
         room: room.to_owned(),
         ice_servers: vec![],
         audio: AudioMode::Synthetic,
-        share: Default::default(),
+        share: jojal_core::quality::ShareSettings {
+            // CI의 Mac 가상 머신에서는 붐빌 때 VideoToolbox가 프레임을 몇 초씩 내지 않아
+            // 그룹 흐름 시험은 VP8로 돌린다 (screen_share.rs의 flow_codec 설명 참고).
+            codec: if cfg!(target_os = "macos") {
+                jojal_core::quality::ShareCodec::Vp8
+            } else {
+                jojal_core::quality::ShareCodec::Auto
+            },
+            ..Default::default()
+        },
     }
 }
 
