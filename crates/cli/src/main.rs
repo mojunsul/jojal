@@ -1,3 +1,298 @@
-fn main() {
-    println!("jojal {} (아직 통화 기능은 없어요)", jojal_core::version());
+//! `jojal`: Jojal 명령줄 클라이언트.
+//!
+//! 1단계에서는 터미널에서 친구와 1:1 음성 통화를 한다.
+//!
+//! ```text
+//! jojal id                                  내 공개키 보기
+//! jojal friend add 민수 <민수의 공개키>       친구 추가
+//! jojal call --server ws://192.168.0.10:8787 --room 우리방
+//! ```
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use jojal_core::call::{
+    list_audio_devices, start_call, AudioMode, CallConfig, CallEvent, IceServerConfig,
+};
+use jojal_core::profile::Profile;
+use jojal_core::PublicKey;
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+/// Jojal: 친구끼리 쓰는 가벼운 P2P 음성 통화
+#[derive(Parser, Debug)]
+#[command(version, about)]
+struct Cli {
+    /// 신원 키와 친구 목록을 둘 폴더 (기본: 운영체제 설정 폴더)
+    #[arg(long, global = true, env = "JOJAL_HOME")]
+    home: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// 내 공개키를 보여준다 (처음 실행이면 신원 키를 만든다)
+    Id,
+
+    /// 친구 목록 관리
+    #[command(subcommand)]
+    Friend(FriendCommand),
+
+    /// 마이크와 스피커 목록을 보여준다
+    Devices,
+
+    /// 친구와 1:1 음성 통화를 한다
+    Call(CallArgs),
+}
+
+#[derive(Subcommand, Debug)]
+enum FriendCommand {
+    /// 친구를 추가한다
+    Add {
+        /// 내가 부를 이름
+        name: String,
+        /// 친구의 공개키 (친구가 `jojal id`로 확인한 43자)
+        key: String,
+    },
+    /// 친구 목록을 보여준다
+    List,
+    /// 친구를 지운다
+    Remove {
+        /// 지울 친구의 이름
+        name: String,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+struct CallArgs {
+    /// 시그널링 서버 주소 (예: ws://192.168.0.10:8787)
+    #[arg(long, env = "JOJAL_SERVER")]
+    server: String,
+
+    /// 방 이름. 친구와 같은 이름을 써야 만난다 (글자, 숫자, -, _)
+    #[arg(long, env = "JOJAL_ROOM")]
+    room: String,
+
+    /// STUN/TURN 서버 (여러 번 줄 수 있음). 예: stun:stun.example.com:3478
+    #[arg(long = "ice")]
+    ice: Vec<String>,
+
+    /// TURN 서버 사용자 이름
+    #[arg(long, env = "JOJAL_ICE_USERNAME", default_value = "")]
+    ice_username: String,
+
+    /// TURN 서버 비밀번호
+    #[arg(
+        long,
+        env = "JOJAL_ICE_PASSWORD",
+        default_value = "",
+        hide_env_values = true
+    )]
+    ice_password: String,
+
+    /// 쓸 마이크 번호 (`jojal devices`로 확인, 기본은 시스템 기본 장치)
+    #[arg(long)]
+    mic: Option<u16>,
+
+    /// 쓸 스피커 번호 (`jojal devices`로 확인, 기본은 시스템 기본 장치)
+    #[arg(long)]
+    speaker: Option<u16>,
+}
+
+#[tokio::main]
+async fn main() {
+    // libwebrtc 내부 로그는 기본으로 숨긴다. 문제를 볼 때는 RUST_LOG=libwebrtc=warn 으로 켠다.
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("warn,libwebrtc=off"),
+    )
+    .init();
+    let cli = Cli::parse();
+    if let Err(e) = run(cli).await {
+        eprintln!("오류: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    let profile = match cli.home {
+        Some(dir) => Profile::at(dir),
+        None => Profile::default_location()?,
+    };
+    match cli.command {
+        Command::Id => show_id(&profile),
+        Command::Friend(cmd) => friend(&profile, cmd),
+        Command::Devices => devices(),
+        Command::Call(args) => call(&profile, args).await,
+    }
+}
+
+fn show_id(profile: &Profile) -> Result<()> {
+    let (id, created) = profile.load_or_create_identity()?;
+    if created {
+        println!("새 신원 키를 만들었어요: {}", profile.dir().display());
+    }
+    let key = id.public_key();
+    println!("내 공개키: {key}");
+    println!();
+    println!("친구에게 아래 줄을 보내 주세요. 친구가 그대로 실행하면 나를 친구로 추가합니다.");
+    println!("  jojal friend add <내 이름> {key}");
+    Ok(())
+}
+
+fn friend(profile: &Profile, cmd: FriendCommand) -> Result<()> {
+    let mut friends = profile.load_friends()?;
+    match cmd {
+        FriendCommand::Add { name, key } => {
+            let key: PublicKey = key.parse().context(
+                "공개키 형식이 틀렸어요. 친구가 `jojal id`로 본 43자를 그대로 넣어 주세요",
+            )?;
+            let (me, _) = profile.load_or_create_identity()?;
+            if key == me.public_key() {
+                bail!("내 공개키는 친구로 추가할 수 없어요");
+            }
+            friends.add(&name, key)?;
+            profile.save_friends(&friends)?;
+            println!("'{name}' 님을 친구로 추가했어요 ({}…)", key.short());
+        }
+        FriendCommand::List => {
+            if friends.friends.is_empty() {
+                println!("아직 친구가 없어요. `jojal friend add <이름> <공개키>`로 추가하세요.");
+            }
+            for f in &friends.friends {
+                println!("{}\t{}", f.name, f.key);
+            }
+        }
+        FriendCommand::Remove { name } => {
+            if !friends.remove(&name) {
+                bail!("'{name}' 이름의 친구가 없어요");
+            }
+            profile.save_friends(&friends)?;
+            println!("'{name}' 님을 친구 목록에서 지웠어요");
+        }
+    }
+    Ok(())
+}
+
+fn devices() -> Result<()> {
+    let d = list_audio_devices()?;
+    println!("마이크:");
+    for (i, name) in d.microphones.iter().enumerate() {
+        println!("  {i}: {name}");
+    }
+    println!("스피커:");
+    for (i, name) in d.speakers.iter().enumerate() {
+        println!("  {i}: {name}");
+    }
+    Ok(())
+}
+
+async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
+    let (identity, _) = profile.load_or_create_identity()?;
+    let friends = profile.load_friends()?;
+    if friends.friends.is_empty() {
+        bail!("친구가 없어요. 먼저 `jojal friend add <이름> <공개키>`로 친구를 추가하세요");
+    }
+    let ice_servers = if args.ice.is_empty() {
+        vec![]
+    } else {
+        vec![IceServerConfig {
+            urls: args.ice,
+            username: args.ice_username,
+            password: args.ice_password,
+        }]
+    };
+    let config = CallConfig {
+        server_url: args.server,
+        room: args.room.clone(),
+        ice_servers,
+        audio: AudioMode::Device {
+            mic: args.mic,
+            speaker: args.speaker,
+        },
+    };
+
+    println!("내 공개키: {}", identity.public_key());
+    let (handle, mut events) = start_call(Arc::new(identity), friends, config).await?;
+    println!(
+        "방 '{}'에 들어왔어요. 끝내려면 Ctrl+C 또는 /quit",
+        args.room
+    );
+    println!("연결되면 한 줄을 입력해 채팅을 보낼 수 있어요.");
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdin_open = true;
+    let result = loop {
+        tokio::select! {
+            ev = events.recv() => {
+                let Some(ev) = ev else { break Ok(()) };
+                if let Some(code) = print_event(ev) {
+                    break code;
+                }
+            }
+            line = lines.next_line(), if stdin_open => {
+                match line {
+                    Ok(Some(line)) => {
+                        let line = line.trim();
+                        if line == "/quit" || line == "/q" {
+                            break Ok(());
+                        }
+                        if !line.is_empty() {
+                            handle.send_text(line)?;
+                        }
+                    }
+                    // 입력이 닫혀도(파이프 등) 통화는 계속한다.
+                    _ => stdin_open = false,
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                println!();
+                break Ok(());
+            }
+        }
+    };
+    println!("통화를 끝내는 중...");
+    handle.hang_up().await;
+    result
+}
+
+/// 이벤트를 화면에 보여준다. 프로그램을 끝내야 하면 결과를 돌려준다.
+fn print_event(ev: CallEvent) -> Option<Result<()>> {
+    match ev {
+        CallEvent::Joined { others_in_room } => {
+            if others_in_room > 0 {
+                println!("방에 {others_in_room}명이 먼저 와 있어요");
+            }
+        }
+        CallEvent::WaitingForFriend => println!("친구를 기다리는 중..."),
+        CallEvent::StrangerIgnored { key } => {
+            println!(
+                "친구 목록에 없는 키({}…)가 방에 있어요. 연결하지 않습니다",
+                key.short()
+            );
+        }
+        CallEvent::Connecting { name } => println!("{name} 님과 연결하는 중..."),
+        CallEvent::Connected { name, elapsed } => {
+            println!(
+                "✅ {name} 님과 직접 연결됐어요 ({}ms). 이제 말하면 들려요",
+                elapsed.as_millis()
+            );
+        }
+        CallEvent::ChatReady { .. } => {}
+        CallEvent::Chat { name, text } => println!("[{name}] {text}"),
+        CallEvent::RemoteAudio(_) => {}
+        CallEvent::PeerLeft { name } => println!("{name} 님이 나갔어요"),
+        CallEvent::ConnectionLost { name, reason } => {
+            println!("⚠️  {name} 님과 연결이 끊겼어요: {reason}");
+        }
+        CallEvent::Warning(msg) => println!("⚠️  {msg}"),
+        CallEvent::Stopped { reason } => {
+            return Some(Err(anyhow::anyhow!(
+                "시그널링 서버 연결이 끊겼어요: {reason}"
+            )));
+        }
+    }
+    None
 }
