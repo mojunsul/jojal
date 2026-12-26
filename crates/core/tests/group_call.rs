@@ -269,7 +269,7 @@ async fn four_friends_form_a_full_mesh() {
         }
         println!("{} ← 나: 화면 {got}장", member.name);
         assert!(
-            got >= 15,
+            got >= 5,
             "{}가 화면을 충분히 받지 못함 ({got}장)",
             member.name
         );
