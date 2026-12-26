@@ -96,6 +96,10 @@ pub struct QualityArgs {
     #[arg(long = "share-max-kbps", default_value_t = 3000,
           value_parser = clap::value_parser!(u64).range(100..=50_000))]
     pub max_kbps: u64,
+    /// 내 업로드 속도 (Mbps). 모르면 비워 두세요 (통화 중에 잰 값을 써요).
+    /// 화면 공유를 누가 대신 보낼지(포워딩) 정할 때 써요.
+    #[arg(long = "upload-mbps", value_parser = clap::value_parser!(u64).range(1..=10_000))]
+    pub upload_mbps: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -130,6 +134,7 @@ impl QualityArgs {
                 QualityArg::Smooth => ShareQuality::Smooth,
             },
             max_bitrate_bps: self.max_kbps * 1000,
+            upload_bps: self.upload_mbps.map(|m| m * 1_000_000),
             ..ShareSettings::default()
         }
     }

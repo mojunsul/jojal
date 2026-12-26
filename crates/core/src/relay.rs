@@ -1,0 +1,694 @@
+//! 화면 공유 포워딩(M5) 중 전달 방식과 상관없는 부분: 내 업로드 재기와 포워딩 참가자 고르기.
+//!
+//! 공유하는 사람의 업로드가 시청자 모두에게 따로 보내기에 모자라면, 업로드가 가장 넉넉한
+//! 참가자 한 명이 받은 화면을 다른 시청자에게 대신 보낸다(포워딩). 서버 PC는 영상을 중계하지 않는다.
+//!
+//! 여기서는 누가 맡을지만 정한다. 실제로 화면을 넘겨 보내는 일은 아직 하지 않는다.
+//!
+//! ## 업로드를 재는 방법
+//!
+//! 연결마다 libwebrtc 혼잡 제어가 잰 "보낼 수 있는 양"(`availableOutgoingBitrate`)과 실제로 보낸 양을
+//! 2초마다 읽는다. 혼잡 제어는 실제로 보내 본 만큼만 알기 때문에, 영상을 보내지 않을 때 값은
+//! 실제 회선보다 훨씬 낮게 나온다. 그래서 값마다 근거를 붙인다.
+//!
+//! - [`UplinkBasis::Set`]: 사용자가 직접 정한 값 (`ShareSettings::upload_bps`)
+//! - [`UplinkBasis::Measured`]: 영상을 1Mbps 넘게 보내는 동안 잰 값
+//! - [`UplinkBasis::Rough`]: 소리와 채팅만 오갈 때 잰 값 (실제보다 낮을 수 있다)
+//!
+//! 한 번 잰 큰 값은 바로 버리지 않고 1분에 걸쳐 천천히 줄인다. 공유를 멈춘 뒤에도 잠시 쓸 수 있게.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+/// 업로드 값의 근거.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UplinkBasis {
+    /// 소리와 채팅만 오갈 때 잰 값
+    #[default]
+    Rough,
+    /// 영상을 보내는 동안 잰 값
+    Measured,
+    /// 사용자가 직접 정한 값
+    Set,
+}
+
+impl UplinkBasis {
+    pub fn label(self) -> &'static str {
+        match self {
+            UplinkBasis::Rough => "대략",
+            UplinkBasis::Measured => "잰 값",
+            UplinkBasis::Set => "직접 정함",
+        }
+    }
+}
+
+/// 참가자 한 명의 업로드 (서로 제어 채널로 알려 준다).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Uplink {
+    /// 보낼 수 있는 양 (bps)
+    pub bps: u64,
+    pub basis: UplinkBasis,
+    /// 연결 중 하나라도 TURN 중계를 타는지. 이런 참가자는 포워딩을 맡기지 않는다.
+    pub relayed: bool,
+}
+
+impl Uplink {
+    /// 예: "12.3Mbps (잰 값)", "TURN" 표시 포함.
+    pub fn line(&self) -> String {
+        format!(
+            "{:.1}Mbps ({}){}",
+            self.bps as f64 / 1e6,
+            self.basis.label(),
+            if self.relayed { ", TURN 중계" } else { "" }
+        )
+    }
+}
+
+/// 영상을 이만큼 넘게 보내고 있으면 혼잡 제어 값을 믿을 만하다고 본다.
+const MEASURED_MIN_SEND_BPS: f64 = 1_000_000.0;
+/// 잰 큰 값이 반으로 줄어드는 시간
+const PEAK_HALF_LIFE: Duration = Duration::from_secs(30);
+
+/// 연결 하나에서 2초마다 읽은 값.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LinkSample {
+    /// 혼잡 제어가 잰 보낼 수 있는 양 (bps, 모르면 0)
+    pub available_bps: f64,
+    /// 지난번 뒤로 실제로 보낸 양 (bps)
+    pub sent_bps: f64,
+    /// 이 연결이 TURN 중계를 타는지
+    pub relayed: bool,
+}
+
+/// 내 업로드를 잰다.
+#[derive(Debug, Default)]
+pub struct UplinkMeter {
+    /// 사용자가 정한 값
+    fixed: Option<u64>,
+    /// 지금까지 잰 가장 큰 값 (시간이 지나면 줄어든다)
+    peak: Option<(f64, UplinkBasis, Instant)>,
+    relayed: bool,
+}
+
+impl UplinkMeter {
+    pub fn new(fixed: Option<u64>) -> Self {
+        Self {
+            fixed,
+            ..Default::default()
+        }
+    }
+
+    /// 연결마다 읽은 값을 넣는다.
+    pub fn update(&mut self, now: Instant, links: &[LinkSample]) {
+        self.relayed = links.iter().any(|l| l.relayed);
+        if links.is_empty() {
+            return;
+        }
+        // 회선 하나를 연결들이 나눠 쓰므로 합이 회선에 가깝다. 혼잡 제어가 아직 모르는 연결은
+        // 실제로 보낸 양이라도 센다.
+        let available: f64 = links.iter().map(|l| l.available_bps.max(l.sent_bps)).sum();
+        let sent: f64 = links.iter().map(|l| l.sent_bps).sum();
+        let basis = if sent >= MEASURED_MIN_SEND_BPS {
+            UplinkBasis::Measured
+        } else {
+            UplinkBasis::Rough
+        };
+        let current = self.decayed(now);
+        let replace = match current {
+            None => true,
+            // 잰 값이 대략 값보다 믿을 만하다. 같은 근거면 큰 값을 남긴다.
+            Some((bps, b)) => basis > b || (basis == b && available >= bps),
+        };
+        if replace && available > 0.0 {
+            self.peak = Some((available, basis, now));
+        }
+    }
+
+    fn decayed(&self, now: Instant) -> Option<(f64, UplinkBasis)> {
+        let (bps, basis, at) = self.peak?;
+        let age = now.saturating_duration_since(at).as_secs_f64();
+        let factor = 0.5f64.powf(age / PEAK_HALF_LIFE.as_secs_f64());
+        let bps = bps * factor;
+        // 잰 값도 2분이 지나면 대략 값으로 본다.
+        let basis = if basis == UplinkBasis::Measured && age > 120.0 {
+            UplinkBasis::Rough
+        } else {
+            basis
+        };
+        Some((bps, basis))
+    }
+
+    /// 지금 알리는 내 업로드. 잰 것이 없으면 `None`.
+    pub fn current(&self, now: Instant) -> Option<Uplink> {
+        if let Some(bps) = self.fixed {
+            return Some(Uplink {
+                bps,
+                basis: UplinkBasis::Set,
+                relayed: self.relayed,
+            });
+        }
+        let (bps, basis) = self.decayed(now)?;
+        Some(Uplink {
+            bps: bps as u64,
+            basis,
+            relayed: self.relayed,
+        })
+    }
+}
+
+/// 새 값을 다시 알릴 만큼 바뀌었는지 (근거나 TURN 여부가 바뀌거나 20% 넘게 바뀜).
+pub fn worth_announcing(old: Option<&Uplink>, new: &Uplink) -> bool {
+    let Some(old) = old else { return true };
+    if old.basis != new.basis || old.relayed != new.relayed {
+        return true;
+    }
+    let (a, b) = (old.bps as f64, new.bps as f64);
+    (a - b).abs() > a.max(1.0) * 0.2
+}
+
+/// 시청자 한 명에게 한 줄을 보내는 데 필요한 양을 이만큼 넉넉히 본다.
+const HEADROOM: f64 = 1.25;
+
+/// 화면을 누가 누구에게 보낼지.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelayPlan<K> {
+    /// 공유하는 사람이 모두에게 직접 보낸다.
+    Direct,
+    /// `forwarder`가 받은 화면을 `via`에게 대신 보낸다. 나머지는 공유하는 사람이 직접 보낸다.
+    Forward {
+        forwarder: K,
+        via: Vec<K>,
+        /// 포워딩을 써도 업로드가 모자라 화질이 낮아질 수 있다.
+        short: bool,
+    },
+}
+
+impl<K> RelayPlan<K> {
+    pub fn forwarder(&self) -> Option<&K> {
+        match self {
+            RelayPlan::Direct => None,
+            RelayPlan::Forward { forwarder, .. } => Some(forwarder),
+        }
+    }
+}
+
+/// 시청자 한 명.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Viewer<K> {
+    pub key: K,
+    /// 이 시청자가 알려 준 업로드 (아직 모르면 `None`)
+    pub uplink: Option<Uplink>,
+}
+
+/// 지금 상태만 보고 정한다.
+///
+/// - 공유하는 사람의 업로드로 시청자 모두에게 보낼 수 있으면 [`RelayPlan::Direct`].
+/// - 아니면 TURN을 타지 않고 업로드가 가장 넉넉한 시청자에게 맡긴다. 직접 정한 값과 잰 값을
+///   대략 값보다 먼저 본다. 공유하는 사람은 포워더와, 남는 업로드만큼의 시청자에게 직접 보낸다.
+///   TURN을 타는 시청자는 공유하는 사람이 먼저 맡는다(포워더와 직접 이어지지 않을 수 있어서).
+/// - 맡길 사람이 없으면 [`RelayPlan::Direct`] (화질이 낮아진다).
+pub fn plan<K: Clone + Ord>(
+    sharer_bps: u64,
+    need_per_viewer_bps: u64,
+    viewers: &[Viewer<K>],
+) -> RelayPlan<K> {
+    let need = (need_per_viewer_bps.max(1) as f64) * HEADROOM;
+    let slots = |bps: u64| (bps as f64 / need).floor() as usize;
+    let sharer_slots = slots(sharer_bps);
+    if sharer_slots >= viewers.len() || viewers.len() < 2 {
+        return RelayPlan::Direct;
+    }
+    let forwarder = viewers
+        .iter()
+        .filter_map(|v| v.uplink.map(|u| (v, u)))
+        .filter(|(_, u)| !u.relayed && u.basis != UplinkBasis::Rough && slots(u.bps) >= 1)
+        .max_by(|(a, ua), (b, ub)| ua.bps.cmp(&ub.bps).then_with(|| b.key.cmp(&a.key)))
+        .or_else(|| {
+            // 잰 값이 없으면 대략 값이라도 쓴다.
+            viewers
+                .iter()
+                .filter_map(|v| v.uplink.map(|u| (v, u)))
+                .filter(|(_, u)| !u.relayed && slots(u.bps) >= 1)
+                .max_by(|(a, ua), (b, ub)| ua.bps.cmp(&ub.bps).then_with(|| b.key.cmp(&a.key)))
+        });
+    let Some((forwarder, f_uplink)) = forwarder else {
+        return RelayPlan::Direct;
+    };
+    // 공유하는 사람이 직접 맡을 시청자: 포워더 몫 한 줄을 뺀 나머지 자리만큼, TURN을 타는 사람 먼저.
+    let mut others: Vec<&Viewer<K>> = viewers.iter().filter(|v| v.key != forwarder.key).collect();
+    others.sort_by(|a, b| {
+        let ra = a.uplink.map(|u| u.relayed).unwrap_or(false);
+        let rb = b.uplink.map(|u| u.relayed).unwrap_or(false);
+        rb.cmp(&ra).then_with(|| a.key.cmp(&b.key))
+    });
+    let direct = sharer_slots.saturating_sub(1).min(others.len());
+    let mut via: Vec<K> = others[direct..].iter().map(|v| v.key.clone()).collect();
+    via.sort();
+    let short = sharer_slots == 0 || via.len() > slots(f_uplink.bps);
+    RelayPlan::Forward {
+        forwarder: forwarder.key.clone(),
+        via,
+        short,
+    }
+}
+
+/// 포워더를 바꾸기 전에 새 계획이 이만큼 이어져야 한다 (자꾸 바뀌지 않게).
+pub const SWITCH_AFTER: Duration = Duration::from_secs(10);
+/// 다른 포워더로 바꾸려면 업로드가 지금 포워더보다 이만큼 커야 한다.
+const SWITCH_GAIN: f64 = 1.3;
+
+/// 공유하는 사람이 계획을 들고 있다가, 필요할 때만 바꾼다.
+///
+/// - 포워더가 나가거나 TURN을 타게 되거나 업로드가 모자라게 되면 바로 바꾼다(교대).
+/// - 시청자가 들어오고 나가서 `via`만 바뀌면 포워더는 그대로 두고 바로 바꾼다.
+/// - 더 나은 포워더가 생기거나 포워딩이 필요 없어지면 10초 동안 그대로일 때만 바꾼다.
+#[derive(Debug, Default)]
+pub struct Planner<K> {
+    current: Option<RelayPlan<K>>,
+    epoch: u64,
+    /// 지금과 다른 계획이 처음 나온 시각과 그 계획
+    pending: Option<(Instant, RelayPlan<K>)>,
+}
+
+impl<K: Clone + Ord + std::hash::Hash> Planner<K> {
+    pub fn new() -> Self {
+        Self {
+            current: None,
+            epoch: 0,
+            pending: None,
+        }
+    }
+
+    pub fn current(&self) -> Option<(u64, &RelayPlan<K>)> {
+        self.current.as_ref().map(|p| (self.epoch, p))
+    }
+
+    /// 공유를 멈추면 계획을 버린다.
+    pub fn reset(&mut self) {
+        self.current = None;
+        self.pending = None;
+    }
+
+    /// 새 상태를 넣는다. 계획이 바뀌면 새 번호와 계획을 돌려준다.
+    pub fn update(
+        &mut self,
+        now: Instant,
+        sharer_bps: u64,
+        need_per_viewer_bps: u64,
+        viewers: &[Viewer<K>],
+    ) -> Option<(u64, RelayPlan<K>)> {
+        let fresh = plan(sharer_bps, need_per_viewer_bps, viewers);
+        let Some(current) = self.current.clone() else {
+            return Some(self.adopt(fresh));
+        };
+        if fresh == current {
+            self.pending = None;
+            return None;
+        }
+        let uplinks: HashMap<&K, Option<Uplink>> =
+            viewers.iter().map(|v| (&v.key, v.uplink)).collect();
+        let need = need_per_viewer_bps as f64 * HEADROOM;
+        let immediate = match (&current, &fresh) {
+            (RelayPlan::Forward { forwarder: cur, .. }, _) => {
+                match uplinks.get(cur) {
+                    // 포워더가 나감
+                    None => true,
+                    Some(u) => {
+                        let u = u.unwrap_or_default();
+                        // 포워더가 TURN을 타거나 한 줄도 못 보내게 됨
+                        let broken = u.relayed || (u.bps as f64) < need;
+                        // 포워더는 그대로이고 시청자만 바뀜
+                        let same_forwarder = fresh.forwarder() == Some(cur);
+                        broken || same_forwarder
+                    }
+                }
+            }
+            // 포워딩이 없다가 필요해짐 (업로드가 모자라면 기다릴 까닭이 없다)
+            (RelayPlan::Direct, RelayPlan::Forward { .. }) => true,
+            (RelayPlan::Direct, RelayPlan::Direct) => false,
+        };
+        if immediate {
+            return Some(self.adopt(fresh));
+        }
+        // 다른 포워더로 바꾸는 것은 업로드가 충분히 클 때만
+        if let (
+            RelayPlan::Forward { forwarder: cur, .. },
+            RelayPlan::Forward { forwarder: new, .. },
+        ) = (&current, &fresh)
+        {
+            let bps = |k: &K| {
+                uplinks
+                    .get(k)
+                    .copied()
+                    .flatten()
+                    .map(|u| u.bps)
+                    .unwrap_or(0) as f64
+            };
+            if bps(new) < bps(cur) * SWITCH_GAIN {
+                self.pending = None;
+                return None;
+            }
+        }
+        match &self.pending {
+            Some((since, p)) if *p == fresh => {
+                if now.saturating_duration_since(*since) >= SWITCH_AFTER {
+                    Some(self.adopt(fresh))
+                } else {
+                    None
+                }
+            }
+            _ => {
+                self.pending = Some((now, fresh));
+                None
+            }
+        }
+    }
+
+    fn adopt(&mut self, plan: RelayPlan<K>) -> (u64, RelayPlan<K>) {
+        self.epoch += 1;
+        self.pending = None;
+        self.current = Some(plan.clone());
+        (self.epoch, plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MBPS: u64 = 1_000_000;
+
+    fn v(key: &str, mbps: u64, basis: UplinkBasis) -> Viewer<String> {
+        Viewer {
+            key: key.into(),
+            uplink: Some(Uplink {
+                bps: mbps * MBPS,
+                basis,
+                relayed: false,
+            }),
+        }
+    }
+
+    fn turn(key: &str, mbps: u64) -> Viewer<String> {
+        let mut x = v(key, mbps, UplinkBasis::Measured);
+        x.uplink.as_mut().unwrap().relayed = true;
+        x
+    }
+
+    fn fwd(f: &str, via: &[&str], short: bool) -> RelayPlan<String> {
+        RelayPlan::Forward {
+            forwarder: f.into(),
+            via: via.iter().map(|s| s.to_string()).collect(),
+            short,
+        }
+    }
+
+    use UplinkBasis::*;
+
+    #[test]
+    fn direct_when_sharer_upload_is_enough() {
+        // 3Mbps 화면을 4명에게: 4 × 3.75 = 15Mbps
+        let viewers = [
+            v("a", 5, Measured),
+            v("b", 50, Measured),
+            v("c", 5, Measured),
+            v("d", 5, Measured),
+        ];
+        assert_eq!(plan(15 * MBPS, 3 * MBPS, &viewers), RelayPlan::Direct);
+    }
+
+    #[test]
+    fn forward_through_best_upload() {
+        let viewers = [
+            v("a", 20, Measured),
+            v("b", 50, Set),
+            v("c", 10, Measured),
+            v("d", 5, Measured),
+        ];
+        // 8Mbps면 두 줄: 포워더 b와 시청자 한 명(a)에게 직접, 나머지 c, d는 b가
+        assert_eq!(
+            plan(8 * MBPS, 3 * MBPS, &viewers),
+            fwd("b", &["c", "d"], false)
+        );
+    }
+
+    #[test]
+    fn measured_beats_rough_even_if_smaller() {
+        let viewers = [v("a", 80, Rough), v("b", 12, Measured), v("c", 5, Measured)];
+        assert_eq!(
+            plan(4 * MBPS, 3 * MBPS, &viewers),
+            fwd("b", &["a", "c"], false)
+        );
+    }
+
+    #[test]
+    fn rough_is_used_when_nothing_else() {
+        let viewers = [v("a", 8, Rough), v("b", 20, Rough), v("c", 5, Rough)];
+        assert_eq!(
+            plan(4 * MBPS, 3 * MBPS, &viewers),
+            fwd("b", &["a", "c"], false)
+        );
+    }
+
+    #[test]
+    fn turn_viewers_never_forward_and_go_to_sharer_first() {
+        let viewers = [
+            turn("a", 100),
+            v("b", 20, Measured),
+            v("c", 10, Measured),
+            v("d", 10, Measured),
+        ];
+        // 공유하는 사람 두 줄: 포워더 b + TURN을 타는 a
+        assert_eq!(
+            plan(8 * MBPS, 3 * MBPS, &viewers),
+            fwd("b", &["c", "d"], false)
+        );
+    }
+
+    #[test]
+    fn short_when_forwarder_cannot_cover_everyone() {
+        let viewers = [
+            v("a", 4, Measured),
+            v("b", 4, Measured),
+            v("c", 4, Measured),
+            v("d", 4, Measured),
+        ];
+        // 공유하는 사람 한 줄(포워더 a만), a도 한 줄밖에 못 보내는데 셋을 맡아야 함
+        assert_eq!(
+            plan(4 * MBPS, 3 * MBPS, &viewers),
+            fwd("a", &["b", "c", "d"], true)
+        );
+    }
+
+    #[test]
+    fn no_candidate_means_direct() {
+        let viewers = [
+            turn("a", 50),
+            Viewer {
+                key: "b".to_string(),
+                uplink: None,
+            },
+        ];
+        assert_eq!(plan(3 * MBPS, 3 * MBPS, &viewers), RelayPlan::Direct);
+    }
+
+    #[test]
+    fn one_viewer_is_always_direct() {
+        assert_eq!(
+            plan(MBPS, 3 * MBPS, &[v("a", 50, Measured)]),
+            RelayPlan::Direct
+        );
+    }
+
+    #[test]
+    fn planner_hands_over_when_forwarder_leaves() {
+        let t0 = Instant::now();
+        let mut p = Planner::new();
+        let viewers = vec![
+            v("a", 20, Measured),
+            v("b", 50, Measured),
+            v("c", 10, Measured),
+        ];
+        let (e1, first) = p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+        assert_eq!(first, fwd("b", &["a", "c"], false));
+        // 같은 상태면 그대로
+        assert!(p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).is_none());
+        // b가 나감 → 기다리지 않고 a로
+        let viewers: Vec<_> = viewers.into_iter().filter(|x| x.key != "b").collect();
+        let (e2, second) = p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+        assert_eq!(second, fwd("a", &["c"], false));
+        assert!(e2 > e1);
+    }
+
+    #[test]
+    fn planner_hands_over_when_forwarder_goes_through_turn() {
+        let t0 = Instant::now();
+        let mut p = Planner::new();
+        let mut viewers = vec![
+            v("a", 20, Measured),
+            v("b", 50, Measured),
+            v("c", 10, Measured),
+        ];
+        p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+        viewers[1].uplink.as_mut().unwrap().relayed = true;
+        let (_, plan) = p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+        assert_eq!(plan, fwd("a", &["b", "c"], false));
+    }
+
+    #[test]
+    fn planner_keeps_forwarder_when_viewers_change() {
+        let t0 = Instant::now();
+        let mut p = Planner::new();
+        let mut viewers = vec![v("a", 20, Measured), v("b", 50, Measured)];
+        // 공유하는 사람이 한 줄(3.75Mbps)만 보낼 수 있으면 둘에게도 포워딩
+        p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+        viewers.push(v("c", 30, Measured));
+        let (_, plan) = p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+        assert_eq!(plan, fwd("b", &["a", "c"], false));
+    }
+
+    #[test]
+    fn planner_waits_before_switching_to_better_forwarder() {
+        let t0 = Instant::now();
+        let mut p = Planner::new();
+        let mut viewers = vec![
+            v("a", 20, Measured),
+            v("b", 30, Measured),
+            v("c", 10, Measured),
+        ];
+        let (_, first) = p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+        assert_eq!(first.forwarder(), Some(&"b".to_string()));
+        // c가 조금 더 커져도(1.3배 미만) 바꾸지 않음
+        viewers[2] = v("c", 35, Measured);
+        assert!(p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).is_none());
+        assert!(p
+            .update(t0 + Duration::from_secs(30), 4 * MBPS, 3 * MBPS, &viewers)
+            .is_none());
+        // 훨씬 커지면 10초 뒤에 바꿈
+        viewers[2] = v("c", 80, Measured);
+        assert!(p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).is_none());
+        assert!(p
+            .update(t0 + Duration::from_secs(5), 4 * MBPS, 3 * MBPS, &viewers)
+            .is_none());
+        let (_, plan) = p
+            .update(t0 + Duration::from_secs(11), 4 * MBPS, 3 * MBPS, &viewers)
+            .unwrap();
+        assert_eq!(plan.forwarder(), Some(&"c".to_string()));
+    }
+
+    #[test]
+    fn planner_waits_before_dropping_forwarding() {
+        let t0 = Instant::now();
+        let mut p = Planner::new();
+        let viewers = vec![v("a", 20, Measured), v("b", 50, Measured)];
+        p.update(t0, 3 * MBPS, 3 * MBPS, &viewers).unwrap();
+        // 업로드가 넉넉해져도 바로 끄지 않음
+        assert!(p.update(t0, 20 * MBPS, 3 * MBPS, &viewers).is_none());
+        let (_, plan) = p
+            .update(t0 + Duration::from_secs(10), 20 * MBPS, 3 * MBPS, &viewers)
+            .unwrap();
+        assert_eq!(plan, RelayPlan::Direct);
+        // 다시 모자라지면 바로 켬
+        let (_, plan) = p
+            .update(t0 + Duration::from_secs(11), 3 * MBPS, 3 * MBPS, &viewers)
+            .unwrap();
+        assert_eq!(plan.forwarder(), Some(&"b".to_string()));
+    }
+
+    #[test]
+    fn meter_prefers_measured_and_decays() {
+        let t0 = Instant::now();
+        let mut m = UplinkMeter::new(None);
+        assert!(m.current(t0).is_none());
+        // 소리만: 대략 값
+        m.update(
+            t0,
+            &[LinkSample {
+                available_bps: 300_000.0,
+                sent_bps: 40_000.0,
+                relayed: false,
+            }],
+        );
+        assert_eq!(m.current(t0).unwrap().basis, Rough);
+        // 영상을 보내는 동안: 두 연결 합
+        let links = [
+            LinkSample {
+                available_bps: 6_000_000.0,
+                sent_bps: 2_500_000.0,
+                relayed: false,
+            },
+            LinkSample {
+                available_bps: 4_000_000.0,
+                sent_bps: 2_500_000.0,
+                relayed: true,
+            },
+        ];
+        m.update(t0, &links);
+        let u = m.current(t0).unwrap();
+        assert_eq!((u.bps, u.basis, u.relayed), (10_000_000, Measured, true));
+        // 공유를 멈추고 대략 값이 들어와도 잰 값을 남기고, 30초에 반으로 줄인다
+        let t1 = t0 + Duration::from_secs(30);
+        m.update(
+            t1,
+            &[LinkSample {
+                available_bps: 500_000.0,
+                sent_bps: 40_000.0,
+                relayed: false,
+            }],
+        );
+        let u = m.current(t1).unwrap();
+        assert_eq!(u.basis, Measured);
+        assert!((4_900_000..=5_100_000).contains(&u.bps), "{u:?}");
+        assert!(!u.relayed);
+        // 2분이 넘으면 대략 값으로 본다
+        assert_eq!(
+            m.current(t0 + Duration::from_secs(150)).unwrap().basis,
+            Rough
+        );
+    }
+
+    #[test]
+    fn meter_uses_fixed_value() {
+        let mut m = UplinkMeter::new(Some(7 * MBPS));
+        let u = m.current(Instant::now()).unwrap();
+        assert_eq!((u.bps, u.basis), (7 * MBPS, Set));
+        m.update(
+            Instant::now(),
+            &[LinkSample {
+                available_bps: 1.0,
+                sent_bps: 0.0,
+                relayed: true,
+            }],
+        );
+        assert!(m.current(Instant::now()).unwrap().relayed);
+    }
+
+    #[test]
+    fn announce_only_on_real_change() {
+        let a = Uplink {
+            bps: 10 * MBPS,
+            basis: Measured,
+            relayed: false,
+        };
+        assert!(worth_announcing(None, &a));
+        assert!(!worth_announcing(
+            Some(&a),
+            &Uplink {
+                bps: 11 * MBPS,
+                ..a
+            }
+        ));
+        assert!(worth_announcing(
+            Some(&a),
+            &Uplink {
+                bps: 13 * MBPS,
+                ..a
+            }
+        ));
+        assert!(worth_announcing(Some(&a), &Uplink { basis: Rough, ..a }));
+        assert!(worth_announcing(Some(&a), &Uplink { relayed: true, ..a }));
+    }
+}

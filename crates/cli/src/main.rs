@@ -398,6 +398,7 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
     }
     println!("연결되면 한 줄을 입력해 채팅을 보낼 수 있어요. /share 화면 공유 시작, /unshare 멈춤");
     println!("/kick 이름: 내보내기 (방장만), /block 이름: 차단 (친구 목록에서도 빠짐)");
+    println!("/uplink: 참가자별 업로드 (화면 공유 포워딩을 누가 맡을지 정하는 근거)");
     let share_config = args.share_opts.to_config();
     let start_share = |handle: &jojal_core::call::CallHandle| {
         if share_config.target == jojal_core::capture::CaptureTarget::Picker {
@@ -450,6 +451,16 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
                         }
                         if line == "/unshare" {
                             handle.stop_share();
+                            continue;
+                        }
+                        if line == "/uplink" {
+                            for p in handle.uplinks().await? {
+                                let who = if p.me { "나".to_string() } else { format!("{} 님", p.name) };
+                                match p.uplink {
+                                    Some(u) => println!("📶 {who}: {}", u.line()),
+                                    None => println!("📶 {who}: 아직 모름"),
+                                }
+                            }
                             continue;
                         }
                         if let Some(name) = line.strip_prefix("/kick ") {
@@ -579,6 +590,35 @@ fn print_event(ev: CallEvent) -> Option<Result<()>> {
         }
         CallEvent::ConnectionLost { name, reason } => {
             println!("⚠️  {name} 님과 연결이 끊겼어요: {reason}");
+        }
+        CallEvent::RelayPlan {
+            sharer,
+            me_sharing,
+            forwarder,
+            via,
+            me_forwarding,
+            short,
+        } => {
+            let whose = if me_sharing {
+                "내 화면".to_string()
+            } else {
+                format!("{sharer} 님 화면")
+            };
+            match forwarder {
+                None => println!("🔀 {whose}: 모두에게 직접 보내요"),
+                Some(f) => {
+                    let who = if me_forwarding {
+                        "내가".to_string()
+                    } else {
+                        format!("{f} 님이")
+                    };
+                    println!(
+                        "🔀 {whose}: {who} {}에게 대신 보낼 차례예요{} (아직 계획만, 영상은 직접 가요)",
+                        via.join(", "),
+                        if short { ", 업로드가 모자라 화질이 낮아질 수 있어요" } else { "" }
+                    );
+                }
+            }
         }
         CallEvent::Warning(msg) => println!("⚠️  {msg}"),
         CallEvent::Stopped { reason } => {

@@ -41,6 +41,20 @@ pub(crate) enum ControlMessage {
     Key { index: u8, key: String },
     /// 방장이 이 공개키의 참가자를 내보냄 (방장이 보낸 것만 따른다)
     Kick { key: String },
+    /// 내 업로드 (화면 공유 포워딩을 누가 맡을지 정하는 근거)
+    Uplink {
+        bps: u64,
+        basis: crate::relay::UplinkBasis,
+        relayed: bool,
+    },
+    /// 공유하는 사람이 정한 포워딩 계획. 번호가 클수록 새 계획. 포워더가 없으면 모두에게 직접 보낸다.
+    /// (공유 중인 사람이 보낸 것만 따른다)
+    Relay {
+        epoch: u64,
+        forwarder: Option<String>,
+        via: Vec<String>,
+        short: bool,
+    },
 }
 
 impl ControlMessage {
@@ -184,6 +198,29 @@ mod tests {
             String::from_utf8(ControlMessage::Share { sharing: true }.encode()).unwrap(),
             r#"{"type":"share","sharing":true}"#
         );
+    }
+
+    #[test]
+    fn relay_messages_round_trip() {
+        let up = ControlMessage::Uplink {
+            bps: 12_000_000,
+            basis: crate::relay::UplinkBasis::Measured,
+            relayed: false,
+        };
+        assert_eq!(
+            String::from_utf8(up.encode()).unwrap(),
+            r#"{"type":"uplink","bps":12000000,"basis":"measured","relayed":false}"#
+        );
+        assert_eq!(ControlMessage::decode(&up.encode()), Some(up));
+        let plan = ControlMessage::Relay {
+            epoch: 3,
+            forwarder: Some("a".repeat(43)),
+            via: vec!["b".repeat(43); 6],
+            short: false,
+        };
+        // 시청자 7명까지 4KB 안에 들어간다
+        assert!(plan.encode().len() < MAX_CONTROL_BYTES / 4);
+        assert_eq!(ControlMessage::decode(&plan.encode()), Some(plan));
     }
 
     #[test]

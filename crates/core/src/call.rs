@@ -51,6 +51,7 @@ use crate::quality::{
     codec_order, encoder_info_from, receiver_video_codecs, sort_codecs, summarize, CallStats,
     EncoderInfo, ShareSettings, StatsHistory,
 };
+use crate::relay::{Planner, RelayPlan, Uplink, UplinkMeter, Viewer};
 use crate::share::{ControlMessage, LocalShare, CONTROL_CHANNEL_ID, CONTROL_LABEL};
 use crate::signaling::{SignalingClient, SignalingEvent};
 
@@ -164,6 +165,22 @@ pub enum CallEvent {
     PeerKicked { name: String, by: String },
     /// 친구를 차단함 (연결을 끊고 다시 잇지 않음)
     PeerBlocked { name: String },
+    /// 화면 공유 포워딩 계획이 정해지거나 바뀜 (M5 진행 중: 아직 누가 맡을지만 정하고
+    /// 영상은 여전히 공유하는 사람이 모두에게 직접 보낸다).
+    RelayPlan {
+        /// 공유하는 사람
+        sharer: String,
+        /// 내가 공유하는 사람인지
+        me_sharing: bool,
+        /// 대신 보낼 참가자 (없으면 모두에게 직접)
+        forwarder: Option<String>,
+        /// 포워더가 대신 보낼 시청자
+        via: Vec<String>,
+        /// 내가 포워더인지
+        me_forwarding: bool,
+        /// 포워딩을 써도 업로드가 모자라 화질이 낮아질 수 있음
+        short: bool,
+    },
     /// 참고할 만한 문제
     Warning(String),
     /// 통화 엔진이 멈춤 (시그널링 서버 연결이 끊기거나 방장이 나를 내보냄)
@@ -231,6 +248,8 @@ enum Command {
     },
     /// 통계 읽기
     Stats(oneshot::Sender<Vec<PeerStats>>),
+    /// 참가자별 업로드 읽기
+    Uplinks(oneshot::Sender<Vec<PeerUplink>>),
     /// 캡처 스레드가 알린 일
     Capture(CaptureEvent),
     /// 방장이 친구를 내보냄
@@ -314,6 +333,16 @@ impl CallHandle {
         rx.await.map_err(|_| anyhow!("통화가 이미 끝남"))
     }
 
+    /// 참가자별 업로드 (나 먼저, 그다음 이름 순). 아직 모르는 사람은 `uplink`가 비어 있다.
+    /// 2초마다 재고, 바뀌면 서로 알려 준다.
+    pub async fn uplinks(&self) -> Result<Vec<PeerUplink>> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Uplinks(tx))
+            .map_err(|_| anyhow!("통화가 이미 끝남"))?;
+        rx.await.map_err(|_| anyhow!("통화가 이미 끝남"))
+    }
+
     /// 이 통화가 쓰는 화면 공유 코덱 후보 (먼저 고르는 순서).
     pub fn video_encoders(&self) -> &EncoderInfo {
         &self.encoders
@@ -359,6 +388,21 @@ pub struct PeerStats {
     /// 이 친구가 보내는 소리·영상의 종단 간 암호화 풀기 상태
     pub encryption: MediaEncryption,
 }
+
+/// 참가자 한 명의 업로드.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerUplink {
+    pub name: String,
+    pub me: bool,
+    pub uplink: Option<Uplink>,
+}
+
+/// 내 업로드를 재는 간격
+const UPLINK_INTERVAL: Duration = Duration::from_secs(2);
+/// 바뀌지 않아도 이만큼 지나면 내 업로드를 다시 알린다.
+const UPLINK_REFRESH: Duration = Duration::from_secs(20);
+/// 공유를 시작하고 이만큼은 대략 값으로 포워딩을 정하지 않는다 (처음엔 혼잡 제어가 낮게 시작한다).
+const PLAN_WARMUP: Duration = Duration::from_secs(15);
 
 /// 내 컴퓨터의 오디오 장치 이름들.
 #[derive(Debug, Clone, Default)]
@@ -534,6 +578,13 @@ pub async fn start_call(
         share_fps: crate::capture::DEFAULT_FPS,
         share_settings: config.share.clone(),
         encoders: encoders.clone(),
+        uplink: UplinkMeter::new(config.share.upload_bps),
+        announced_uplink: None,
+        peer_uplinks: HashMap::new(),
+        remote_sharing: HashSet::new(),
+        planner: Planner::new(),
+        share_started: None,
+        remote_plans: HashMap::new(),
         tone_task,
         pc_tx,
         events: events_tx,
@@ -607,6 +658,8 @@ struct Session {
     remote_video_sent: bool,
     /// 비트레이트 계산용 지난 통계
     stats_history: StatsHistory,
+    /// 업로드 재기용 지난 보낸 바이트
+    uplink_history: Option<(i64, u64)>,
     started: Instant,
     connected: bool,
     /// 내 송신 트랙의 암호화 (키를 바꿀 때 번호를 바꾼다)
@@ -657,6 +710,20 @@ struct Engine {
     share_fps: u32,
     share_settings: ShareSettings,
     encoders: EncoderInfo,
+    /// 내 업로드 재기
+    uplink: UplinkMeter,
+    /// 마지막으로 알린 내 업로드와 시각
+    announced_uplink: Option<(Uplink, Instant)>,
+    /// 친구들이 알려 준 업로드
+    peer_uplinks: HashMap<PublicKey, Uplink>,
+    /// 화면을 공유 중인 친구
+    remote_sharing: HashSet<PublicKey>,
+    /// 내가 공유할 때 포워딩 계획
+    planner: Planner<PublicKey>,
+    /// 공유를 시작한 시각
+    share_started: Option<Instant>,
+    /// 공유 중인 친구가 보낸 포워딩 계획 (번호)
+    remote_plans: HashMap<PublicKey, u64>,
     /// 시험음 모드에서 소리를 계속 넣는 태스크
     tone_task: Option<JoinHandle<()>>,
     pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
@@ -685,6 +752,8 @@ impl Engine {
             self.emit(CallEvent::WaitingForFriend);
         }
 
+        let mut uplink_tick = tokio::time::interval(UPLINK_INTERVAL);
+        uplink_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             if let Some(reason) = self.quit.take() {
                 self.teardown_all();
@@ -741,6 +810,9 @@ impl Engine {
                             let stats = self.read_stats().await;
                             let _ = reply.send(stats);
                         }
+                        Some(Command::Uplinks(reply)) => {
+                            let _ = reply.send(self.uplinks());
+                        }
                         Some(Command::Capture(ev)) => self.on_capture_event(ev),
                         Some(Command::Kick(peer)) => self.kick(peer).await,
                         Some(Command::Block(peer)) => self.block(peer),
@@ -768,6 +840,7 @@ impl Engine {
                         self.on_pc_event(peer, ev).await;
                     }
                 }
+                _ = uplink_tick.tick() => self.measure_uplink().await,
                 _ = retry_sleep => {
                     let now = Instant::now();
                     self.expire_stuck(now);
@@ -800,6 +873,15 @@ impl Engine {
 
     fn name(&self, key: &PublicKey) -> String {
         self.friends.display_name(key)
+    }
+
+    /// 나면 "나", 아니면 친구 이름.
+    fn who(&self, key: &PublicKey) -> String {
+        if *key == self.me {
+            "나".into()
+        } else {
+            self.name(key)
+        }
     }
 
     /// 내가 제안(offer)을 보내는 쪽인지. 공개키가 작은 쪽이 보낸다.
@@ -1361,6 +1443,12 @@ impl Engine {
         for peer in self.sessions.keys() {
             self.send_control(peer, &msg);
         }
+        if sharing {
+            self.share_started = Some(Instant::now());
+        } else {
+            self.share_started = None;
+            self.planner.reset();
+        }
         if !sharing {
             self.emit(CallEvent::ShareStopped { reason });
         }
@@ -1464,6 +1552,7 @@ impl Engine {
                 video_sender: None,
                 remote_video_sent: false,
                 stats_history: StatsHistory::default(),
+                uplink_history: None,
                 started: Instant::now(),
                 connected: false,
                 sender_cryptors: Vec::new(),
@@ -1644,6 +1733,9 @@ impl Engine {
                 if self.sharing {
                     self.send_control(&peer, &ControlMessage::Share { sharing: true });
                 }
+                if let Some((up, _)) = self.announced_uplink {
+                    self.send_control(&peer, &uplink_message(&up));
+                }
             }
             PcEvent::ControlMessage(data) if !self.allow_message(&peer) => {
                 log::debug!(
@@ -1653,10 +1745,39 @@ impl Engine {
                 );
             }
             PcEvent::ControlMessage(data) => match ControlMessage::decode(&data) {
-                Some(ControlMessage::Share { sharing }) => self.emit(CallEvent::RemoteShare {
-                    name: self.name(&peer),
-                    sharing,
-                }),
+                Some(ControlMessage::Share { sharing }) => {
+                    if sharing {
+                        self.remote_sharing.insert(peer);
+                    } else {
+                        self.remote_sharing.remove(&peer);
+                        self.remote_plans.remove(&peer);
+                    }
+                    self.emit(CallEvent::RemoteShare {
+                        name: self.name(&peer),
+                        sharing,
+                    })
+                }
+                Some(ControlMessage::Uplink {
+                    bps,
+                    basis,
+                    relayed,
+                }) => {
+                    self.peer_uplinks.insert(
+                        peer,
+                        Uplink {
+                            bps,
+                            basis,
+                            relayed,
+                        },
+                    );
+                    self.replan();
+                }
+                Some(ControlMessage::Relay {
+                    epoch,
+                    forwarder,
+                    via,
+                    short,
+                }) => self.on_remote_plan(peer, epoch, forwarder, via, short),
                 Some(ControlMessage::Kick { key }) => self.on_kick(peer, &key),
                 Some(ControlMessage::Key { index, key }) => {
                     if let Err(e) = self.keys.set_peer_key(&peer.to_string(), index, &key) {
@@ -1748,6 +1869,9 @@ impl Engine {
                 self.rekey = true;
             }
             self.keys.forget(&peer.to_string());
+            self.peer_uplinks.remove(peer);
+            self.remote_sharing.remove(peer);
+            self.remote_plans.remove(peer);
             if let Some(dc) = &s.data_channel {
                 dc.close();
             }
@@ -1758,11 +1882,185 @@ impl Engine {
         }
     }
 
+    /// 연결마다 업로드 숫자를 읽어 내 업로드를 다시 재고, 바뀌었으면 알린다.
+    async fn measure_uplink(&mut self) {
+        let links: Vec<(PublicKey, PeerConnection)> = self
+            .sessions
+            .values()
+            .filter(|s| s.connected)
+            .map(|s| (s.peer, s.pc.clone()))
+            .collect();
+        let mut samples = Vec::with_capacity(links.len());
+        for (peer, pc) in links {
+            let Ok(raw) = pc.get_stats().await else {
+                continue;
+            };
+            if let Some(s) = self.sessions.get_mut(&peer) {
+                if let Some(sample) = crate::quality::link_sample(&raw, &mut s.uplink_history) {
+                    samples.push(sample);
+                }
+            }
+        }
+        let now = Instant::now();
+        self.uplink.update(now, &samples);
+        if let Some(up) = self.uplink.current(now) {
+            let due = match &self.announced_uplink {
+                None => true,
+                Some((old, at)) => {
+                    crate::relay::worth_announcing(Some(old), &up)
+                        || now.duration_since(*at) >= UPLINK_REFRESH
+                }
+            };
+            if due && !self.sessions.is_empty() {
+                let msg = uplink_message(&up);
+                for peer in self.sessions.keys() {
+                    self.send_control(peer, &msg);
+                }
+                self.announced_uplink = Some((up, now));
+            }
+        }
+        self.replan();
+    }
+
+    /// 내가 공유 중이면 포워딩 계획을 다시 본다. 바뀌면 모두에게 알린다.
+    fn replan(&mut self) {
+        if !self.sharing {
+            return;
+        }
+        let now = Instant::now();
+        let Some(me) = self.uplink.current(now) else {
+            return;
+        };
+        let warm = self
+            .share_started
+            .is_some_and(|t| now.duration_since(t) >= PLAN_WARMUP);
+        if me.basis == crate::relay::UplinkBasis::Rough && !warm {
+            return;
+        }
+        let viewers: Vec<Viewer<PublicKey>> = self
+            .sessions
+            .values()
+            .filter(|s| s.connected)
+            .map(|s| Viewer {
+                key: s.peer,
+                uplink: self.peer_uplinks.get(&s.peer).copied(),
+            })
+            .collect();
+        if viewers.is_empty() {
+            return;
+        }
+        let need = self.share_settings.max_bitrate_bps;
+        let Some((epoch, plan)) = self.planner.update(now, me.bps, need, &viewers) else {
+            return;
+        };
+        let (forwarder, via, short) = match &plan {
+            RelayPlan::Direct => (None, vec![], false),
+            RelayPlan::Forward {
+                forwarder,
+                via,
+                short,
+            } => (Some(*forwarder), via.clone(), *short),
+        };
+        log::info!(
+            "포워딩 계획 {epoch}: {} (내 업로드 {})",
+            match &forwarder {
+                Some(f) => format!("{}가 {}명에게 대신 보냄", f.short(), via.len()),
+                None => "모두에게 직접".into(),
+            },
+            me.line()
+        );
+        let msg = ControlMessage::Relay {
+            epoch,
+            forwarder: forwarder.map(|f| f.to_string()),
+            via: via.iter().map(|v| v.to_string()).collect(),
+            short,
+        };
+        for peer in self.sessions.keys() {
+            self.send_control(peer, &msg);
+        }
+        self.emit(CallEvent::RelayPlan {
+            sharer: "나".into(),
+            me_sharing: true,
+            forwarder: forwarder.map(|f| self.who(&f)),
+            via: via.iter().map(|v| self.who(v)).collect(),
+            me_forwarding: false,
+            short,
+        });
+    }
+
+    /// 공유 중인 친구가 보낸 포워딩 계획. 공유 중이 아니거나 옛 번호면 버린다.
+    fn on_remote_plan(
+        &mut self,
+        peer: PublicKey,
+        epoch: u64,
+        forwarder: Option<String>,
+        via: Vec<String>,
+        short: bool,
+    ) {
+        if !self.remote_sharing.contains(&peer) {
+            log::debug!("{} 공유 중이 아닌데 포워딩 계획을 보내 무시", peer.short());
+            return;
+        }
+        if self.remote_plans.get(&peer).is_some_and(|e| *e >= epoch) {
+            return;
+        }
+        let parse = |s: &str| s.parse::<PublicKey>().ok();
+        let forwarder = match forwarder.as_deref().map(parse) {
+            None => None,
+            Some(Some(k)) => Some(k),
+            Some(None) => {
+                log::debug!("포워딩 계획의 키가 깨져 무시");
+                return;
+            }
+        };
+        let via: Vec<PublicKey> = via.iter().filter_map(|v| parse(v)).collect();
+        self.remote_plans.insert(peer, epoch);
+        self.emit(CallEvent::RelayPlan {
+            sharer: self.name(&peer),
+            me_sharing: false,
+            forwarder: forwarder.map(|f| self.who(&f)),
+            via: via.iter().map(|v| self.who(v)).collect(),
+            me_forwarding: forwarder == Some(self.me),
+            short,
+        });
+    }
+
+    /// 나와 친구들의 업로드 (나 먼저).
+    fn uplinks(&self) -> Vec<PeerUplink> {
+        let mut out: Vec<PeerUplink> = self
+            .sessions
+            .keys()
+            .map(|p| PeerUplink {
+                name: self.name(p),
+                me: false,
+                uplink: self.peer_uplinks.get(p).copied(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out.insert(
+            0,
+            PeerUplink {
+                name: "나".into(),
+                me: true,
+                uplink: self.uplink.current(Instant::now()),
+            },
+        );
+        out
+    }
+
     fn teardown_all(&mut self) {
         let peers: Vec<PublicKey> = self.sessions.keys().copied().collect();
         for peer in peers {
             self.teardown(&peer);
         }
+    }
+}
+
+fn uplink_message(up: &Uplink) -> ControlMessage {
+    ControlMessage::Uplink {
+        bps: up.bps,
+        basis: up.basis,
+        relayed: up.relayed,
     }
 }
 

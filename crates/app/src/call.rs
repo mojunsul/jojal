@@ -402,6 +402,8 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
             upsert_peer(w, &name, "연결 끊김", false);
             w.set_status_text(format!("{name} 님과 연결이 끊겼어요: {reason}").into());
         }),
+        // 포워딩은 아직 계획만 정하므로 화면에는 보이지 않는다.
+        CallEvent::RelayPlan { .. } => {}
         CallEvent::Warning(msg) => ui(window, move |w| w.set_status_text(msg.into())),
         CallEvent::Stopped { reason } => ui(window, move |w| {
             reset_share(w);
