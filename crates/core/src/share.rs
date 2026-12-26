@@ -1,0 +1,190 @@
+//! 통화 중 화면 공유.
+//!
+//! 연결을 만들 때부터 오디오와 함께 화면 공유용 영상 자리(트랙)를 하나 열어 둔다.
+//! 공유하지 않을 때는 그 트랙에 프레임을 넣지 않으므로 영상 데이터는 나가지 않는다.
+//! 공유를 시작하면 캡처한 화면을 그 트랙에 넣기만 하면 되어, 연결을 다시 협상(SDP 재교환)하지 않는다.
+//!
+//! 공유를 켜고 끈 사실은 채팅과 별도인 제어용 데이터 채널(`jojal-control`)로 상대에게 알린다.
+//! 받는 쪽은 그 알림으로 "공유 중" 화면을 띄우고 닫는다.
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use futures_util::StreamExt;
+use libwebrtc::video_frame::{BoxVideoFrame, I420Buffer, VideoFrame, VideoRotation};
+use libwebrtc::video_source::native::NativeVideoSource;
+use libwebrtc::video_source::VideoResolution;
+use libwebrtc::video_stream::native::NativeVideoStream;
+use libwebrtc::video_track::RtcVideoTrack;
+use serde::{Deserialize, Serialize};
+
+use crate::capture::{CaptureConfig, CaptureEvent, ScreenCapture};
+
+/// 제어용 데이터 채널 이름.
+pub(crate) const CONTROL_LABEL: &str = "jojal-control";
+/// 공유 전 영상 소스의 자리 크기 (픽셀). 실제 크기는 첫 화면을 찍을 때 정해진다.
+const IDLE_SIZE: u32 = 16;
+/// 제어 메시지 최대 크기.
+pub(crate) const MAX_CONTROL_BYTES: usize = 4 * 1024;
+
+/// 제어용 데이터 채널로 오가는 메시지 (JSON).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ControlMessage {
+    /// 화면 공유를 켜거나 끔
+    Share { sharing: bool },
+}
+
+impl ControlMessage {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("제어 메시지는 항상 JSON으로 바뀜")
+    }
+
+    /// 모르는 종류나 깨진 메시지는 `None` (새 버전이 보낸 메시지일 수 있어 무시한다).
+    pub(crate) fn decode(data: &[u8]) -> Option<Self> {
+        if data.len() > MAX_CONTROL_BYTES {
+            return None;
+        }
+        serde_json::from_slice(data).ok()
+    }
+}
+
+/// 상대가 공유한 화면을 받는 출구.
+pub struct RemoteVideo {
+    stream: NativeVideoStream,
+}
+
+impl std::fmt::Debug for RemoteVideo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RemoteVideo")
+    }
+}
+
+impl RemoteVideo {
+    pub(crate) fn new(track: RtcVideoTrack) -> Self {
+        Self {
+            stream: NativeVideoStream::new(track),
+        }
+    }
+
+    /// 받아서 푼 다음 프레임. 트랙이 끝나면 `None`.
+    pub async fn next_frame(&mut self) -> Option<BoxVideoFrame> {
+        self.stream.next().await
+    }
+}
+
+/// 내 화면 공유 상태. [`crate::call::CallHandle`]과 통화 엔진이 함께 쓴다.
+pub(crate) struct LocalShare {
+    /// 연결마다 만드는 화면 트랙이 프레임을 받는 곳 (통화 내내 하나)
+    pub(crate) source: NativeVideoSource,
+    capture: Mutex<Option<ScreenCapture>>,
+}
+
+impl LocalShare {
+    /// tokio 런타임 안에서 불러야 한다 (libwebrtc 영상 소스가 런타임에 작은 태스크를 띄운다).
+    pub(crate) fn new() -> Arc<Self> {
+        // 화면 공유로 표시하면 libwebrtc가 움직임보다 선명도를 우선한다.
+        let source = NativeVideoSource::new(
+            VideoResolution {
+                width: IDLE_SIZE,
+                height: IDLE_SIZE,
+            },
+            true,
+        );
+        // libwebrtc(LiveKit)는 첫 프레임이 들어오기 전까지 검은 화면을 1초에 10장씩 넣는다.
+        // 공유 전에는 아무것도 보내지 않도록, 아직 연결이 없을 때 작은 검은 프레임 한 장을 넣어 멈춘다.
+        source.capture_frame(&VideoFrame {
+            rotation: VideoRotation::VideoRotation0,
+            timestamp_us: 0,
+            frame_metadata: None,
+            buffer: I420Buffer::new_black(IDLE_SIZE, IDLE_SIZE),
+        });
+        Arc::new(Self {
+            source,
+            capture: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn is_sharing(&self) -> bool {
+        self.capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// 캡처를 시작해 찍은 화면을 트랙에 넣는다. 이미 공유 중이면 먼저 멈춘다.
+    pub(crate) fn start(
+        &self,
+        config: CaptureConfig,
+        on_event: impl FnMut(CaptureEvent) + Send + 'static,
+    ) -> Result<()> {
+        self.stop();
+        let source = self.source.clone();
+        let capture = ScreenCapture::start(
+            config,
+            move |frame| {
+                source.capture_frame(&VideoFrame {
+                    rotation: VideoRotation::VideoRotation0,
+                    timestamp_us: frame.timestamp_us,
+                    frame_metadata: None,
+                    buffer: frame.buffer,
+                });
+            },
+            on_event,
+        )?;
+        *self.capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture);
+        Ok(())
+    }
+
+    /// 캡처를 멈춘다. 공유 중이었으면 `true`.
+    pub(crate) fn stop(&self) -> bool {
+        let taken = self
+            .capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        match taken {
+            Some(c) => {
+                c.stop();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// 지금 캡처 숫자 (공유 중이 아니면 `None`).
+    pub(crate) fn counters(&self) -> Option<crate::capture::CaptureSnapshot> {
+        self.capture
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|c| c.counters())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_messages_round_trip() {
+        for sharing in [true, false] {
+            let m = ControlMessage::Share { sharing };
+            assert_eq!(ControlMessage::decode(&m.encode()), Some(m));
+        }
+        assert_eq!(
+            String::from_utf8(ControlMessage::Share { sharing: true }.encode()).unwrap(),
+            r#"{"type":"share","sharing":true}"#
+        );
+    }
+
+    #[test]
+    fn unknown_or_broken_control_messages_are_ignored() {
+        assert_eq!(ControlMessage::decode(br#"{"type":"future_thing"}"#), None);
+        assert_eq!(ControlMessage::decode(b"not json"), None);
+        assert_eq!(
+            ControlMessage::decode(&vec![b' '; MAX_CONTROL_BYTES + 1]),
+            None
+        );
+    }
+}
