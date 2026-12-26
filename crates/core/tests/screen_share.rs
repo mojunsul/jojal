@@ -391,3 +391,44 @@ async fn codec_choice_is_negotiated() {
     a.handle.hang_up().await;
     b.handle.hang_up().await;
 }
+
+/// 임시 조사: Mac에서 공유 크기·순서·코덱별로 받은 fps를 본다 (실패하지 않음).
+async fn probe_one(label: &str, first: (u32, u32, u32), second: Option<(u32, u32, u32)>) {
+    let (mut a, mut b) = connected_pair(&format!("probe-{}", label.len())).await;
+    for p in [&mut a, &mut b] {
+        if p.video.is_none() {
+            p.wait("영상 자리", 10, |e| {
+                matches!(e, CallEvent::RemoteVideo(_))
+            })
+            .await;
+        }
+    }
+    a.handle
+        .start_share(pattern(first.0, first.1, first.2))
+        .unwrap();
+    let (got, _, size) = watch(b.video.as_mut().unwrap(), 4).await;
+    println!(
+        "PROBE {label} A→B {first:?}: {got}장 {size:?} A통계 {:?}",
+        a.handle.stats().await.ok().and_then(|s| s.video_send)
+    );
+    if let Some(sec) = second {
+        a.handle.stop_share();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        b.handle.start_share(pattern(sec.0, sec.1, sec.2)).unwrap();
+        let (got, _, size) = watch(a.video.as_mut().unwrap(), 4).await;
+        println!(
+            "PROBE {label} B→A {sec:?}: {got}장 {size:?} B통계 {:?}",
+            b.handle.stats().await.ok().and_then(|s| s.video_send)
+        );
+    }
+    a.handle.hang_up().await;
+    b.handle.hang_up().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn zz_probe_mac() {
+    probe_one("small-first", (640, 360, 15), None).await;
+    probe_one("big-then-big", (1280, 720, 30), Some((1280, 720, 30))).await;
+    probe_one("small-then-small", (640, 360, 15), Some((640, 360, 15))).await;
+    probe_one("big-then-small30", (1280, 720, 30), Some((640, 360, 30))).await;
+}
