@@ -1,7 +1,7 @@
 name: CI
 
 # PR에서는 꼭 필요한 것(포맷, clippy, 시험)만 빨리 돌린다.
-# release 빌드와 1080p·화면 공유 측정처럼 무거운 일은 main에 들어갈 때와 손으로 돌릴 때(Actions 탭의 Run workflow)만 한다.
+# release 빌드와 1080p 측정처럼 무거운 일은 main에 들어갈 때와 손으로 돌릴 때(Actions 탭의 Run workflow)만 한다.
 on:
   push:
     branches: [main]
@@ -103,6 +103,11 @@ jobs:
         # 여러 시험이 한꺼번에 돌면 CPU가 모자라 영상이 멎으므로 하나씩 돌린다.
         shell: bash
         run: cargo test --workspace $SKIP_APP -- --test-threads=1
+      - name: 실제 화면 캡처 시험 (Linux, 가상 화면 Xvfb)
+        if: runner.os == 'Linux'
+        env:
+          JOJAL_SCREEN_TEST: "1"
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" cargo test -p jojal-core --lib real_screen -- --nocapture
       # 가벼운 정보: 이 러너에서 쓸 수 있는 영상 인코더 (디버그 빌드로 바로 확인)
       - name: 영상 인코더 목록 (참고용)
         continue-on-error: true
@@ -111,11 +116,6 @@ jobs:
           out=$(cargo run -q -p jojal-cli -- codecs 2>&1 | grep -v '^\[OpenH264\]') || true
           echo "$out"
           { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - name: 실제 화면 캡처 시험 (Linux, 가상 화면 Xvfb)
-        if: runner.os == 'Linux'
-        env:
-          JOJAL_SCREEN_TEST: "1"
-        run: xvfb-run -a -s "-screen 0 1920x1080x24" cargo test -p jojal-core --lib real_screen -- --nocapture
       - name: 실행 파일 크기 (release)
         if: env.HEAVY == 'true'
         shell: bash
