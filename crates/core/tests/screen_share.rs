@@ -83,6 +83,12 @@ impl Peer {
 /// 받은 프레임을 `secs`초 동안 세고 (프레임 수, 번호를 읽은 수, 마지막 크기)를 돌려준다.
 async fn watch(video: &mut RemoteVideo, secs: u64) -> (usize, usize, (u32, u32)) {
     let (mut got, mut read, mut size) = (0, 0, (0, 0));
+    // 첫 장은 인코더가 뜨고 키프레임이 오기까지 느린 CI 기기(Mac)에서 몇 초 걸린다.
+    // 첫 장을 10초까지 기다린 뒤부터 `secs`초 동안 센다.
+    if let Ok(Some(frame)) = timeout(Duration::from_secs(10), video.next_frame()).await {
+        got += 1;
+        size = (frame.buffer.width(), frame.buffer.height());
+    }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
     while tokio::time::Instant::now() < deadline {
         let Ok(Some(frame)) = timeout(Duration::from_secs(2), video.next_frame()).await else {
