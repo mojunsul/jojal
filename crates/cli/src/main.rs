@@ -85,6 +85,16 @@ enum FriendCommand {
         /// 지울 친구의 이름
         name: String,
     },
+    /// 친구를 차단한다 (친구 목록에서 빼고, 같은 방에 있어도 연결하지 않음)
+    Block {
+        /// 차단할 친구의 이름
+        name: String,
+    },
+    /// 차단을 푼다 (다시 통화하려면 친구로 다시 추가)
+    Unblock {
+        /// 차단을 풀 이름
+        name: String,
+    },
 }
 
 #[derive(clap::Args, Debug)]
@@ -210,6 +220,24 @@ fn friend(profile: &Profile, cmd: FriendCommand) -> Result<()> {
             for f in &friends.friends {
                 println!("{}\t{}", f.name, f.key);
             }
+            for b in &friends.blocked {
+                println!("{}\t{}\t(차단됨)", b.name, b.key);
+            }
+        }
+        FriendCommand::Block { name } => {
+            let key = friends.block(&name)?;
+            profile.save_friends(&friends)?;
+            println!(
+                "'{name}' 님을 차단했어요 ({}…). 같은 방에 있어도 연결하지 않아요",
+                key.short()
+            );
+        }
+        FriendCommand::Unblock { name } => {
+            if !friends.unblock(&name) {
+                bail!("'{name}' 이름으로 차단한 키가 없어요");
+            }
+            profile.save_friends(&friends)?;
+            println!("'{name}' 님 차단을 풀었어요. 다시 통화하려면 친구로 추가하세요");
         }
         FriendCommand::Remove { name } => {
             if !friends.remove(&name) {
@@ -269,6 +297,7 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
     };
 
     println!("내 공개키: {}", identity.public_key());
+    let names = friends.clone();
     let (handle, mut events) = start_call(Arc::new(identity), friends, config).await?;
     println!(
         "방 '{}'에 들어왔어요. 끝내려면 Ctrl+C 또는 /quit",
@@ -278,6 +307,7 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
         println!("마이크 대신 {hz}Hz 시험음을 보내요 (0.5초 삐, 0.5초 쉼)");
     }
     println!("연결되면 한 줄을 입력해 채팅을 보낼 수 있어요. /share 화면 공유 시작, /unshare 멈춤");
+    println!("/kick 이름: 내보내기 (방장만), /block 이름: 차단 (친구 목록에서도 빠짐)");
     let share_config = args.share_opts.to_config();
     let start_share = |handle: &jojal_core::call::CallHandle| {
         if share_config.target == jojal_core::capture::CaptureTarget::Picker {
@@ -330,6 +360,25 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
                         }
                         if line == "/unshare" {
                             handle.stop_share();
+                            continue;
+                        }
+                        if let Some(name) = line.strip_prefix("/kick ") {
+                            match names.friends.iter().find(|f| f.name == name.trim()) {
+                                Some(f) => handle.kick(f.key)?,
+                                None => println!("'{}' 이름의 친구가 없어요", name.trim()),
+                            }
+                            continue;
+                        }
+                        if let Some(name) = line.strip_prefix("/block ") {
+                            let name = name.trim();
+                            let mut saved = profile.load_friends()?;
+                            match saved.block(name) {
+                                Ok(key) => {
+                                    profile.save_friends(&saved)?;
+                                    handle.block(key)?;
+                                }
+                                Err(e) => println!("차단하지 못했어요: {e}"),
+                            }
                             continue;
                         }
                         if !line.is_empty() {
@@ -427,6 +476,17 @@ fn print_event(ev: CallEvent) -> Option<Result<()>> {
             None => println!("화면 공유를 멈췄어요"),
         },
         CallEvent::PeerLeft { name } => println!("{name} 님이 나갔어요"),
+        CallEvent::Host { name, me } => {
+            if me {
+                println!("👑 내가 방장이에요 (/kick 이름 으로 내보낼 수 있어요)");
+            } else {
+                println!("👑 방장: {name} 님");
+            }
+        }
+        CallEvent::PeerKicked { name, by } => println!("🚪 {by} 님이 {name} 님을 내보냈어요"),
+        CallEvent::PeerBlocked { name } => {
+            println!("🚫 {name} 님을 차단했어요 (친구 목록에서도 뺌)")
+        }
         CallEvent::ConnectionLost { name, reason } => {
             println!("⚠️  {name} 님과 연결이 끊겼어요: {reason}");
         }

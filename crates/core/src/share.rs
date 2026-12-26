@@ -39,6 +39,8 @@ pub(crate) enum ControlMessage {
     Share { sharing: bool },
     /// 보내는 사람의 미디어 암호화 키 (16진수 64자). 키 번호는 0~15.
     Key { index: u8, key: String },
+    /// 방장이 이 공개키의 참가자를 내보냄 (방장이 보낸 것만 따른다)
+    Kick { key: String },
 }
 
 impl ControlMessage {

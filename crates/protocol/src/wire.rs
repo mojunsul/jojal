@@ -36,7 +36,7 @@ pub enum ClientMessage {
 pub enum ServerMessage {
     /// 접속 직후. 클라이언트는 이 nonce에 서명해 키를 가졌음을 보인다.
     Challenge { protocol: u32, nonce: String },
-    /// 입장 성공. 방에 이미 있던 피어들.
+    /// 입장 성공. 방에 이미 있던 피어들 (먼저 들어온 사람부터).
     Welcome { room: String, peers: Vec<PublicKey> },
     /// 새 피어가 들어옴
     PeerJoined { peer: PublicKey },

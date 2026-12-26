@@ -63,12 +63,16 @@ impl Default for ServerConfig {
 /// 방에 있는 피어 한 명.
 struct Member {
     conn_id: u64,
+    /// 들어온 순서 (작을수록 먼저). 방장은 가장 먼저 들어온 사람이다.
+    joined: u64,
     tx: mpsc::Sender<ServerMessage>,
 }
 
 #[derive(Default)]
 struct State {
     rooms: HashMap<String, HashMap<PublicKey, Member>>,
+    /// 다음 입장 순번
+    next_join: u64,
 }
 
 struct Shared {
@@ -286,12 +290,24 @@ fn register(
             format!("방이 가득 참 (최대 {MAX_ROOM_PEERS}명)"),
         ));
     }
-    let existing: Vec<PublicKey> = members.keys().copied().collect();
+    // 먼저 들어온 사람부터 (클라이언트가 이 순서로 방장을 정한다).
+    let mut existing: Vec<(u64, PublicKey)> = members.iter().map(|(k, m)| (m.joined, *k)).collect();
+    existing.sort();
     for member in members.values() {
         let _ = member.tx.try_send(ServerMessage::PeerJoined { peer });
     }
-    members.insert(peer, Member { conn_id, tx });
-    Ok(existing)
+    state.next_join += 1;
+    let joined = state.next_join;
+    let members = state.rooms.get_mut(room).expect("방금 만든 방");
+    members.insert(
+        peer,
+        Member {
+            conn_id,
+            joined,
+            tx,
+        },
+    );
+    Ok(existing.into_iter().map(|(_, k)| k).collect())
 }
 
 fn unregister(shared: &Shared, room: &str, peer: PublicKey, conn_id: u64) {

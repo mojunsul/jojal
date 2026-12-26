@@ -30,6 +30,9 @@ pub struct Friend {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Friends {
     pub friends: Vec<Friend>,
+    /// 차단한 키. 친구였더라도 연결하지 않고, 방에 있어도 알리지 않는다.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked: Vec<Friend>,
 }
 
 impl Friends {
@@ -38,9 +41,43 @@ impl Friends {
         self.friends.iter().find(|f| &f.key == key)
     }
 
-    /// 친구인지 본다.
+    /// 친구인지 본다 (차단한 키는 친구가 아니다).
     pub fn contains(&self, key: &PublicKey) -> bool {
-        self.get(key).is_some()
+        self.get(key).is_some() && !self.is_blocked(key)
+    }
+
+    /// 차단한 키인지 본다.
+    pub fn is_blocked(&self, key: &PublicKey) -> bool {
+        self.blocked.iter().any(|b| &b.key == key)
+    }
+
+    /// 친구를 이름으로 차단한다. 친구 목록에서 빼서 차단 목록으로 옮긴다.
+    pub fn block(&mut self, name: &str) -> Result<PublicKey> {
+        let Some(pos) = self.friends.iter().position(|f| f.name == name) else {
+            bail!("'{name}' 이름의 친구가 없음");
+        };
+        let friend = self.friends.remove(pos);
+        let key = friend.key;
+        self.block_key(&friend.name, key);
+        Ok(key)
+    }
+
+    /// 키를 차단한다 (친구가 아닌 키도 된다). 친구 목록에 있으면 뺀다.
+    pub fn block_key(&mut self, name: &str, key: PublicKey) {
+        self.friends.retain(|f| f.key != key);
+        if !self.is_blocked(&key) {
+            self.blocked.push(Friend {
+                name: name.to_owned(),
+                key,
+            });
+        }
+    }
+
+    /// 차단을 푼다. 친구로 되돌리지는 않는다 (다시 추가해야 함). 풀었으면 true.
+    pub fn unblock(&mut self, name: &str) -> bool {
+        let before = self.blocked.len();
+        self.blocked.retain(|b| b.name != name);
+        before != self.blocked.len()
     }
 
     /// 화면에 보여줄 이름. 친구가 아니면 공개키 앞부분.
@@ -58,6 +95,12 @@ impl Friends {
         }
         if let Some(f) = self.get(&key) {
             bail!("이 키는 이미 '{}'(으)로 등록되어 있음", f.name);
+        }
+        if let Some(b) = self.blocked.iter().find(|b| b.key == key) {
+            bail!(
+                "이 키는 '{}'(으)로 차단되어 있음. 먼저 차단을 풀어야 함",
+                b.name
+            );
         }
         if self.friends.iter().any(|f| f.name == name) {
             bail!("'{name}' 이름의 친구가 이미 있음");
@@ -167,6 +210,33 @@ fn write_private(path: &Path, contents: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_moves_friend_out_and_blocks_re_adding() {
+        let a = Identity::generate().unwrap().public_key();
+        let mut f = Friends::default();
+        f.add("가", a).unwrap();
+        assert!(f.contains(&a));
+        assert_eq!(f.block("가").unwrap(), a);
+        assert!(!f.contains(&a));
+        assert!(f.is_blocked(&a));
+        assert!(
+            f.add("가", a).is_err(),
+            "차단한 키는 바로 다시 추가할 수 없음"
+        );
+        assert!(f.unblock("가"));
+        assert!(!f.is_blocked(&a));
+        f.add("가", a).unwrap();
+        assert!(f.contains(&a));
+        assert!(f.block("없는 사람").is_err());
+    }
+
+    #[test]
+    fn old_friends_file_without_blocked_still_loads() {
+        let f: Friends = serde_json::from_str(r#"{"friends":[]}"#).unwrap();
+        assert!(f.blocked.is_empty());
+        assert_eq!(serde_json::to_string(&f).unwrap(), r#"{"friends":[]}"#);
+    }
 
     #[test]
     fn identity_is_created_once() {

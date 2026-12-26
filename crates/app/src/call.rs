@@ -15,7 +15,7 @@ use slint::{Model, VecModel, Weak};
 use tokio::sync::mpsc;
 
 use crate::share::{show_remote, RemoteSlot};
-use crate::{AppWindow, ChatLine, PeerItem};
+use crate::{AppWindow, ChatLine, FriendItem, PeerItem};
 
 /// UI가 통화 조종 태스크에 보내는 일.
 #[derive(Debug)]
@@ -28,6 +28,10 @@ pub enum UiCommand {
     },
     HangUp,
     SetMuted(bool),
+    /// 친구를 내보낸다 (방장만, 이름으로)
+    Kick(String),
+    /// 친구를 차단한다 (이름으로, 친구 목록에서도 뺀다)
+    Block(String),
     SendChat(String),
     StartShare(CaptureConfig),
     StopShare,
@@ -109,6 +113,43 @@ async fn run(
                             }
                         });
                     }
+                    UiCommand::Kick(name) => {
+                        let Some((handle, _)) = &call else { continue };
+                        match profile.load_friends().ok().and_then(|f| f.friends.iter().find(|x| x.name == name).map(|x| x.key)) {
+                            Some(key) => {
+                                let _ = handle.kick(key);
+                            }
+                            None => ui(&window, move |w| w.set_status_text(format!("'{name}' 친구를 찾지 못했어요").into())),
+                        }
+                    }
+                    UiCommand::Block(name) => {
+                        let result = profile.load_friends().and_then(|mut f| {
+                            let key = f.block(&name)?;
+                            profile.save_friends(&f)?;
+                            Ok((key, f))
+                        });
+                        match result {
+                            Ok((key, friends)) => {
+                                if let Some((handle, _)) = &call {
+                                    let _ = handle.block(key);
+                                }
+                                let items: Vec<(String, String)> = friends
+                                    .friends
+                                    .iter()
+                                    .map(|f| (f.name.clone(), format!("{}…", f.key.short())))
+                                    .collect();
+                                ui(&window, move |w| {
+                                    let model: Vec<FriendItem> = items
+                                        .iter()
+                                        .map(|(n, k)| FriendItem { name: n.into(), short_key: k.into() })
+                                        .collect();
+                                    w.set_friends(std::rc::Rc::new(VecModel::from(model)).into());
+                                    w.set_status_text(format!("{name} 님을 차단했어요. 친구 목록에서도 뺐어요").into());
+                                });
+                            }
+                            Err(e) => ui(&window, move |w| w.set_status_text(format!("차단하지 못했어요: {e:#}").into())),
+                        }
+                    }
                     UiCommand::StopShare => {
                         if let Some((handle, _)) = &call {
                             handle.stop_share();
@@ -168,7 +209,10 @@ async fn run(
                                 remote.set_sharing(name, *sharing);
                                 remote_sharing = remote.sharer().is_some();
                             }
-                            CallEvent::PeerLeft { name } | CallEvent::ConnectionLost { name, .. } => {
+                            CallEvent::PeerLeft { name }
+                            | CallEvent::ConnectionLost { name, .. }
+                            | CallEvent::PeerKicked { name, .. }
+                            | CallEvent::PeerBlocked { name } => {
                                 remote.set_sharing(name, false);
                                 remote_sharing = remote.sharer().is_some();
                             }
@@ -337,6 +381,21 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
             }
             w.set_status_text(format!("{name} 님이 나갔어요").into());
         }),
+        CallEvent::Host { name, me } => ui(window, move |w| {
+            w.set_is_host(me);
+            if me {
+                w.set_status_text("내가 방장이에요. 친구 칸에서 내보낼 수 있어요".into());
+            } else {
+                w.set_status_text(format!("방장: {name} 님").into());
+            }
+        }),
+        CallEvent::PeerKicked { name, by } => ui(window, move |w| {
+            remove_peer(w, &name);
+            w.set_status_text(format!("{by} 님이 {name} 님을 내보냈어요").into());
+        }),
+        CallEvent::PeerBlocked { name } => ui(window, move |w| {
+            remove_peer(w, &name);
+        }),
         CallEvent::ConnectionLost { name, reason } => ui(window, move |w| {
             // 다시 연결을 시도하므로 칸은 남겨 둔다.
             upsert_peer(w, &name, "연결 끊김", false);
@@ -360,6 +419,7 @@ fn reset_share(w: &AppWindow) {
 }
 
 fn reset_peer(w: &AppWindow) {
+    w.set_is_host(false);
     with_peers(w, |model| model.clear());
     w.set_idle_text("통화 전".into());
     w.set_remote_sharer("".into());
