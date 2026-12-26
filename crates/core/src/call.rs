@@ -29,17 +29,23 @@ use libwebrtc::audio_track::RtcAudioTrack;
 use libwebrtc::data_channel::{DataChannel, DataChannelInit, DataChannelState};
 use libwebrtc::ice_candidate::IceCandidate;
 use libwebrtc::media_stream_track::MediaStreamTrack;
-use libwebrtc::peer_connection::{OfferOptions, PeerConnection, PeerConnectionState};
+use libwebrtc::peer_connection::{
+    BitrateSettings, OfferOptions, PeerConnection, PeerConnectionState,
+};
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::peer_connection_factory::{IceServer, PeerConnectionFactory, RtcConfiguration};
 use libwebrtc::rtp_sender::RtpSender;
 use libwebrtc::session_description::{SdpType, SessionDescription};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::audio::Beeper;
 use crate::capture::{CaptureConfig, CaptureEvent, CaptureSnapshot};
 use crate::profile::Friends;
+use crate::quality::{
+    codec_order, encoder_info_from, receiver_video_codecs, sort_codecs, summarize, CallStats,
+    EncoderInfo, ShareSettings, StatsHistory,
+};
 use crate::share::{ControlMessage, LocalShare, CONTROL_LABEL};
 use crate::signaling::{SignalingClient, SignalingEvent};
 
@@ -102,6 +108,8 @@ pub struct CallConfig {
     pub ice_servers: Vec<IceServerConfig>,
     /// 오디오 입출력 방식
     pub audio: AudioMode,
+    /// 화면 공유 화질 (코덱, 비트레이트 상한, 낮추는 방식)
+    pub share: ShareSettings,
 }
 
 /// 통화 중에 일어나는 일. CLI나 UI가 받아서 보여준다.
@@ -189,6 +197,7 @@ pub struct CallHandle {
     commands: mpsc::UnboundedSender<Command>,
     local_audio: Option<LocalAudio>,
     share: Arc<LocalShare>,
+    encoders: EncoderInfo,
     task: Option<JoinHandle<()>>,
 }
 
@@ -198,8 +207,12 @@ enum Command {
     /// 내 화면 공유가 켜지거나 꺼짐 (상대에게 알리기)
     ShareChanged {
         sharing: bool,
+        /// 켰을 때의 fps (보내는 최대 프레임 수로 쓴다)
+        fps: Option<u32>,
         reason: Option<String>,
     },
+    /// 통계 읽기
+    Stats(oneshot::Sender<CallStats>),
     /// 캡처 스레드가 알린 일
     Capture(CaptureEvent),
     HangUp,
@@ -229,12 +242,14 @@ impl CallHandle {
     /// 캡처 객체를 만드는 동안 잠깐 막힐 수 있으니 UI 스레드가 아닌 곳에서 부르는 것이 좋다.
     pub fn start_share(&self, config: CaptureConfig) -> Result<()> {
         let tx = self.commands.clone();
+        let fps = config.fps;
         self.share.start(config, move |ev| {
             let _ = tx.send(Command::Capture(ev));
         })?;
         self.commands
             .send(Command::ShareChanged {
                 sharing: true,
+                fps: Some(fps),
                 reason: None,
             })
             .map_err(|_| anyhow!("통화가 이미 끝남"))
@@ -245,9 +260,25 @@ impl CallHandle {
         if self.share.stop() {
             let _ = self.commands.send(Command::ShareChanged {
                 sharing: false,
+                fps: None,
                 reason: None,
             });
         }
+    }
+
+    /// 지금 연결의 화면 공유 숫자 (해상도, fps, 비트레이트, 인코더, 업로드 여유).
+    /// 연결이 없으면 빈 값을 돌려준다. 비트레이트는 지난번에 부른 뒤로의 평균이다.
+    pub async fn stats(&self) -> Result<CallStats> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Stats(tx))
+            .map_err(|_| anyhow!("통화가 이미 끝남"))?;
+        rx.await.map_err(|_| anyhow!("통화가 이미 끝남"))
+    }
+
+    /// 이 통화가 쓰는 화면 공유 코덱 후보 (먼저 고르는 순서).
+    pub fn video_encoders(&self) -> &EncoderInfo {
+        &self.encoders
     }
 
     /// 지금 내 화면을 공유하고 있는지.
@@ -421,6 +452,8 @@ pub async fn start_call(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (pc_tx, pc_rx) = mpsc::unbounded_channel();
     let share = LocalShare::new();
+    let encoders = encoder_info_from(&factory);
+    log::info!("영상 인코더: {encoders:?}");
     let engine = Engine {
         factory,
         rtc_config,
@@ -436,6 +469,10 @@ pub async fn start_call(
         muted: false,
         share: share.clone(),
         sharing: false,
+        share_fps: crate::capture::DEFAULT_FPS,
+        share_settings: config.share.clone(),
+        encoders: encoders.clone(),
+        stats_history: StatsHistory::default(),
         tone_task,
         pc_tx,
         events: events_tx,
@@ -446,6 +483,7 @@ pub async fn start_call(
             commands: cmd_tx,
             local_audio,
             share,
+            encoders,
             task: Some(task),
         },
         events_rx,
@@ -530,6 +568,11 @@ struct Engine {
     share: Arc<LocalShare>,
     /// 상대에게 알린 내 공유 상태
     sharing: bool,
+    /// 내 공유 fps (보내는 최대 프레임 수)
+    share_fps: u32,
+    share_settings: ShareSettings,
+    encoders: EncoderInfo,
+    stats_history: StatsHistory,
     /// 시험음 모드에서 소리를 계속 넣는 태스크
     tone_task: Option<JoinHandle<()>>,
     pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
@@ -580,8 +623,16 @@ impl Engine {
                     match cmd {
                         Some(Command::SendText(text)) => self.send_text(&text),
                         Some(Command::SetMuted(muted)) => self.set_muted(muted),
-                        Some(Command::ShareChanged { sharing, reason }) => {
+                        Some(Command::ShareChanged { sharing, fps, reason }) => {
+                            if let Some(fps) = fps {
+                                self.share_fps = fps;
+                                self.apply_video_params();
+                            }
                             self.on_share_changed(sharing, reason)
+                        }
+                        Some(Command::Stats(reply)) => {
+                            let stats = self.read_stats().await;
+                            let _ = reply.send(stats);
                         }
                         Some(Command::Capture(ev)) => self.on_capture_event(ev),
                         Some(Command::HangUp) | None => {
@@ -741,6 +792,7 @@ impl Engine {
                 pc.set_local_description(answer.clone())
                     .await
                     .map_err(|e| anyhow!("내 SDP 설정 실패: {e:?}"))?;
+                self.apply_video_params();
                 self.signaling.send(
                     from,
                     SignalBody::Answer {
@@ -763,6 +815,7 @@ impl Engine {
                     .await
                     .map_err(|e| anyhow!("원격 SDP 설정 실패: {e:?}"))?;
                 self.set_remote_session(&session);
+                self.apply_video_params();
                 self.flush_pending().await;
             }
             SignalBody::Candidate {
@@ -859,13 +912,63 @@ impl Engine {
         let track = self
             .factory
             .create_video_track("jojal-screen", self.share.source.clone());
+        let track_id = track.id();
         let sender = pc
             .add_track(MediaStreamTrack::Video(track), &["jojal"])
             .map_err(|e| anyhow!("화면 공유 트랙 추가 실패: {e:?}"))?;
+        // 먼저 쓸 코덱 순서를 정한다. 두 기기가 협상해서 실제 코덱을 고른다.
+        let order = codec_order(self.share_settings.codec, &self.encoders);
+        let codecs = sort_codecs(receiver_video_codecs(&self.factory), &order);
+        let transceiver = pc
+            .transceivers()
+            .into_iter()
+            .find(|t| t.sender().track().is_some_and(|tr| tr.id() == track_id));
+        match transceiver {
+            Some(t) => {
+                if let Err(e) = t.set_codec_preferences(codecs) {
+                    log::warn!("화면 공유 코덱 순서 정하기 실패: {e:?}");
+                }
+            }
+            None => log::warn!("화면 공유 트랙의 송수신 자리를 찾지 못함"),
+        }
         if let Some(s) = &mut self.current {
             s.video_sender = Some(sender);
         }
         Ok(())
+    }
+
+    /// 화면 공유 영상의 최대 비트레이트, 최대 fps, 낮추는 방식을 정한다.
+    /// 협상이 끝난 뒤와 공유 fps가 바뀔 때 부른다.
+    fn apply_video_params(&self) {
+        let Some(sender) = self.current.as_ref().and_then(|s| s.video_sender.as_ref()) else {
+            return;
+        };
+        let mut params = sender.parameters();
+        if params.encodings.is_empty() {
+            log::debug!("화면 공유 인코딩 설정이 아직 없음");
+            return;
+        }
+        for enc in &mut params.encodings {
+            enc.max_bitrate = Some(self.share_settings.max_bitrate_bps);
+            enc.max_framerate = Some(self.share_fps as f64);
+        }
+        params.set_degradation_preference(self.share_settings.quality.degradation());
+        if let Err(e) = sender.set_parameters(params) {
+            log::warn!("화면 공유 화질 설정 실패: {e:?}");
+        }
+    }
+
+    async fn read_stats(&mut self) -> CallStats {
+        let Some(pc) = self.current.as_ref().map(|s| s.pc.clone()) else {
+            return CallStats::default();
+        };
+        match pc.get_stats().await {
+            Ok(stats) => summarize(&stats, &mut self.stats_history),
+            Err(e) => {
+                log::debug!("통계 읽기 실패: {e:?}");
+                CallStats::default()
+            }
+        }
     }
 
     /// 내 공유 상태가 바뀌었을 때: 상대에게 알리고, 멈췄으면 UI에 알린다.
@@ -929,6 +1032,15 @@ impl Engine {
             .factory
             .create_peer_connection(self.rtc_config.clone())
             .map_err(|e| anyhow!("피어 연결 만들기 실패: {e:?}"))?;
+        // 대역폭 추정을 너무 낮은 값에서 시작하면 공유 첫 몇 초가 흐리다.
+        if let Err(e) = pc.set_bitrate(BitrateSettings {
+            min_bitrate_bps: None,
+            start_bitrate_bps: Some(self.share_settings.start_bitrate_bps),
+            max_bitrate_bps: None,
+        }) {
+            log::debug!("시작 비트레이트 설정 실패: {e:?}");
+        }
+        self.stats_history = StatsHistory::default();
 
         let tx = self.pc_tx.clone();
         pc.on_ice_candidate(Some(Box::new(move |c: IceCandidate| {

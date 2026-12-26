@@ -9,12 +9,14 @@
 //! - [`audio`]: 시험음 등 소리 도우미
 //! - [`capture`]: 화면과 창 캡처 (화면 공유용)
 //! - [`share`]: 통화 중 화면 공유 (영상 트랙, 공유 켜고 끄기 알림)
+//! - [`quality`]: 화면 공유 화질 (코덱, 비트레이트 상한, 낮추는 방식, 통계)
 //! - [`video`]: 시험 영상, 영상 프레임을 RGBA로 바꾸기, 영상 되돌려 받기 시험
 
 pub mod audio;
 pub mod call;
 pub mod capture;
 pub mod profile;
+pub mod quality;
 pub mod share;
 pub mod signaling;
 pub mod video;

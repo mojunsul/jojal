@@ -30,6 +30,7 @@ fn config(url: &str, room: &str) -> CallConfig {
         room: room.to_owned(),
         ice_servers: vec![],
         audio: AudioMode::Synthetic,
+        share: Default::default(),
     }
 }
 
@@ -284,4 +285,97 @@ async fn bad_share_settings_fail_right_away() {
     assert!(ha.start_share(bad).is_err());
     assert!(!ha.is_sharing());
     ha.hang_up().await;
+}
+
+/// 1080p 30fps 공유가 기본 설정(H.264 우선, 3Mbps 상한)대로 오가는지 통계로 본다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_hd_share_uses_h264_under_bitrate_cap() {
+    let (a, mut b) = connected_pair("hd-room").await;
+    a.handle.start_share(pattern(1920, 1080, 30)).unwrap();
+    b.wait("B 공유 알림", 10, |e| {
+        matches!(e, CallEvent::RemoteShare { sharing: true, .. })
+    })
+    .await;
+    if b.video.is_none() {
+        b.wait("B 영상 자리", 10, |e| {
+            matches!(e, CallEvent::RemoteVideo(_))
+        })
+        .await;
+    }
+    // 받는 쪽은 프레임을 계속 비워 줘야 한다.
+    let mut video = b.video.take().unwrap();
+    let drain = tokio::spawn(async move { while video.next_frame().await.is_some() {} });
+
+    // 대역폭 추정이 올라갈 시간을 준 뒤, 비트레이트를 2초 간격으로 잰다.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let _ = a.handle.stats().await.unwrap();
+    let _ = b.handle.stats().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let sa = a.handle.stats().await.unwrap();
+    let sb = b.handle.stats().await.unwrap();
+    println!("보내는 쪽: {:?}", sa.send_line());
+    println!("받는 쪽: {:?}", sb.recv_line());
+    let send = sa.video_send.expect("보내는 통계");
+    let recv = sb.video_recv.expect("받는 통계");
+    assert!(send.codec.contains("H264"), "H.264여야 함: {}", send.codec);
+    assert!(recv.codec.contains("H264"), "H.264여야 함: {}", recv.codec);
+    assert!(
+        send.bitrate_bps <= 3_300_000.0,
+        "3Mbps 상한을 넘음: {}",
+        send.bitrate_bps
+    );
+    assert!(send.bitrate_bps > 100_000.0, "보내는 양이 너무 적음");
+    assert!(recv.width > 0 && recv.fps > 5.0, "받는 화면: {recv:?}");
+    drain.abort();
+    a.handle.hang_up().await;
+    b.handle.hang_up().await;
+}
+
+/// 두 쪽이 VP8을 고르면 VP8로 오간다 (코덱 순서 정하기가 실제로 먹는지).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codec_choice_is_negotiated() {
+    let url = start_server().await;
+    let a_id = Arc::new(Identity::generate().unwrap());
+    let b_id = Arc::new(Identity::generate().unwrap());
+    let vp8 = |room: &str| {
+        let mut c = config(&url, room);
+        c.share.codec = jojal_core::quality::ShareCodec::Vp8;
+        c
+    };
+    let (ha, ea) = start_call(a_id.clone(), friends_with("비", &b_id), vp8("vp8-room"))
+        .await
+        .unwrap();
+    let (hb, eb) = start_call(b_id.clone(), friends_with("에이", &a_id), vp8("vp8-room"))
+        .await
+        .unwrap();
+    let mut a = Peer {
+        handle: ha,
+        events: ea,
+        video: None,
+        log: vec![],
+    };
+    let mut b = Peer {
+        handle: hb,
+        events: eb,
+        video: None,
+        log: vec![],
+    };
+    a.wait("A 연결", 20, |e| matches!(e, CallEvent::Connected { .. }))
+        .await;
+    b.wait("B 연결", 20, |e| matches!(e, CallEvent::Connected { .. }))
+        .await;
+    a.handle.start_share(pattern(640, 360, 15)).unwrap();
+    if b.video.is_none() {
+        b.wait("B 영상 자리", 10, |e| {
+            matches!(e, CallEvent::RemoteVideo(_))
+        })
+        .await;
+    }
+    let (got, _, _) = watch(b.video.as_mut().unwrap(), 3).await;
+    assert!(got > 10);
+    let sa = a.handle.stats().await.unwrap();
+    let codec = sa.video_send.map(|s| s.codec).unwrap_or_default();
+    assert!(codec.contains("VP8"), "VP8이어야 함: {codec}");
+    a.handle.hang_up().await;
+    b.handle.hang_up().await;
 }

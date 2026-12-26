@@ -29,6 +29,7 @@ fn config(url: &str, room: &str) -> CallConfig {
         room: room.to_owned(),
         ice_servers: vec![],
         audio: AudioMode::Synthetic,
+        share: Default::default(),
     }
 }
 
