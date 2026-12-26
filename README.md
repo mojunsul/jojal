@@ -26,9 +26,11 @@
 
 ```
 crates/
-  core/        jojal-core: 미디어, 연결, 신원, 암호화 등 무거운 일 전부
-  cli/         jojal-cli: 1단계 1:1 음성 통화용 명령줄 클라이언트 (실행 파일 이름 `jojal`)
-  signaling/   jojal-signaling: G3S에서 돌리는 시그널링 서버
+  protocol/    jojal-protocol: 신원 키(ed25519)와 시그널링 메시지 형식. 서버와 클라이언트가 함께 씀
+  core/        jojal-core: 통화 엔진(libwebrtc), 시그널링 클라이언트, 신원·친구 목록 저장
+  cli/         jojal-cli: 터미널에서 1:1 음성 통화 (실행 파일 이름 `jojal`)
+  signaling/   jojal-signaling: G3S에서 돌릴 시그널링 서버 (libwebrtc 없이 가볍게 빌드됨)
+spikes/libwebrtc-p2p/      1단계 첫 확인: LiveKit 서버 없이 libwebrtc P2P가 되는지 본 실험
 .github/workflows/ci.yml   macOS, Windows, Linux 빌드·테스트와 의존성 취약점 검사
 ```
 
@@ -36,22 +38,130 @@ UI 앱 크레이트(`crates/app`)는 2단계(Slint UI 검증)에서 추가합니
 UI는 화면을 그리는 일만 하고 나머지는 모두 `jojal-core`가 맡기 때문에,
 UI를 바꾸거나 모바일로 옮겨도 코어는 그대로 씁니다.
 
+## 1단계: 터미널에서 1:1 음성 통화해 보기
+
+같은 공유기(같은 집, 같은 와이파이)에 있는 컴퓨터 두 대로 시험합니다.
+서로 다른 집끼리는 시그널링 서버를 인터넷에 열고 STUN/TURN(coturn)을 G3S에 올린 뒤에 됩니다(다음 작업).
+
+### 준비 (두 컴퓨터 모두)
+
+1. Rust를 설치합니다: [rustup.rs](https://rustup.rs)
+2. 저장소를 받아 빌드합니다. 처음에는 libwebrtc 미리 빌드된 파일(100~260MB)을 내려받아서 몇 분 걸립니다.
+
+   ```sh
+   git clone https://github.com/mojunsul/jojal.git
+   cd jojal
+   cargo build --release -p jojal-cli -p jojal-signaling
+   ```
+
+   실행 파일은 `target/release/jojal`(Windows는 `jojal.exe`)입니다. 아래에서는 `jojal`로 줄여 씁니다.
+   macOS, Windows는 추가 준비가 없습니다. Linux는 [아래](#linux에서-빌드할-때)를 보세요.
+
+### 1. 시그널링 서버 켜기 (한 대에서만)
+
+둘 중 한 컴퓨터에서 서버를 켭니다. 서버는 서로를 찾아 주는 일만 하고, 통화 음성은 거치지 않습니다.
+
+```sh
+target/release/jojal-signaling          # 기본: 0.0.0.0:8787
+```
+
+이 컴퓨터의 공유기 안 IP 주소를 확인해 둡니다.
+
+- macOS: `ipconfig getifaddr en0`
+- Windows: `ipconfig` 에서 "IPv4 주소"
+
+Windows에서 `jojal-signaling`이나 `jojal`을 처음 실행할 때 방화벽이 물어보면 "개인 네트워크"를 허용하세요.
+
+### 2. 서로 친구 추가하기
+
+각자 자기 공개키를 확인합니다. 처음 실행하면 이 컴퓨터의 신원 키를 만듭니다.
+
+```sh
+jojal id
+```
+
+화면에 나온 `jojal friend add <내 이름> <공개키>` 줄을 상대에게 보내고, 받은 줄을 실행합니다.
+
+```sh
+jojal friend add 민수 kQ3x...(43자)
+jojal friend list
+```
+
+친구 목록에 있는 공개키하고만 연결됩니다. 방 이름을 알아도 친구가 아니면 연결되지 않습니다.
+
+### 3. 통화하기
+
+두 컴퓨터에서 같은 서버 주소와 같은 방 이름으로 실행합니다.
+
+```sh
+jojal call --server ws://192.168.0.10:8787 --room 우리방
+```
+
+- 둘 다 들어오면 `✅ 민수 님과 직접 연결됐어요`가 나오고, 말하면 들립니다.
+- 한 줄을 입력하고 Enter를 치면 채팅으로 갑니다.
+- 끝낼 때는 `/quit` 또는 Ctrl+C.
+- 이어폰 없이 스피커로 해도 됩니다. libwebrtc의 에코 제거, 잡음 억제, 자동 음량이 켜져 있습니다.
+- macOS는 처음에 터미널 앱의 마이크 권한을 물어봅니다. 허용해야 내 소리가 갑니다.
+- 마이크나 스피커를 바꾸려면 `jojal devices`로 번호를 보고 `--mic 1 --speaker 0`처럼 줍니다.
+
+같은 컴퓨터에서 신원 두 개로 시험하려면 `--home`으로 폴더를 나눕니다(예: `jojal --home /tmp/a id`).
+문제를 볼 때는 `RUST_LOG=jojal_core=debug,libwebrtc=warn jojal call ...`로 자세한 로그를 켭니다.
+
+### 보안에서 지금 되는 것
+
+- 기기마다 ed25519 신원 키가 있고(`jojal id`), 친구 추가는 공개키를 직접 주고받는 방식입니다.
+- 시그널링 서버에 들어갈 때 서버가 준 임의 값에 서명해 키를 가졌음을 보입니다.
+- SDP와 ICE 후보는 모두 보낸 사람의 신원 키로 서명됩니다. SDP 안의 DTLS 인증서 지문도 서명되므로,
+  서버가 지문을 바꿔치기해 통화를 가로챌 수 없습니다. 통화 음성은 DTLS-SRTP로 두 기기 사이에서만 암호화됩니다.
+- 재전송(같은 메시지를 다시 보내기), 다른 방·다른 사람에게 온 메시지, 시각이 크게 어긋난 메시지는 버립니다.
+- 서버는 접속 수, 메시지 크기(64KB), 메시지 속도, 방 인원(8명)에 상한이 있습니다.
+
+아직 안 되는 것: 시그널링 서버와의 연결이 암호화(wss)되지 않습니다. 메시지가 서명되어 있어 가로채기는 막지만,
+누가 어느 방에 들어왔는지는 같은 네트워크에서 보일 수 있습니다. G3S에 올릴 때 HTTPS(TLS)를 붙입니다.
+
+### Quick start (English)
+
+```sh
+cargo build --release -p jojal-cli -p jojal-signaling
+target/release/jojal-signaling                     # on one machine, listens on 0.0.0.0:8787
+jojal id                                           # on both: show your public key
+jojal friend add <name> <their-key>                # on both: add each other
+jojal call --server ws://<server-ip>:8787 --room myroom
+```
+
+Type a line to chat, `/quit` or Ctrl+C to hang up. Only keys in your friend list can connect.
+Same local network only for now; calls between homes need the signaling server on the internet plus STUN/TURN (`--ice`).
+
+### Linux에서 빌드할 때
+
+미리 빌드된 libwebrtc가 Chromium의 libc++로 만들어져서 clang 21 이상이 필요합니다(Ubuntu 24.04 기본은 clang 18).
+
+```sh
+sudo apt-get install libglib2.0-dev libx11-dev libxext-dev
+wget https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 21
+CC=clang-21 CXX=clang++-21 cargo build --release -p jojal-cli -p jojal-signaling
+```
+
+시그널링 서버만 빌드할 때는 libwebrtc가 필요 없어서 이 준비 없이 `cargo build --release -p jojal-signaling`로 됩니다.
+
 ## 개발
 
-Rust stable이 필요합니다 ([rustup](https://rustup.rs)으로 설치).
+Rust stable이 필요합니다 ([rustup](https://rustup.rs)으로 설치). Rust 1.85 이상.
 
 ```sh
 cargo build --workspace     # 빌드
-cargo test --workspace      # 테스트
+cargo test --workspace      # 테스트 (두 피어가 로컬 시그널링 서버를 거쳐 통화하는 테스트 포함)
 cargo fmt --all             # 포맷
-cargo clippy --workspace --all-targets   # 린트
-cargo run -p jojal-cli      # CLI 실행
+cargo clippy --workspace --all-targets -- -D warnings   # 린트
 ```
+
+Windows는 libwebrtc가 C 런타임을 정적으로(/MT) 링크하므로 `.cargo/config.toml`에서 Rust도 `+crt-static`으로 맞춥니다.
+`RUSTFLAGS` 환경 변수를 쓰면 이 설정이 덮어써지니 주의하세요.
 
 ## 단계별 계획
 
-0. **준비:** 저장소, 워크스페이스, CI ← 지금
-1. **1:1 음성 (CLI):** 신원 키, 친구 추가, libwebrtc 직접 연결과 음성, G3S 시그널링·coturn
+0. **준비:** 저장소, 워크스페이스, CI
+1. **1:1 음성 (CLI):** 신원 키, 친구 추가, libwebrtc 직접 연결과 음성, G3S 시그널링·coturn ← 지금 (같은 공유기 안 통화까지 됨, G3S 배포와 coturn은 다음)
 2. **Slint UI 검증:** 통화 화면과 1080p 영상 표시 성능 측정
 3. **1:1 화면 공유:** 화면 캡처, 하드웨어 인코딩, 화질 자동 조절
 4. **그룹 통화 (최대 8명):** 메시 연결, 그룹 키, simulcast, 차단·강퇴
