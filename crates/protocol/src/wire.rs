@@ -1,0 +1,130 @@
+//! 시그널링 서버와 클라이언트 사이의 웹소켓 메시지 (JSON 텍스트).
+//!
+//! 순서:
+//! 1. 서버 → `Challenge` (임의 nonce)
+//! 2. 클라이언트 → `Join` (방 이름, 공개키, nonce에 대한 서명)
+//! 3. 서버 → `Welcome` (방에 이미 있는 피어 목록), 다른 피어들에게는 `PeerJoined`
+//! 4. 이후 클라이언트 → `Relay { to, envelope }`, 서버 → `Relay { from, envelope }`
+//! 5. 누가 나가면 남은 피어들에게 `PeerLeft`
+
+use serde::{Deserialize, Serialize};
+
+use crate::envelope::Envelope;
+use crate::identity::PublicKey;
+
+/// 입장 서명 앞에 붙이는 구분자.
+const JOIN_DOMAIN: &[u8] = b"jojal-join-v1\0";
+
+/// 클라이언트가 보내는 메시지.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMessage {
+    /// 방에 들어가기. `signature`는 [`join_signing_bytes`]에 대한 서명이다.
+    Join {
+        protocol: u32,
+        room: String,
+        peer: PublicKey,
+        signature: String,
+    },
+    /// 같은 방의 피어 `to`에게 봉투를 전달해 달라고 요청
+    Relay { to: PublicKey, envelope: Envelope },
+}
+
+/// 서버가 보내는 메시지.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMessage {
+    /// 접속 직후. 클라이언트는 이 nonce에 서명해 키를 가졌음을 보인다.
+    Challenge { protocol: u32, nonce: String },
+    /// 입장 성공. 방에 이미 있던 피어들.
+    Welcome { room: String, peers: Vec<PublicKey> },
+    /// 새 피어가 들어옴
+    PeerJoined { peer: PublicKey },
+    /// 피어가 나감
+    PeerLeft { peer: PublicKey },
+    /// 다른 피어가 보낸 봉투
+    Relay { from: PublicKey, envelope: Envelope },
+    /// 요청을 처리하지 못함
+    Error { code: ErrorCode, message: String },
+}
+
+/// 서버 오류 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// 메시지 형식이 틀림
+    BadRequest,
+    /// 프로토콜 버전이 다름
+    ProtocolMismatch,
+    /// 입장 서명이 틀림
+    BadSignature,
+    /// 방 이름이 틀림
+    BadRoom,
+    /// 방이 가득 참
+    RoomFull,
+    /// 같은 키가 이미 방에 있음
+    AlreadyJoined,
+    /// 받는 사람이 방에 없음
+    UnknownPeer,
+    /// 메시지를 너무 많이 보냄
+    RateLimited,
+    /// 서버 접속자가 너무 많음
+    ServerFull,
+    /// 정해진 시간 안에 입장하지 않음
+    Timeout,
+}
+
+/// 입장할 때 서명하는 바이트: `JOIN_DOMAIN || nonce || 0 || room || 0 || 공개키`.
+pub fn join_signing_bytes(nonce: &str, room: &str, peer: &PublicKey) -> Vec<u8> {
+    let mut msg = Vec::new();
+    msg.extend_from_slice(JOIN_DOMAIN);
+    msg.extend_from_slice(nonce.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(room.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(peer.as_bytes());
+    msg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::Identity;
+
+    #[test]
+    fn json_shape() {
+        let id = Identity::generate().unwrap();
+        let msg = ClientMessage::Join {
+            protocol: 1,
+            room: "방".into(),
+            peer: id.public_key(),
+            signature: "sig".into(),
+        };
+        let text = serde_json::to_string(&msg).unwrap();
+        assert!(text.starts_with(r#"{"type":"join""#), "{text}");
+        let back: ClientMessage = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, msg);
+
+        let err = ServerMessage::Error {
+            code: ErrorCode::RoomFull,
+            message: "x".into(),
+        };
+        let text = serde_json::to_string(&err).unwrap();
+        assert!(text.contains(r#""code":"room_full""#), "{text}");
+    }
+
+    #[test]
+    fn join_signature_binds_room() {
+        let id = Identity::generate().unwrap();
+        let pk = id.public_key();
+        let sig = id.sign(&join_signing_bytes("n1", "방", &pk));
+        pk.verify(&join_signing_bytes("n1", "방", &pk), &sig)
+            .unwrap();
+        assert!(pk
+            .verify(&join_signing_bytes("n1", "다른방", &pk), &sig)
+            .is_err());
+        assert!(pk
+            .verify(&join_signing_bytes("n2", "방", &pk), &sig)
+            .is_err());
+    }
+}

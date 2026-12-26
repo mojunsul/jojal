@@ -13,6 +13,11 @@ path = "src/main.rs"
 
 [dependencies]
 jojal-core = { path = "../core" }
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+log = "0.4"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal", "sync", "time"] }
 
 [lints]
 workspace = true
