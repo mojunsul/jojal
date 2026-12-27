@@ -387,6 +387,14 @@ async fn full_hd_share_uses_h264_under_bitrate_cap() {
     let recv = sb.video_recv.expect("받는 통계");
     assert!(send.codec.contains("H264"), "H.264여야 함: {}", send.codec);
     assert!(recv.codec.contains("H264"), "H.264여야 함: {}", recv.codec);
+    if cfg!(target_os = "macos") {
+        // Mac은 VideoToolbox 하드웨어 인코더를 써야 한다 (소프트웨어 OpenH264로 넘어가면 CPU를 많이 쓰고 fps가 떨어진다).
+        assert!(
+            send.encoder.contains("VideoToolbox"),
+            "Mac이 하드웨어 인코더를 쓰지 않음: {}",
+            send.encoder
+        );
+    }
     assert!(
         send.bitrate_bps <= 3_300_000.0,
         "3Mbps 상한을 넘음: {}",
@@ -454,4 +462,73 @@ async fn codec_choice_is_negotiated() {
     assert!(codec.contains("VP8"), "VP8이어야 함: {codec}");
     a.handle.hang_up().await;
     b.handle.hang_up().await;
+}
+
+/// 공유하는 사람만 코덱을 골라도 그 코덱으로 간다. 제안(offer)하는 쪽이든 응답하는 쪽이든.
+/// libwebrtc는 상대가 SDP에 적은 순서로 보내서, 고친 전에는 보는 사람 순서(H.264)로 나갔다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sharers_codec_choice_wins_either_way() {
+    for sharer_offers in [true, false] {
+        let url = start_server().await;
+        let mut a_id = Arc::new(Identity::generate().unwrap());
+        let mut b_id = Arc::new(Identity::generate().unwrap());
+        // 공개키가 작은 쪽이 제안한다.
+        if (a_id.public_key() < b_id.public_key()) != sharer_offers {
+            std::mem::swap(&mut a_id, &mut b_id);
+        }
+        let room = format!("choice-{sharer_offers}");
+        let mut ca = config(&url, &room);
+        ca.share.codec = jojal_core::quality::ShareCodec::Vp8;
+        let (ha, ea) = start_call(a_id.clone(), friends_with("비", &b_id), ca)
+            .await
+            .unwrap();
+        let (hb, eb) = start_call(
+            b_id.clone(),
+            friends_with("에이", &a_id),
+            config(&url, &room),
+        )
+        .await
+        .unwrap();
+        let mut a = Peer {
+            handle: ha,
+            events: ea,
+            video: None,
+            log: vec![],
+        };
+        let mut b = Peer {
+            handle: hb,
+            events: eb,
+            video: None,
+            log: vec![],
+        };
+        a.wait("A 연결", 20, |e| matches!(e, CallEvent::Connected { .. }))
+            .await;
+        b.wait("B 연결", 20, |e| matches!(e, CallEvent::Connected { .. }))
+            .await;
+        a.handle.start_share(pattern(640, 360, 15)).unwrap();
+        if b.video.is_none() {
+            b.wait("B 영상 자리", 10, |e| {
+                matches!(e, CallEvent::RemoteVideo { .. })
+            })
+            .await;
+        }
+        let (got, _, _) = watch(b.video.as_mut().unwrap(), 3).await;
+        assert!(got > 5, "공유 화면을 {got}장만 받음");
+        let sa = a
+            .handle
+            .stats()
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+            .stats;
+        let codec = sa.video_send.map(|s| s.codec).unwrap_or_default();
+        assert!(
+            codec.contains("VP8"),
+            "공유하는 사람이 VP8을 골랐는데 {codec}로 보냄 (공유하는 사람이 제안: {sharer_offers})"
+        );
+        a.handle.hang_up().await;
+        b.handle.hang_up().await;
+    }
 }
