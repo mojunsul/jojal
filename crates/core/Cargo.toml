@@ -10,8 +10,12 @@ publish.workspace = true
 [dependencies]
 jojal-protocol = { path = "../protocol" }
 anyhow = "1"
+# 앱이 같은 집의 시그널링 서버가 되어 줄 때 쓴다 (lan.rs).
+jojal-signaling = { path = "../signaling" }
 directories = "6"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# 네트워크 장치마다의 브로드캐스트 주소 (같은 집에서 서버 찾기)
+if-addrs = "0.16"
 # 1단계 첫 확인(spikes/libwebrtc-p2p)에서 검증한 버전으로 고정한다.
 libwebrtc = "=0.5.2"
 log = "0.4"
@@ -21,7 +25,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 
 [dev-dependencies]
-jojal-signaling = { path = "../signaling" }
 tempfile = "3"
 env_logger = { version = "0.11", default-features = false }
 
