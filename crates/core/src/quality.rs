@@ -37,6 +37,17 @@ impl ShareCodec {
             ShareCodec::Av1 => "AV1",
         }
     }
+
+    /// SDP 코덱 이름 (대문자). 자동이면 `None`.
+    pub fn sdp_name(self) -> Option<&'static str> {
+        match self {
+            ShareCodec::Auto => None,
+            ShareCodec::H264 => Some("H264"),
+            ShareCodec::Vp8 => Some("VP8"),
+            ShareCodec::Vp9 => Some("VP9"),
+            ShareCodec::Av1 => Some("AV1"),
+        }
+    }
 }
 
 /// 업로드가 모자랄 때 무엇을 먼저 낮출지.
@@ -174,25 +185,190 @@ pub(crate) fn codec_order(choice: ShareCodec, info: &EncoderInfo) -> Vec<&'stati
 }
 
 /// 받을 수 있는 코덱 목록을 `order` 순서로 다시 줄 세운다.
-/// 재전송(rtx)·오류 정정(red, ulpfec) 같은 보조 항목은 맨 뒤에 둔다. 같은 순위끼리는 원래 순서를 지킨다.
+/// 재전송(rtx)·오류 정정(red, ulpfec) 같은 보조 항목은 맨 뒤에 둔다.
+/// H.264끼리는 [`h264_rank`] 순서로, 나머지는 원래 순서를 지킨다.
+///
+/// libwebrtc는 상대가 SDP에 적은 순서에서 처음 맞는 코덱으로 보낸다. 그래서 이 순서는
+/// "상대가 나에게 무엇으로 보내 주면 좋은지"를 정한다.
 pub(crate) fn sort_codecs(
     mut caps: Vec<RtpCodecCapability>,
     order: &[&str],
 ) -> Vec<RtpCodecCapability> {
     let rank = |c: &RtpCodecCapability| {
-        let name = c
-            .mime_type
-            .split_once('/')
-            .map(|(_, n)| n.to_ascii_uppercase())
-            .unwrap_or_default();
-        match order.iter().position(|o| *o == name) {
+        let name = cap_name(c);
+        let first = match order.iter().position(|o| *o == name) {
             Some(i) => i,
-            None if ["RTX", "RED", "ULPFEC", "FLEXFEC-03"].contains(&name.as_str()) => usize::MAX,
+            None if is_helper(&name) => usize::MAX,
             None => order.len(),
-        }
+        };
+        let second = if name == "H264" { h264_rank(c) } else { 0 };
+        (first, second)
     };
     caps.sort_by_key(rank);
     caps
+}
+
+fn cap_name(c: &RtpCodecCapability) -> String {
+    c.mime_type
+        .split_once('/')
+        .map(|(_, n)| n.to_ascii_uppercase())
+        .unwrap_or_default()
+}
+
+fn is_helper(name: &str) -> bool {
+    ["RTX", "RED", "ULPFEC", "FLEXFEC-03"].contains(&name)
+}
+
+/// H.264 형식끼리의 순서. 작을수록 먼저.
+///
+/// Constrained Baseline(`42e0..`), packetization-mode=1을 맨 앞에 둔다. Mac의 VideoToolbox 하드웨어
+/// 인코더와 OpenH264, 그리고 받는 쪽의 VideoToolbox·FFmpeg 디코더가 모두 이 형식을 쓸 수 있다.
+/// 하드웨어 인코더가 없는 컴퓨터(Windows, Linux)는 받을 수 있는 목록 맨 앞에 Baseline(`4200..`)을
+/// 두는데, VideoToolbox는 Baseline을 만들지 못해 Mac이 소프트웨어 인코더(OpenH264)로 넘어갔다.
+fn h264_rank(c: &RtpCodecCapability) -> u8 {
+    let fmtp = c
+        .sdp_fmtp_line
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let param = |key: &str| {
+        fmtp.split(';')
+            .find_map(|kv| kv.trim().strip_prefix(key)?.strip_prefix('='))
+            .unwrap_or("")
+            .to_owned()
+    };
+    let mode = if param("packetization-mode") == "1" {
+        0
+    } else {
+        10
+    };
+    let profile = param("profile-level-id");
+    let profile = match profile.get(..4).unwrap_or("") {
+        "42e0" => 0, // Constrained Baseline
+        "640c" => 1, // Constrained High
+        "4200" => 2, // Baseline
+        "4d00" => 3, // Main
+        "6400" => 4, // High
+        _ => 5,
+    };
+    mode + profile
+}
+
+/// 화면 공유 트랙에 정할 코덱 순서.
+///
+/// - 내가 제안(offer)하는 쪽이면 `offer`는 `None`이다. 내가 고른 코덱(자동이면 H.264)을 먼저 둔다.
+/// - 내가 응답(answer)하는 쪽이면 `offer`에 상대가 고른 코덱과 제안에 들어 있는 코덱 이름이 온다.
+///   누군가 코덱을 직접 골랐으면(내 것이 먼저) 그 코덱만 남긴다. 응답에 하나만 남으면 두 방향 모두
+///   그 코덱으로 오간다. 그러지 않으면 libwebrtc가 상대가 적은 순서로 보내서, 공유하는 사람이 고른
+///   코덱이 무시된다. 제안에 그 코덱이 없으면 남기지 않고 평소 순서를 쓴다.
+pub(crate) fn screen_codecs(
+    caps: Vec<RtpCodecCapability>,
+    mine: ShareCodec,
+    info: &EncoderInfo,
+    offer: Option<(Option<&str>, &[String])>,
+) -> Vec<RtpCodecCapability> {
+    let sorted = sort_codecs(caps, &codec_order(mine, info));
+    let Some((theirs, offered)) = offer else {
+        return sorted;
+    };
+    let chosen = match (mine.sdp_name(), theirs) {
+        (Some(m), Some(t)) if !m.eq_ignore_ascii_case(t) => {
+            log::warn!("두 사람이 고른 화면 공유 코덱이 달라요 ({m}, {t}). {m}로 맞춰요");
+            Some(m.to_owned())
+        }
+        (Some(m), _) => Some(m.to_owned()),
+        (None, Some(t)) => Some(t.to_ascii_uppercase()),
+        (None, None) => None,
+    };
+    let Some(chosen) = chosen.filter(|c| offered.iter().any(|o| o.eq_ignore_ascii_case(c))) else {
+        return sorted;
+    };
+    sorted
+        .into_iter()
+        .filter(|c| {
+            let name = cap_name(c);
+            name == chosen || is_helper(&name)
+        })
+        .collect()
+}
+
+/// SDP의 영상 줄(`m=video`)에서 `codec` 이름의 페이로드 번호를 맨 앞으로 옮긴다.
+/// 그 코덱이 없거나 영상 줄이 없으면 그대로 돌려준다. 줄바꿈(`\r\n`)은 지킨다.
+pub(crate) fn move_video_codec_first(sdp: &str, codec: &str) -> String {
+    // 영상 줄마다 rtpmap에서 그 코덱의 페이로드 번호를 모은다.
+    let lines: Vec<&str> = sdp.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(sdp.len());
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if !line.starts_with("m=video") {
+            out.push_str(line);
+            i += 1;
+            continue;
+        }
+        // 이 영상 줄의 끝(다음 m= 앞)까지
+        let end = lines[i + 1..]
+            .iter()
+            .position(|l| l.starts_with("m="))
+            .map(|p| i + 1 + p)
+            .unwrap_or(lines.len());
+        let wanted: Vec<String> = lines[i + 1..end]
+            .iter()
+            .filter_map(|l| {
+                let rest = l.trim_end().strip_prefix("a=rtpmap:")?;
+                let (pt, enc) = rest.split_once(' ')?;
+                let name = enc.split('/').next()?;
+                name.eq_ignore_ascii_case(codec).then(|| pt.to_owned())
+            })
+            .collect();
+        let body = line.trim_end_matches(['\r', '\n']);
+        let eol = &line[body.len()..];
+        let mut parts: Vec<&str> = body.split(' ').collect();
+        if parts.len() > 3 && !wanted.is_empty() {
+            let (head, pts) = parts.split_at_mut(3);
+            let mut sorted: Vec<&str> = pts.to_vec();
+            sorted.sort_by_key(|p| !wanted.iter().any(|w| w == p));
+            out.push_str(&head.join(" "));
+            for p in sorted {
+                out.push(' ');
+                out.push_str(p);
+            }
+            out.push_str(eol);
+        } else {
+            out.push_str(line);
+        }
+        for l in &lines[i + 1..end] {
+            out.push_str(l);
+        }
+        i = end;
+    }
+    out
+}
+
+/// SDP(제안)의 영상 줄에 들어 있는 코덱 이름들 (대문자).
+pub(crate) fn sdp_video_codecs(sdp: &str) -> Vec<String> {
+    let mut in_video = false;
+    let mut out = Vec::new();
+    for line in sdp.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("m=") {
+            in_video = rest.starts_with("video");
+        } else if in_video {
+            if let Some(rest) = line.strip_prefix("a=rtpmap:") {
+                if let Some(name) = rest
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|e| e.split('/').next())
+                {
+                    let name = name.to_ascii_uppercase();
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 받을 수 있는 영상 코덱 목록.
@@ -512,6 +688,125 @@ mod tests {
                 "video/red"
             ]
         );
+    }
+
+    fn h264(fmtp: &str) -> RtpCodecCapability {
+        RtpCodecCapability {
+            sdp_fmtp_line: Some(fmtp.into()),
+            ..cap("video/H264")
+        }
+    }
+
+    /// Windows·Linux(하드웨어 인코더 없음)가 받을 수 있다고 내놓는 순서 그대로.
+    fn windows_caps() -> Vec<RtpCodecCapability> {
+        vec![
+            cap("video/VP8"),
+            cap("video/rtx"),
+            h264("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f"),
+            h264("level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f"),
+            h264("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"),
+            h264("level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f"),
+            h264("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f"),
+            cap("video/AV1"),
+            cap("video/red"),
+        ]
+    }
+
+    #[test]
+    fn constrained_baseline_comes_first_so_videotoolbox_can_encode() {
+        let sorted = sort_codecs(
+            windows_caps(),
+            &codec_order(ShareCodec::Auto, &info(&["H264"])),
+        );
+        assert_eq!(
+            sorted[0].sdp_fmtp_line.as_deref(),
+            Some("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f")
+        );
+        assert_eq!(
+            sorted[1].sdp_fmtp_line.as_deref(),
+            Some("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f")
+        );
+    }
+
+    #[test]
+    fn chosen_codec_is_the_only_one_in_the_answer() {
+        let offered: Vec<String> = ["VP8", "H264", "AV1", "RTX"].map(String::from).to_vec();
+        let names = |v: Vec<RtpCodecCapability>| -> Vec<String> {
+            let mut n: Vec<String> = v.iter().map(cap_name).collect();
+            n.dedup();
+            n
+        };
+        let i = info(&["VP8", "H264"]);
+        // 제안한 쪽이 VP8을 골랐으면 응답에는 VP8만
+        assert_eq!(
+            names(screen_codecs(
+                windows_caps(),
+                ShareCodec::Auto,
+                &i,
+                Some((Some("VP8"), &offered))
+            )),
+            ["VP8", "RTX", "RED"]
+        );
+        // 응답하는 내가 골랐으면 내 것
+        assert_eq!(
+            names(screen_codecs(
+                windows_caps(),
+                ShareCodec::Vp8,
+                &i,
+                Some((None, &offered))
+            )),
+            ["VP8", "RTX", "RED"]
+        );
+        // 둘 다 다르게 골랐으면 내 것
+        assert_eq!(
+            names(screen_codecs(
+                windows_caps(),
+                ShareCodec::Av1,
+                &i,
+                Some((Some("VP8"), &offered))
+            )),
+            ["AV1", "RTX", "RED"]
+        );
+        // 아무도 안 골랐으면 평소 순서 (H.264 먼저)
+        assert_eq!(
+            names(screen_codecs(
+                windows_caps(),
+                ShareCodec::Auto,
+                &i,
+                Some((None, &offered))
+            ))[0],
+            "H264"
+        );
+        // 제안에 없는 코덱을 골랐으면 평소 순서
+        assert_eq!(
+            names(screen_codecs(
+                windows_caps(),
+                ShareCodec::Vp9,
+                &i,
+                Some((None, &offered))
+            ))[0],
+            "H264"
+        );
+    }
+
+    #[test]
+    fn sdp_video_codec_names() {
+        let sdp = "v=0\r\nm=audio 9 UDP 111\r\na=rtpmap:111 opus/48000/2\r\nm=video 9 UDP 96 97 98\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:97 rtx/90000\r\na=rtpmap:98 H264/90000\r\n";
+        assert_eq!(sdp_video_codecs(sdp), ["VP8", "RTX", "H264"]);
+    }
+
+    #[test]
+    fn chosen_codec_moves_to_front_of_video_line() {
+        let sdp = "v=0\r\nm=audio 9 UDP 111 63\r\na=rtpmap:111 opus/48000/2\r\nm=video 9 UDP/TLS/RTP/SAVPF 96 97 98 99\r\na=rtpmap:96 H264/90000\r\na=rtpmap:97 rtx/90000\r\na=rtpmap:98 VP8/90000\r\na=rtpmap:99 rtx/90000\r\n";
+        let moved = move_video_codec_first(sdp, "VP8");
+        assert!(
+            moved.contains("m=video 9 UDP/TLS/RTP/SAVPF 98 96 97 99\r\n"),
+            "{moved}"
+        );
+        assert!(moved.contains("m=audio 9 UDP 111 63\r\n"));
+        assert_eq!(moved.len(), sdp.len());
+        // 없는 코덱이면 그대로
+        assert_eq!(move_video_codec_first(sdp, "AV1"), sdp);
     }
 
     #[test]
