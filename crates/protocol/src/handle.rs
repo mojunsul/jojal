@@ -278,10 +278,10 @@ mod tests {
 
     #[test]
     fn tag_is_text_in_json_and_logs() {
-        let tag: Tag = "7K3M9Q".parse().unwrap();
-        assert_eq!(serde_json::to_string(&tag).unwrap(), "\"7K3M9Q\"");
-        assert_eq!(serde_json::from_str::<Tag>("\"7k3m9q\"").unwrap(), tag);
-        assert!(serde_json::from_str::<Tag>("\"7K3M9\"").is_err());
-        assert_eq!(format!("{tag:?}"), "Tag(7K3M9Q)");
+        let tag: Tag = "7K3M9QXT4B".parse().unwrap();
+        assert_eq!(serde_json::to_string(&tag).unwrap(), "\"7K3M9QXT4B\"");
+        assert_eq!(serde_json::from_str::<Tag>("\"7k3m9qxt4b\"").unwrap(), tag);
+        assert!(serde_json::from_str::<Tag>("\"7K3M9QXT4\"").is_err());
+        assert_eq!(format!("{tag:?}"), "Tag(7K3M9QXT4B)");
     }
 }
