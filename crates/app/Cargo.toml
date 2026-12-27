@@ -38,7 +38,7 @@ slint = { version = "1.19", default-features = false, features = [
 
 # 터미널에서 켰을 때 그 터미널에 결과를 출력하는 데만 쓴다.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [build-dependencies]
 slint-build = "1.19"

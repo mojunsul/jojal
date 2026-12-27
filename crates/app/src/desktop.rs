@@ -227,13 +227,13 @@ fn spawn(cmd: &mut Command) -> io::Result<()> {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub fn attach_terminal() {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
     use windows_sys::Win32::System::Console::{
         AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
     };
-    // SAFETY: 둘 다 포인터를 받지 않는 Win32 함수이고, 실패하면 값으로만 알려 준다.
+    // SAFETY: 모두 포인터를 받지 않는 Win32 함수이고, 핸들이 없거나 틀리면 값으로만 알려 준다.
     unsafe {
-        let out = GetStdHandle(STD_OUTPUT_HANDLE);
-        if out.is_null() || out as isize == -1 {
+        if GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_UNKNOWN {
             AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }

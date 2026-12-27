@@ -34,7 +34,8 @@ def windows_of(pid):
         if owner.value == pid and user32.IsWindowVisible(hwnd):
             text = ctypes.create_unicode_buffer(256)
             user32.GetWindowTextW(hwnd, text, 256)
-            found.append(text.value)
+            # 제목 없는 창은 winit이 이벤트를 받으려고 만드는, 화면에 안 보이는 창이다.
+            found.extend([text.value] if text.value else [])
         return True
 
     user32.EnumWindows(each, 0)
