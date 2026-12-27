@@ -402,7 +402,9 @@ async fn rough_candidates_are_probed() {
             .collect();
         if measured.len() == 2 {
             eprintln!("잰 업로드: {measured:?}");
-            assert!(measured.iter().all(|(_, bps)| *bps > MBPS), "{measured:?}");
+            // 처음 4분의 1을 뺀 1.5MB가 위의 30초 안에 왔으니, 아무리 느린 기기라도 이보다는 크다.
+            const LEAST: u64 = 2 * 1024 * 1024 * 3 / 4 * 8 / 30;
+            assert!(measured.iter().all(|(_, bps)| *bps > LEAST), "{measured:?}");
             break;
         }
         assert!(
