@@ -680,12 +680,16 @@ async fn encryption_is_attached_before_offer_and_answer_go_out() {
     b.friend_with("가", ka);
     a.e.friends.add("나", kb).unwrap();
     a.e.on_signaling(SignalingEvent::PeerJoined(kb)).await;
-    let count = |s: &Session| (s.sender_cryptors.len(), s.receiver_cryptors.len());
-    assert_eq!(count(a.s(&kb)), (2, 2), "제안하는 쪽: 소리와 화면");
+    // 소리와 화면 자리마다 하나씩
+    let all = |s: &Session| {
+        let n = s.pc.transceivers().len();
+        n >= 2 && s.sender_cryptors.len() == n && s.receiver_cryptors.len() == n
+    };
+    assert!(all(a.s(&kb)), "제안하는 쪽");
     b.take_from(&mut a).await;
-    assert_eq!(count(b.s(&ka)), (2, 2), "응답하는 쪽: 소리와 화면");
+    assert!(all(b.s(&ka)), "응답하는 쪽");
     a.take_from(&mut b).await;
-    assert_eq!(count(a.s(&kb)), (2, 2), "응답을 받고 또 붙이지 않는다");
+    assert!(all(a.s(&kb)), "응답을 받고 또 붙이지 않는다");
 }
 
 /// 엔진이 응답을 처리하다 늦어져 연결이 먼저 이어져도, 상대의 암호화된 화면이 디코더로 바로 들어가지
