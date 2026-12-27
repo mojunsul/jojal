@@ -636,3 +636,205 @@ fn print_event(ev: CallEvent) -> Option<Result<()>> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jojal_core::Identity;
+
+    fn parse(args: &str) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("jojal").chain(args.split_whitespace()))
+    }
+
+    fn call_args(rest: &str) -> CallArgs {
+        match parse(&format!("call --server ws://a --room r {rest}"))
+            .unwrap()
+            .command
+        {
+            Command::Call(a) => a,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn profile() -> (tempfile::TempDir, Profile) {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::at(dir.path().join("나"));
+        (dir, profile)
+    }
+
+    fn add(profile: &Profile, name: &str, id: &Identity) -> Result<()> {
+        friend(
+            profile,
+            FriendCommand::Add {
+                name: name.into(),
+                key: id.public_key().to_string(),
+            },
+        )
+    }
+
+    #[test]
+    fn command_line_is_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn tone_replaces_the_microphone() {
+        assert_eq!(call_args("").tone, None);
+        assert_eq!(call_args("--tone").tone, Some(440));
+        assert_eq!(call_args("--tone 880").tone, Some(880));
+        for bad in ["--tone 49", "--tone 4001", "--tone --mic 0"] {
+            assert!(
+                parse(&format!("call --server ws://a --room r {bad}")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn ice_servers_can_be_given_many_times() {
+        let a = call_args("--ice stun:a --ice turn:b --hide-ip --ice-username u");
+        assert_eq!(a.ice, ["stun:a", "turn:b"]);
+        assert!(a.hide_ip && !a.share);
+        assert_eq!((a.ice_username.as_str(), a.stats_every), ("u", 5));
+    }
+
+    #[test]
+    fn group_bench_takes_two_to_eight_people() {
+        assert!(parse("group-bench --peers 2").is_ok());
+        assert!(parse("group-bench --peers 8").is_ok());
+        assert!(parse("group-bench --peers 1").is_err());
+        assert!(parse("group-bench --peers 9").is_err());
+    }
+
+    #[tokio::test]
+    async fn home_folder_is_where_the_key_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("집");
+        let cli = Cli {
+            home: Some(home.clone()),
+            command: Command::Id,
+        };
+        run(cli).await.unwrap();
+        let (_, created) = Profile::at(home).load_or_create_identity().unwrap();
+        assert!(!created, "`jojal id`가 이미 만들었다");
+    }
+
+    #[test]
+    fn friends_can_be_added_blocked_and_removed() {
+        let (_dir, p) = profile();
+        let minsu = Identity::generate().unwrap();
+        let names = |p: &Profile| {
+            let f = p.load_friends().unwrap();
+            let name = |v: &[jojal_core::profile::Friend]| {
+                v.iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+            };
+            (name(&f.friends), name(&f.blocked))
+        };
+        let named = |name: &str| name.to_string();
+
+        add(&p, "민수", &minsu).unwrap();
+        assert_eq!(names(&p), (vec![named("민수")], vec![]));
+        friend(&p, FriendCommand::List).unwrap();
+        friend(
+            &p,
+            FriendCommand::Block {
+                name: named("민수"),
+            },
+        )
+        .unwrap();
+        assert_eq!(names(&p), (vec![], vec![named("민수")]));
+        friend(&p, FriendCommand::List).unwrap();
+        assert!(friend(
+            &p,
+            FriendCommand::Unblock {
+                name: named("영희")
+            }
+        )
+        .is_err());
+        friend(
+            &p,
+            FriendCommand::Unblock {
+                name: named("민수"),
+            },
+        )
+        .unwrap();
+        assert_eq!(names(&p), (vec![], vec![]));
+
+        add(&p, "민수", &minsu).unwrap();
+        assert!(friend(
+            &p,
+            FriendCommand::Remove {
+                name: named("영희")
+            }
+        )
+        .is_err());
+        friend(
+            &p,
+            FriendCommand::Remove {
+                name: named("민수"),
+            },
+        )
+        .unwrap();
+        assert_eq!(names(&p), (vec![], vec![]));
+    }
+
+    #[test]
+    fn wrong_keys_are_not_added() {
+        let (_dir, p) = profile();
+        let (me, _) = p.load_or_create_identity().unwrap();
+        assert!(add(&p, "나", &me).is_err());
+        let typo = FriendCommand::Add {
+            name: "민수".into(),
+            key: "짧은키".into(),
+        };
+        assert!(friend(&p, typo).is_err());
+        assert!(p.load_friends().unwrap().friends.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lost_key_is_blocked_with_its_certificate_file() {
+        let (dir, lost) = profile();
+        let file = dir.path().join("증명서.txt");
+        revoke_cert(&lost, Some(file.clone())).unwrap();
+        let (lost_id, _) = lost.load_or_create_identity().unwrap();
+
+        // 친구의 기기에서 적용하면 그 키가 차단된다. 파일 경로와 글자 둘 다 된다
+        let text = std::fs::read_to_string(&file).unwrap();
+        for (i, cert) in [file.to_str().unwrap(), text.trim()].iter().enumerate() {
+            let p = Profile::at(dir.path().join(format!("친구{i}")));
+            add(&p, "민수", &lost_id).unwrap();
+            revoke(&p, cert, None).await.unwrap();
+            let f = p.load_friends().unwrap();
+            assert!(f.friends.is_empty());
+            assert!(f.is_blocked(&lost_id.public_key()));
+        }
+
+        // 내 키의 증명서를 내 기기에서 읽어도 나를 차단하지 않는다
+        revoke(&lost, &text, None).await.unwrap();
+        assert!(lost.load_friends().unwrap().blocked.is_empty());
+        assert!(revoke(&lost, "아무 글자", None).await.is_err());
+        assert!(revoke_cert(&lost, Some(dir.path().into())).is_err());
+    }
+
+    #[tokio::test]
+    async fn calling_without_friends_says_so() {
+        let (_dir, p) = profile();
+        let e = call(&p, call_args("")).await.unwrap_err();
+        assert!(e.to_string().contains("friend add"), "{e}");
+    }
+
+    #[test]
+    fn only_a_stopped_call_ends_the_program() {
+        assert!(print_event(CallEvent::ServerLost).is_none());
+        assert!(print_event(CallEvent::ConnectionLost {
+            name: "가".into(),
+            reason: "끊김".into()
+        })
+        .is_none());
+        let end = print_event(CallEvent::Stopped {
+            reason: "꺼짐".into(),
+        });
+        assert!(end.unwrap().unwrap_err().to_string().contains("꺼짐"));
+    }
+}

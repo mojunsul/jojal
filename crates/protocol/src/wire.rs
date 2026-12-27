@@ -173,4 +173,122 @@ mod tests {
             .verify(&join_signing_bytes("n2", "방", &pk), &sig)
             .is_err());
     }
+
+    #[test]
+    fn online_signature_binds_nickname_and_nonce_and_is_not_a_join() {
+        let id = Identity::generate().unwrap();
+        let pk = id.public_key();
+        let sig = id.sign(&online_signing_bytes("n1", "가", &pk));
+        pk.verify(&online_signing_bytes("n1", "가", &pk), &sig)
+            .unwrap();
+        for other in [
+            online_signing_bytes("n1", "나", &pk),
+            online_signing_bytes("n2", "가", &pk),
+            // 로비용 서명으로 이름이 같은 방에 들어갈 수 없다
+            join_signing_bytes("n1", "가", &pk),
+        ] {
+            assert!(pk.verify(&other, &sig).is_err());
+        }
+    }
+
+    #[test]
+    fn signed_fields_cannot_slide_into_each_other() {
+        let pk = Identity::generate().unwrap().public_key();
+        assert_ne!(
+            join_signing_bytes("ab", "c", &pk),
+            join_signing_bytes("a", "bc", &pk)
+        );
+        assert_ne!(
+            online_signing_bytes("ab", "c", &pk),
+            online_signing_bytes("a", "bc", &pk)
+        );
+    }
+
+    #[test]
+    fn messages_keep_their_json_type_names() {
+        let id = Identity::generate().unwrap();
+        let key = id.public_key();
+        let envelope = Envelope {
+            payload: "p".into(),
+            signature: "s".into(),
+        };
+        let tag: Tag = "7K3M9Q".parse().unwrap();
+        let kind = |v: serde_json::Value| v["type"].as_str().unwrap().to_owned();
+        let client = [
+            (
+                ClientMessage::Relay {
+                    to: key,
+                    envelope: envelope.clone(),
+                },
+                "relay",
+            ),
+            (
+                ClientMessage::Online {
+                    protocol: 1,
+                    peer: key,
+                    nickname: "가".into(),
+                    signature: "s".into(),
+                },
+                "online",
+            ),
+            (
+                ClientMessage::Find {
+                    nickname: "가".into(),
+                    tag,
+                },
+                "find",
+            ),
+            (
+                ClientMessage::Revoke {
+                    revocation: Revocation::create(&id, 1),
+                },
+                "revoke",
+            ),
+        ];
+        for (msg, name) in client {
+            let v = serde_json::to_value(&msg).unwrap();
+            assert_eq!(kind(v.clone()), name);
+            assert_eq!(serde_json::from_value::<ClientMessage>(v).unwrap(), msg);
+        }
+        let server = [
+            (
+                ServerMessage::Challenge {
+                    protocol: 1,
+                    nonce: "n".into(),
+                },
+                "challenge",
+            ),
+            (
+                ServerMessage::Welcome {
+                    room: "방".into(),
+                    peers: vec![key],
+                },
+                "welcome",
+            ),
+            (ServerMessage::PeerJoined { peer: key }, "peer_joined"),
+            (ServerMessage::PeerLeft { peer: key }, "peer_left"),
+            (
+                ServerMessage::Relay {
+                    from: key,
+                    envelope,
+                },
+                "relay",
+            ),
+            (ServerMessage::Online { server: "s".into() }, "online"),
+            (
+                ServerMessage::Found {
+                    nickname: "가".into(),
+                    tag,
+                    keys: vec![key],
+                },
+                "found",
+            ),
+            (ServerMessage::Revoked { key }, "revoked"),
+        ];
+        for (msg, name) in server {
+            let v = serde_json::to_value(&msg).unwrap();
+            assert_eq!(kind(v.clone()), name);
+            assert_eq!(serde_json::from_value::<ServerMessage>(v).unwrap(), msg);
+        }
+    }
 }

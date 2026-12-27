@@ -193,4 +193,69 @@ mod tests {
         let dbg = format!("{id:?}");
         assert!(!dbg.contains(&id.to_secret_string()));
     }
+
+    #[test]
+    fn malformed_keys_and_signatures_are_told_apart() {
+        let id = Identity::generate().unwrap();
+        let key = id.public_key();
+        // 글자가 base64가 아니거나 길이가 다르면 형식 오류, 형식은 맞는데 틀리면 서명 오류
+        for bad in ["", "!!!", "AAAA"] {
+            assert!(matches!(
+                key.verify(b"m", bad),
+                Err(IdentityError::BadSignature)
+            ));
+            assert!(matches!(
+                bad.parse::<PublicKey>(),
+                Err(IdentityError::BadPublicKey)
+            ));
+            assert!(matches!(
+                Identity::from_secret_string(bad),
+                Err(IdentityError::BadSecretKey)
+            ));
+        }
+        assert!(matches!(
+            key.verify(b"m", &id.sign(b"other")),
+            Err(IdentityError::InvalidSignature)
+        ));
+        // 32바이트여도 곡선 위의 점이 아니면 공개키가 아니다
+        let mut not_a_point = [0u8; 32];
+        not_a_point[0] = 2;
+        assert!(PublicKey::from_bytes(not_a_point).is_err());
+        assert_eq!(PublicKey::from_bytes(*key.as_bytes()).unwrap(), key);
+    }
+
+    #[test]
+    fn keys_are_read_with_spaces_around() {
+        let id = Identity::generate().unwrap();
+        let pasted = format!(" {}\n", id.public_key());
+        assert_eq!(pasted.parse::<PublicKey>().unwrap(), id.public_key());
+        let saved = format!("{}\n", id.to_secret_string());
+        let again = Identity::from_secret_string(&saved).unwrap();
+        assert_eq!(again.public_key(), id.public_key());
+    }
+
+    #[test]
+    fn public_key_is_text_in_json_and_shortened_in_logs() {
+        let key = Identity::generate().unwrap().public_key();
+        let text = key.to_string();
+        assert_eq!(serde_json::to_string(&key).unwrap(), format!("\"{text}\""));
+        let back: PublicKey = serde_json::from_str(&format!("\"{text}\"")).unwrap();
+        assert_eq!(back, key);
+        assert!(serde_json::from_str::<PublicKey>("\"짧음\"").is_err());
+        assert_eq!(key.short(), text[..8]);
+        assert_eq!(format!("{key:?}"), format!("PublicKey({})", &text[..8]));
+    }
+
+    #[test]
+    fn debug_still_shows_which_identity() {
+        let id = Identity::generate().unwrap();
+        assert!(format!("{id:?}").contains(&id.public_key().short()));
+    }
+
+    #[test]
+    fn random_bytes_are_not_constant() {
+        let (a, b) = (random_bytes::<32>().unwrap(), random_bytes::<32>().unwrap());
+        assert_ne!(a, b);
+        assert_ne!(a, [a[0]; 32]);
+    }
 }

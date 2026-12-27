@@ -291,4 +291,63 @@ mod tests {
         fresh.session = "s2".into();
         guard.check(&fresh, 0).unwrap();
     }
+
+    #[test]
+    fn clocks_may_differ_by_ten_minutes_either_way() {
+        const TEN_MINUTES: u64 = 600_000;
+        let a = Identity::generate().unwrap();
+        let b = Identity::generate().unwrap();
+        let sent = 10 * TEN_MINUTES;
+        let check =
+            |now| ReplayGuard::new(b.public_key(), "방").check(&signal(&a, &b, 1, sent), now);
+        check(sent + TEN_MINUTES).unwrap();
+        check(sent - TEN_MINUTES).unwrap();
+        for now in [sent + TEN_MINUTES + 1, sent - TEN_MINUTES - 1] {
+            assert!(matches!(check(now), Err(EnvelopeError::ClockSkew)));
+        }
+    }
+
+    #[test]
+    fn payload_that_is_not_a_signal_is_rejected() {
+        let id = Identity::generate().unwrap();
+        let env = Envelope {
+            payload: "{}".into(),
+            signature: id.sign(&signed_bytes("{}")),
+        };
+        assert!(matches!(env.open(), Err(EnvelopeError::BadPayload(_))));
+    }
+
+    #[test]
+    fn signals_keep_their_json_names() {
+        // 다른 판의 앱과도 말이 통해야 하므로 이름을 고정해 둔다.
+        let json = |b: SignalBody| serde_json::to_value(b).unwrap();
+        assert_eq!(
+            json(SignalBody::Offer {
+                sdp: "s".into(),
+                prefer: Some("VP8".into())
+            }),
+            serde_json::json!({"kind": "offer", "sdp": "s", "prefer": "VP8"})
+        );
+        assert_eq!(
+            json(SignalBody::Answer { sdp: "s".into() }),
+            serde_json::json!({"kind": "answer", "sdp": "s"})
+        );
+        assert_eq!(
+            json(SignalBody::Candidate {
+                mid: "0".into(),
+                mline_index: 1,
+                candidate: "c".into()
+            }),
+            serde_json::json!({"kind": "candidate", "mid": "0", "mline_index": 1, "candidate": "c"})
+        );
+        assert_eq!(json(SignalBody::Bye), serde_json::json!({"kind": "bye"}));
+        // 코덱을 고르지 않는 옛 판의 제안도 읽는다
+        assert_eq!(
+            serde_json::from_str::<SignalBody>(r#"{"kind":"offer","sdp":"s"}"#).unwrap(),
+            SignalBody::Offer {
+                sdp: "s".into(),
+                prefer: None
+            }
+        );
+    }
 }
