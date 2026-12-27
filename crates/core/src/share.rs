@@ -60,6 +60,12 @@ pub(crate) enum ControlMessage {
     /// 포워더가 공유하는 사람에게: 이 계획대로 넘기기 시작했다. `refused`는 넘기지 못하는 시청자
     /// (코덱이 다르거나 내가 다른 화면을 넘기는 중) — 공유하는 사람이 계속 직접 보낸다.
     Forwarding { epoch: u64, refused: Vec<String> },
+    /// 공유하는 사람이 포워더 후보에게: 업로드를 재 보자 (재기 채널로 보내 달라)
+    ProbeRequest,
+    /// 후보가 공유하는 사람에게: 재기 채널로 이만큼 보낸다
+    ProbeStart { bytes: u64 },
+    /// 공유하는 사람이 후보에게: 받은 속도 (bps)
+    ProbeResult { bps: u64 },
 }
 
 impl ControlMessage {
