@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
-[ "$1" = old ] && export JOJAL_PROBE_OLD=1
-exe=$(find target -type f -name 'screen_share-*.exe' | head -1); echo "$exe"
-export exe order=$1
-export RUST_LOG=warn,libwebrtc=info
-one() { # i ms
-  o=out-$1.txt
-  JOJAL_PROBE_PAUSE_MS=$2 "$exe" --exact share_started_before_connecting_is_announced --nocapture > $o 2>&1
-  r=$(grep -aq 'test result: ok' $o && echo ok || echo FAIL)
-  dec=$(grep -acE 'error while decoding MB|top block unavailable|corrupt' $o)
-  got=$(grep -ao 'PROBE got=[0-9]*' $o | grep -o '[0-9]*$')
-  echo "$order/$2 #$1 $r dec_err=$dec got=$got"
-  if [ "$r" = FAIL ] || [ "${got:-0}" -lt 15 ]; then
-    { echo "---- LOG $1"; grep -aiE 'key ?frame|decod|h264|FIR|PLI|panicked|프레임|PROBE|frame_cryptor|transformer' $o | cut -c1-260 | head -80; echo "---- END $1"; }
-  fi
-}
-export -f one
-# 3개씩 함께. 멈춤 0~30ms (첫 화면 한 장쯤이 풀기 전에 들어가는 폭)
-for i in $(seq 180); do echo "$i $(( (i % 7) * 5 ))"; done | xargs -P3 -L1 bash -c 'one $0 $1'
+f=crates/core/src/call.rs
+t() { cargo test -p jojal-core --lib -- --test-threads=1 keys_change encryption_is_attached pictures_wait 2>&1 | grep -aE '^test call.*(ok|FAILED)|panicked|test result|^error'; }
+git fetch -q --depth=1 origin fix/encrypt-before-connecting; git checkout -q FETCH_HEAD -- crates/core
+echo "MUT 0: 그대로"; t
+cp $f /tmp/call.rs
+m() { echo "MUT $1"; cp /tmp/call.rs $f; python3 - "$2" "$3" <<'P'
+import sys
+p='crates/core/src/call.rs'; s=open(p).read(); a,b=sys.argv[1:]
+assert s.count(a)==1,(s.count(a),a); open(p,'w').write(s.replace(a,b))
+P
+t; }
+m "1: 제안만 하고 끝나도 키를 바꿈" "s.connected || s.remote_session.is_some()" "s.connected || !s.sender_cryptors.is_empty()"
+m "2: 응답까지 받았어도 키를 안 바꿈" "s.connected || s.remote_session.is_some()" "s.connected"
+m "3: 제안 전에 붙이지 않음" "        self.attach_cryptors(&peer);
+        self.signaling" "        self.signaling"
+m "4: 응답하는 쪽이 붙이지 않음" "                self.attach_cryptors(&from);
+" ""
 exit 0
