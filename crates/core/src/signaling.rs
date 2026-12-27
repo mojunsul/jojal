@@ -17,9 +17,11 @@ use jojal_protocol::{
     is_valid_room_name, Envelope, Identity, PublicKey, Revocation, SignalBody, SignedSignal,
     MAX_MESSAGE_BYTES, PROTOCOL_VERSION,
 };
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// 서버에서 온 일.
 #[derive(Debug, Clone)]
@@ -64,16 +66,17 @@ pub struct Joined {
     pub events: mpsc::UnboundedReceiver<SignalingEvent>,
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
-/// 잃어버린 기기의 키 폐기 증명서를 시그널링 서버에 올린다.
-/// 서버는 그 키로 방에 들어오지 못하게 하고, 이미 방에 있으면 내보낸다.
-pub async fn submit_revocation(url: &str, revocation: &Revocation) -> Result<()> {
+pub(crate) type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// 서버에 접속해 challenge의 nonce까지 받는다.
+pub(crate) async fn open(url: &str) -> Result<(Ws, String)> {
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE_BYTES))
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
@@ -85,9 +88,20 @@ pub async fn submit_revocation(url: &str, revocation: &Revocation) -> Result<()>
     .map_err(|_| anyhow!("시그널링 서버 접속 시간 초과: {url}"))?
     .with_context(|| format!("시그널링 서버에 접속할 수 없음: {url}"))?;
     match recv(&mut ws).await? {
-        ServerMessage::Challenge { .. } => {}
+        ServerMessage::Challenge { protocol, nonce } => {
+            if protocol != PROTOCOL_VERSION {
+                bail!("서버 프로토콜 {protocol}, 이 프로그램은 {PROTOCOL_VERSION}. 둘 중 하나를 업데이트해야 함");
+            }
+            Ok((ws, nonce))
+        }
         other => bail!("서버 응답이 예상과 다름: {other:?}"),
     }
+}
+
+/// 잃어버린 기기의 키 폐기 증명서를 시그널링 서버에 올린다.
+/// 서버는 그 키로 방에 들어오지 못하게 하고, 이미 방에 있으면 내보낸다.
+pub async fn submit_revocation(url: &str, revocation: &Revocation) -> Result<()> {
+    let (mut ws, _) = open(url).await?;
     let msg = ClientMessage::Revoke {
         revocation: revocation.clone(),
     };
@@ -111,27 +125,8 @@ impl SignalingClient {
         if !is_valid_room_name(room) {
             bail!("방 이름은 글자, 숫자, -, _ 로 1~64자여야 함");
         }
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_MESSAGE_BYTES))
-            .max_frame_size(Some(MAX_MESSAGE_BYTES));
-        let (mut ws, _) = tokio::time::timeout(
-            Duration::from_secs(10),
-            tokio_tungstenite::connect_async_with_config(url, Some(config), true),
-        )
-        .await
-        .map_err(|_| anyhow!("시그널링 서버 접속 시간 초과: {url}"))?
-        .with_context(|| format!("시그널링 서버에 접속할 수 없음: {url}"))?;
-
         // 1. challenge → join
-        let nonce = match recv(&mut ws).await? {
-            ServerMessage::Challenge { protocol, nonce } => {
-                if protocol != PROTOCOL_VERSION {
-                    bail!("서버 프로토콜 {protocol}, 이 프로그램은 {PROTOCOL_VERSION}. 둘 중 하나를 업데이트해야 함");
-                }
-                nonce
-            }
-            other => bail!("서버 응답이 예상과 다름: {other:?}"),
-        };
+        let (mut ws, nonce) = open(url).await?;
         let me = identity.public_key();
         let join = ClientMessage::Join {
             protocol: PROTOCOL_VERSION,
@@ -153,7 +148,7 @@ impl SignalingClient {
         };
 
         // 3. 이후는 별도 태스크가 맡는다.
-        let session = base64_session()?;
+        let session = random_hex()?;
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientMessage>();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel::<SignalingEvent>();
         let mut guard = ReplayGuard::new(me, room);
@@ -211,6 +206,8 @@ impl SignalingClient {
                             }
                             ServerMessage::Challenge { .. }
                             | ServerMessage::Welcome { .. }
+                            | ServerMessage::Online { .. }
+                            | ServerMessage::Found { .. }
                             | ServerMessage::Revoked { .. } => continue,
                         };
                         if ev_tx.send(event).is_err() {
@@ -269,11 +266,11 @@ impl SignalingClient {
 }
 
 /// 보내는 속도: 서버 기본 제한(초당 20개, 한 번에 100개)보다 조금 낮게 잡는다.
-const SEND_RATE: f64 = 16.0;
-const SEND_BURST: f64 = 80.0;
+pub(crate) const SEND_RATE: f64 = 16.0;
+pub(crate) const SEND_BURST: f64 = 80.0;
 
 /// 토큰 통 방식으로 보내는 속도를 맞춘다.
-struct Pacer {
+pub(crate) struct Pacer {
     tokens: f64,
     rate: f64,
     burst: f64,
@@ -281,7 +278,7 @@ struct Pacer {
 }
 
 impl Pacer {
-    fn new(rate: f64, burst: f64) -> Self {
+    pub(crate) fn new(rate: f64, burst: f64) -> Self {
         Self {
             tokens: burst,
             rate,
@@ -297,7 +294,7 @@ impl Pacer {
     }
 
     /// 지금 하나를 보내려면 얼마나 기다려야 하는지 (0이면 바로 보내도 됨).
-    fn wait(&mut self, now: Instant) -> Duration {
+    pub(crate) fn wait(&mut self, now: Instant) -> Duration {
         self.refill(now);
         if self.tokens >= 1.0 {
             Duration::ZERO
@@ -306,18 +303,18 @@ impl Pacer {
         }
     }
 
-    fn take(&mut self, now: Instant) {
+    pub(crate) fn take(&mut self, now: Instant) {
         self.refill(now);
         self.tokens -= 1.0;
     }
 }
 
-fn base64_session() -> Result<String> {
+pub(crate) fn random_hex() -> Result<String> {
     let bytes = random_bytes::<12>()?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-async fn recv<S>(ws: &mut S) -> Result<ServerMessage>
+pub(crate) async fn recv<S>(ws: &mut S) -> Result<ServerMessage>
 where
     S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {

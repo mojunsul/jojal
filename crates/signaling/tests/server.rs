@@ -3,11 +3,15 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use jojal_protocol::wire::{join_signing_bytes, ClientMessage, ErrorCode, ServerMessage};
-use jojal_protocol::{
-    Envelope, Identity, SignalBody, SignedSignal, MAX_ROOM_PEERS, PROTOCOL_VERSION,
+use jojal_protocol::discovery::{Answer, QUERY};
+use jojal_protocol::wire::{
+    join_signing_bytes, online_signing_bytes, ClientMessage, ErrorCode, ServerMessage,
 };
-use jojal_signaling::{serve, ServerConfig};
+use jojal_protocol::{
+    Envelope, Identity, LobbyBody, LobbySignal, SignalBody, SignedSignal, Tag, MAX_ROOM_PEERS,
+    PROTOCOL_VERSION,
+};
+use jojal_signaling::{answer_discovery, serve, ServerConfig};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -339,4 +343,218 @@ async fn revoked_key_is_kicked_and_kept_out() {
     let (_, ok) = join(&url2, &friend, "방").await;
     assert!(matches!(ok, ServerMessage::Welcome { .. }));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn go_online(url: &str, id: &Identity, nickname: &str) -> (Ws, ServerMessage) {
+    let (mut ws, nonce) = open(url).await;
+    let peer = id.public_key();
+    send(
+        &mut ws,
+        &ClientMessage::Online {
+            protocol: PROTOCOL_VERSION,
+            peer,
+            nickname: nickname.into(),
+            signature: id.sign(&online_signing_bytes(&nonce, nickname, &peer)),
+        },
+    )
+    .await;
+    let reply = recv(&mut ws).await;
+    (ws, reply)
+}
+
+fn lobby_envelope(from: &Identity, to: &Identity) -> Envelope {
+    LobbySignal {
+        from: from.public_key(),
+        to: to.public_key(),
+        session: "s".into(),
+        seq: 1,
+        sent_at_ms: 0,
+        body: LobbyBody::FriendRequest {
+            nickname: "가".into(),
+        },
+    }
+    .seal(from)
+}
+
+#[tokio::test]
+async fn find_by_handle_and_relay_in_lobby() {
+    let url = start().await;
+    let a = Identity::generate().unwrap();
+    let b = Identity::generate().unwrap();
+    let (mut wa, hello) = go_online(&url, &a, "가").await;
+    assert!(matches!(hello, ServerMessage::Online { .. }));
+    let (mut wb, hello_b) = go_online(&url, &b, "Mac").await;
+    assert_eq!(hello, hello_b, "같은 서버는 같은 값을 알려 준다");
+
+    let tag = Tag::of(&b.public_key());
+    let find = |nickname: &str| ClientMessage::Find {
+        nickname: nickname.into(),
+        tag,
+    };
+    // 대소문자는 가리지 않고, 닉네임이 다르면 못 찾는다.
+    for (nickname, found) in [("mac", vec![b.public_key()]), ("Mac2", vec![])] {
+        send(&mut wa, &find(nickname)).await;
+        let ServerMessage::Found { keys, .. } = recv(&mut wa).await else {
+            panic!("찾은 결과가 와야 함")
+        };
+        assert_eq!(keys, found, "{nickname}");
+    }
+
+    let envelope = lobby_envelope(&a, &b);
+    send(
+        &mut wa,
+        &ClientMessage::Relay {
+            to: b.public_key(),
+            envelope: envelope.clone(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv(&mut wb).await,
+        ServerMessage::Relay {
+            from: a.public_key(),
+            envelope: envelope.clone()
+        }
+    );
+
+    // 상대가 없어도 "없음"이라고 알려 주지 않는다: 다음에 오는 것은 뒤에 한 찾기의 답이다.
+    drop(wb);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(
+        &mut wa,
+        &ClientMessage::Relay {
+            to: b.public_key(),
+            envelope,
+        },
+    )
+    .await;
+    send(&mut wa, &find("mac")).await;
+    assert_eq!(
+        recv(&mut wa).await,
+        ServerMessage::Found {
+            nickname: "mac".into(),
+            tag,
+            keys: vec![]
+        }
+    );
+}
+
+#[tokio::test]
+async fn lobby_rejects_forged_signature_and_revoked_key() {
+    let url = start().await;
+    let a = Identity::generate().unwrap();
+    let mallory = Identity::generate().unwrap();
+    // a의 공개키로 들어가려는 다른 사람
+    let (mut ws, nonce) = open(&url).await;
+    let peer = a.public_key();
+    send(
+        &mut ws,
+        &ClientMessage::Online {
+            protocol: PROTOCOL_VERSION,
+            peer,
+            nickname: "가".into(),
+            signature: mallory.sign(&online_signing_bytes(&nonce, "가", &peer)),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv(&mut ws).await,
+        ServerMessage::Error {
+            code: ErrorCode::BadSignature,
+            ..
+        }
+    ));
+
+    // 로비에 있는 동안 키가 폐기되면 내보내지고 다시 들어오지 못한다.
+    let (mut wa, _) = go_online(&url, &a, "가").await;
+    let (mut other, _) = open(&url).await;
+    send(
+        &mut other,
+        &ClientMessage::Revoke {
+            revocation: jojal_protocol::Revocation::create(&a, 1),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv(&mut other).await,
+        ServerMessage::Revoked { .. }
+    ));
+    assert!(matches!(
+        recv(&mut wa).await,
+        ServerMessage::Error {
+            code: ErrorCode::Revoked,
+            ..
+        }
+    ));
+    let (_, reply) = go_online(&url, &a, "가").await;
+    assert!(matches!(
+        reply,
+        ServerMessage::Error {
+            code: ErrorCode::Revoked,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn finding_is_rate_limited() {
+    let url = start().await;
+    let a = Identity::generate().unwrap();
+    let (mut wa, _) = go_online(&url, &a, "가").await;
+    let mut limited = false;
+    for _ in 0..15 {
+        send(
+            &mut wa,
+            &ClientMessage::Find {
+                nickname: "나".into(),
+                tag: "000000".parse().unwrap(),
+            },
+        )
+        .await;
+        limited |= matches!(
+            recv(&mut wa).await,
+            ServerMessage::Error {
+                code: ErrorCode::RateLimited,
+                ..
+            }
+        );
+    }
+    assert!(limited);
+}
+
+#[tokio::test]
+async fn same_key_can_reconnect_to_lobby() {
+    let url = start().await;
+    let a = Identity::generate().unwrap();
+    let b = Identity::generate().unwrap();
+    let (mut wa, _) = go_online(&url, &a, "가").await;
+    // 네트워크가 끊겼다 다시 붙은 것처럼 옛 접속이 남아 있어도 새 접속이 받는다.
+    let (_old, _) = go_online(&url, &b, "나").await;
+    let (mut new, hello) = go_online(&url, &b, "나").await;
+    assert!(matches!(hello, ServerMessage::Online { .. }));
+    send(
+        &mut wa,
+        &ClientMessage::Relay {
+            to: b.public_key(),
+            envelope: lobby_envelope(&a, &b),
+        },
+    )
+    .await;
+    assert!(matches!(recv(&mut new).await, ServerMessage::Relay { .. }));
+}
+
+#[tokio::test]
+async fn discovery_answers_only_its_own_query() {
+    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    tokio::spawn(answer_discovery(server, 4321, "id".into()));
+    let me = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    me.send_to(b"other program", addr).await.unwrap();
+    me.send_to(QUERY, addr).await.unwrap();
+    let mut buf = [0u8; 256];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), me.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(Answer::from_bytes(&buf[..n]), Some(Answer::new(4321, "id")));
 }

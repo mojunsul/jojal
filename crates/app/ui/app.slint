@@ -24,7 +24,26 @@ export struct PeerItem {
 
 export struct FriendItem {
     name: string,
-    short-key: string,
+    // "#7K3M9Q"
+    tag: string,
+    // 옆에 보일 단추: "call"(통화) "invite"(지금 통화로 초대) "ringing"(부르는 중)
+    // "in-call"(통화 중) "offline"(앱이 꺼져 있음)
+    action: string,
+}
+
+// 보낸 친구 요청
+export struct SentItem {
+    handle: string,
+    text: string,
+}
+
+// 답을 기다리는 알림: 걸려 온 전화, 친구 요청, 소개
+export struct NoticeItem {
+    // "call" "request" "introduction"
+    kind: string,
+    id: string,
+    title: string,
+    detail: string,
 }
 
 global Palette {
@@ -44,6 +63,19 @@ component SectionTitle inherits Text {
     color: Palette.muted-text;
     font-size: 12px;
     font-weight: 600;
+}
+
+// 지우기, 거두기에 쓰는 작은 ×
+component CloseMark inherits TouchArea {
+    width: 24px;
+    mouse-cursor: pointer;
+    Text {
+        text: "×";
+        color: parent.has-hover ? Palette.danger : Palette.muted-text;
+        font-size: 18px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
 }
 
 component Card inherits Rectangle {
@@ -150,6 +182,56 @@ component EmptyStage inherits Rectangle {
     }
 }
 
+// 알림 한 줄. 무대 위쪽에 쌓인다.
+component NoticeCard inherits Rectangle {
+    in property <NoticeItem> item;
+    callback yes();
+    callback no();
+    callback block();
+    height: 64px;
+    background: root.item.kind == "call" ? #20452f : Palette.panel-2;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: root.item.kind == "call" ? Palette.good : Palette.line;
+    drop-shadow-blur: 12px;
+    drop-shadow-color: #00000080;
+    HorizontalLayout {
+        padding: 12px;
+        padding-left: 16px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            horizontal-stretch: 1;
+            Text {
+                text: root.item.title;
+                color: Palette.text;
+                font-weight: 700;
+                overflow: elide;
+            }
+            if root.item.detail != "": Text {
+                text: root.item.detail;
+                color: Palette.muted-text;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+        Button {
+            text: root.item.kind == "call" ? "받기" : root.item.kind == "request" ? "수락" : "친구 추가";
+            primary: true;
+            clicked => { root.yes(); }
+        }
+        Button {
+            text: root.item.kind == "introduction" ? "무시" : "거절";
+            clicked => { root.no(); }
+        }
+        if root.item.kind == "request": Button {
+            text: "차단";
+            clicked => { root.block(); }
+        }
+    }
+}
+
 export component AppWindow inherits Window {
     title: root.person-label == "" ? "Jojal" : "Jojal (" + root.person-label + ")";
     icon: @image-url("../assets/icon.png");
@@ -162,8 +244,25 @@ export component AppWindow inherits Window {
 
     // ── 내 정보와 친구 ──
     in property <string> my-key;
+    // "동균#7K3M9Q"
+    in property <string> my-handle;
+    in-out property <string> my-nickname;
+    in-out property <string> nickname-edit;
+    // 본인이 닉네임을 정했는지. 아니면 정해 달라고 안내한다.
+    in-out property <bool> nickname-chosen: true;
     in property <[FriendItem]> friends;
-    in property <string> friend-error;
+    in property <[SentItem]> sent;
+    in property <[NoticeItem]> notices;
+    in-out property <string> friend-error;
+
+    // ── 설정 ──
+    in-out property <bool> show-settings;
+    in-out property <string> saved-server;
+    in-out property <string> server-edit;
+    in property <string> server-status: "서버를 찾는 중이에요";
+    in-out property <bool> lan: true;
+    in property <[string]> blocked;
+    in-out property <string> settings-error;
 
     // ── 연결 설정 ──
     in-out property <string> server-url;
@@ -177,7 +276,7 @@ export component AppWindow inherits Window {
     // ── 통화 상태 ──
     // "idle"(통화 전), "starting"(서버 접속 중), "in-call"(방 안)
     in property <string> call-phase: "idle";
-    in property <string> status-text: "친구와 같은 서버 주소, 같은 방 이름으로 통화를 시작하세요";
+    in property <string> status-text: "친구 옆의 통화를 누르면 전화가 가요";
     // 통화 중인 친구들 (그룹 통화면 여러 명)
     in property <[PeerItem]> peers;
     in property <string> idle-text: "통화 전";
@@ -219,9 +318,21 @@ export component AppWindow inherits Window {
 
     callback open-logs();
     callback open-test-person();
-    callback copy-key();
-    callback add-friend(string, string);
+    callback set-nickname(string);
+    // 닉네임#태그로 친구 요청
+    callback add-friend(string);
+    // 이름과 공개키로 바로 추가 (직접 연결)
+    callback add-friend-key(string, string);
+    callback cancel-request(string);
     callback remove-friend(string);
+    callback call-friend(string);
+    callback answer-call(string, bool);
+    callback answer-request(string, bool);
+    callback block-request(string);
+    callback answer-introduction(string, bool);
+    callback unblock(string);
+    callback save-server(string);
+    callback set-lan(bool);
     callback start-call();
     callback hang-up();
     callback set-muted(bool);
@@ -322,81 +433,52 @@ export component AppWindow inherits Window {
                     color: Palette.text;
                 }
 
-                SectionTitle { text: "내 공개키"; }
+                SectionTitle { text: root.nickname-chosen ? "내 닉네임" : "닉네임을 정해 주세요"; }
                 HorizontalLayout {
                     spacing: 6px;
-                    key-edit := LineEdit {
-                        text: root.my-key;
+                    LineEdit {
+                        placeholder-text: "닉네임";
+                        text <=> root.nickname-edit;
+                        accepted(t) => { root.set-nickname(t); }
+                    }
+                    Button {
+                        text: "정하기";
+                        primary: !root.nickname-chosen;
+                        enabled: root.nickname-edit != "" && (!root.nickname-chosen || root.nickname-edit != root.my-nickname);
+                        clicked => { root.set-nickname(root.nickname-edit); }
+                    }
+                }
+                if root.nickname-chosen: HorizontalLayout {
+                    spacing: 6px;
+                    handle-edit := LineEdit {
+                        text: root.my-handle;
                         read-only: true;
-                        font-size: 12px;
                     }
                     Button {
                         text: "복사";
                         clicked => {
-                            key-edit.select-all();
-                            key-edit.copy();
-                            root.copy-key();
+                            handle-edit.select-all();
+                            handle-edit.copy();
                         }
                     }
                 }
 
-                SectionTitle { text: "친구"; }
-                Card {
-                    height: 132px;
-                    if root.friends.length == 0: Text {
-                        text: "아직 친구가 없어요";
-                        color: Palette.muted-text;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-                    ListView {
-                        for f in root.friends: Rectangle {
-                            height: 36px;
-                            HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 4px;
-                                spacing: 6px;
-                                Text {
-                                    text: f.name;
-                                    color: Palette.text;
-                                    vertical-alignment: center;
-                                    overflow: elide;
-                                    horizontal-stretch: 1;
-                                }
-                                Text {
-                                    text: f.short-key;
-                                    color: Palette.muted-text;
-                                    font-size: 11px;
-                                    vertical-alignment: center;
-                                }
-                                TouchArea {
-                                    width: 28px;
-                                    mouse-cursor: pointer;
-                                    clicked => { root.remove-friend(f.name); }
-                                    Text {
-                                        text: "×";
-                                        color: parent.has-hover ? Palette.danger : Palette.muted-text;
-                                        font-size: 18px;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                friend-name := LineEdit { placeholder-text: "친구 이름"; }
+                SectionTitle { text: "친구 추가"; }
                 HorizontalLayout {
                     spacing: 6px;
-                    friend-key := LineEdit { placeholder-text: "친구 공개키 (43자)"; font-size: 12px; }
+                    friend-handle := LineEdit {
+                        placeholder-text: "친구의 닉네임#태그";
+                        accepted(t) => {
+                            root.add-friend(t);
+                            if root.friend-error == "" { self.text = ""; }
+                        }
+                    }
                     Button {
                         text: "추가";
+                        enabled: friend-handle.text != "";
                         clicked => {
-                            root.add-friend(friend-name.text, friend-key.text);
-                            if root.friend-error == "" {
-                                friend-name.text = "";
-                                friend-key.text = "";
-                            }
+                            root.add-friend(friend-handle.text);
+                            if root.friend-error == "" { friend-handle.text = ""; }
                         }
                     }
                 }
@@ -406,17 +488,94 @@ export component AppWindow inherits Window {
                     font-size: 12px;
                     wrap: word-wrap;
                 }
-
-                SectionTitle { text: "연결"; }
-                LineEdit {
-                    placeholder-text: "서버 주소 (ws://192.168.0.10:8787)";
-                    text <=> root.server-url;
-                    enabled: root.call-phase == "idle";
+                for item in root.sent: HorizontalLayout {
+                    spacing: 6px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        Text {
+                            text: item.handle;
+                            color: Palette.text;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: item.text;
+                            color: Palette.muted-text;
+                            font-size: 11px;
+                            overflow: elide;
+                        }
+                    }
+                    CloseMark { clicked => { root.cancel-request(item.handle); } }
                 }
-                LineEdit {
-                    placeholder-text: "방 이름";
-                    text <=> root.room;
-                    enabled: root.call-phase == "idle";
+
+                SectionTitle { text: "친구"; }
+                Card {
+                    min-height: 120px;
+                    vertical-stretch: 1;
+                    if root.friends.length == 0: Text {
+                        text: "아직 친구가 없어요";
+                        color: Palette.muted-text;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    ListView {
+                        for f in root.friends: Rectangle {
+                            // ×를 누르면 바로 지우지 않고 한 번 더 묻는다 (통화 단추 바로 옆이라 잘못 누르기 쉽다)
+                            property <bool> asking;
+                            height: 44px;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 4px;
+                                spacing: 6px;
+                                Rectangle {
+                                    y: (parent.height - self.height) / 2;
+                                    width: 8px;
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    background: f.action == "offline" ? Palette.line : Palette.good;
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text {
+                                        text: f.name;
+                                        color: f.action == "offline" ? Palette.muted-text : Palette.text;
+                                        overflow: elide;
+                                    }
+                                    if f.tag != "": Text {
+                                        text: f.tag;
+                                        color: Palette.muted-text;
+                                        font-size: 11px;
+                                    }
+                                }
+                                if !asking && (f.action == "call" || f.action == "invite"): VerticalLayout {
+                                    alignment: center;
+                                    Button {
+                                        text: f.action == "call" ? "통화" : "초대";
+                                        enabled: root.call-phase != "starting";
+                                        clicked => { root.call-friend(f.name); }
+                                    }
+                                }
+                                if !asking && f.action != "call" && f.action != "invite": Text {
+                                    text: f.action == "ringing" ? "부르는 중" : f.action == "in-call" ? "통화 중" : "꺼짐";
+                                    color: f.action == "offline" ? Palette.muted-text : Palette.good;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                if asking: VerticalLayout {
+                                    alignment: center;
+                                    Button {
+                                        text: "친구 삭제";
+                                        clicked => {
+                                            asking = false;
+                                            root.remove-friend(f.name);
+                                        }
+                                    }
+                                }
+                                CloseMark { clicked => { asking = !asking; } }
+                            }
+                        }
+                    }
                 }
 
                 SectionTitle { text: "소리"; }
@@ -435,8 +594,16 @@ export component AppWindow inherits Window {
                     checked <=> root.tone-mode;
                     enabled: root.call-phase == "idle";
                 }
-
-                Rectangle { vertical-stretch: 1; }
+                Text {
+                    text: root.server-status;
+                    color: Palette.muted-text;
+                    font-size: 11px;
+                    wrap: word-wrap;
+                }
+                Button {
+                    text: "설정";
+                    clicked => { root.show-settings = true; }
+                }
             }
         }
 
@@ -635,17 +802,10 @@ export component AppWindow inherits Window {
                 height: 44px;
                 spacing: 10px;
                 Button {
-                    text: root.call-phase == "idle" ? "통화 시작" : "끊기";
-                    primary: root.call-phase == "idle";
-                    enabled: root.call-phase != "starting";
+                    text: "끊기";
+                    enabled: root.call-phase == "in-call";
                     min-width: 110px;
-                    clicked => {
-                        if root.call-phase == "idle" {
-                            root.start-call();
-                        } else {
-                            root.hang-up();
-                        }
-                    }
+                    clicked => { root.hang-up(); }
                 }
                 Button {
                     text: root.muted ? "음소거 풀기" : "음소거";
@@ -739,6 +899,158 @@ export component AppWindow inherits Window {
                             root.send-chat(chat-input.text);
                             chat-input.text = "";
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── 알림: 전화, 친구 요청, 소개 (무대 위쪽) ──
+    if root.notices.length > 0: VerticalLayout {
+        x: 276px;
+        y: 68px;
+        width: root.width - 276px - 286px;
+        height: min(self.preferred-height, root.height - 80px);
+        spacing: 8px;
+        for n in root.notices: NoticeCard {
+            item: n;
+            yes => {
+                if n.kind == "call" { root.answer-call(n.id, true); }
+                if n.kind == "request" { root.answer-request(n.id, true); }
+                if n.kind == "introduction" { root.answer-introduction(n.id, true); }
+            }
+            no => {
+                if n.kind == "call" { root.answer-call(n.id, false); }
+                if n.kind == "request" { root.answer-request(n.id, false); }
+                if n.kind == "introduction" { root.answer-introduction(n.id, false); }
+            }
+            block => { root.block-request(n.id); }
+        }
+    }
+
+    // ── 설정 ──
+    if root.show-settings: Rectangle {
+        background: #000000a0;
+        // 뒤에 있는 단추가 눌리지 않게 막고, 바깥을 누르면 닫는다.
+        TouchArea { clicked => { root.show-settings = false; } }
+        Rectangle {
+            width: 460px;
+            height: settings-body.preferred-height;
+            background: Palette.panel;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Palette.line;
+            TouchArea { }
+            settings-body := VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                Text {
+                    text: "설정";
+                    font-size: 18px;
+                    font-weight: 700;
+                    color: Palette.text;
+                }
+                SectionTitle { text: "서버"; }
+                Text {
+                    text: root.server-status;
+                    color: Palette.muted-text;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                CheckBox {
+                    text: "같은 집에서 저절로 찾고, 없으면 이 앱이 서버 되기";
+                    checked: root.lan;
+                    toggled => { root.set-lan(self.checked); }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    LineEdit {
+                        placeholder-text: "서버 PC 주소 (한 번만, 예: 192.168.0.10)";
+                        text <=> root.server-edit;
+                        accepted(t) => { root.save-server(t); }
+                    }
+                    Button {
+                        text: "저장";
+                        enabled: root.server-edit != root.saved-server;
+                        clicked => { root.save-server(root.server-edit); }
+                    }
+                }
+                if root.blocked.length > 0: SectionTitle { text: "차단한 사람"; }
+                for name in root.blocked: HorizontalLayout {
+                    Text {
+                        text: name;
+                        color: Palette.text;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "풀기";
+                        clicked => { root.unblock(name); }
+                    }
+                }
+                SectionTitle { text: "직접 연결 (터미널 jojal과 시험할 때)"; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    key-edit := LineEdit {
+                        text: root.my-key;
+                        read-only: true;
+                        font-size: 12px;
+                    }
+                    Button {
+                        text: "내 공개키 복사";
+                        clicked => {
+                            key-edit.select-all();
+                            key-edit.copy();
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    key-name := LineEdit { placeholder-text: "이름"; width: 100px; }
+                    key-value := LineEdit { placeholder-text: "친구 공개키 (43자)"; font-size: 12px; }
+                    Button {
+                        text: "추가";
+                        clicked => {
+                            root.add-friend-key(key-name.text, key-value.text);
+                            if root.settings-error == "" {
+                                key-name.text = "";
+                                key-value.text = "";
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px;
+                    LineEdit {
+                        placeholder-text: "ws://192.168.0.10:8787";
+                        text <=> root.server-url;
+                    }
+                    LineEdit {
+                        placeholder-text: "방 이름";
+                        text <=> root.room;
+                        width: 100px;
+                    }
+                    Button {
+                        text: "방에 들어가기";
+                        enabled: root.call-phase == "idle";
+                        clicked => {
+                            root.show-settings = false;
+                            root.start-call();
+                        }
+                    }
+                }
+                if root.settings-error != "": Text {
+                    text: root.settings-error;
+                    color: Palette.danger;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Button {
+                        text: "닫기";
+                        clicked => { root.show-settings = false; }
                     }
                 }
             }

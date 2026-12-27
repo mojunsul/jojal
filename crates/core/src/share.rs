@@ -65,6 +65,8 @@ pub(crate) enum ControlMessage {
     Forwarding { epoch: u64, refused: Vec<String> },
     /// 공유하는 사람이 포워더 후보에게: 업로드를 재 보자 (재기 채널로 보내 달라)
     ProbeRequest,
+    /// 통화를 끊음. 시그널링 서버로도 알리지만, 서버가 먼저 꺼졌을 때도 바로 알 수 있게 한다.
+    Bye,
     /// 후보가 공유하는 사람에게: 재기 채널로 이만큼 보낸다
     ProbeStart { bytes: u64 },
     /// 공유하는 사람이 후보에게: 받은 속도 (bps)

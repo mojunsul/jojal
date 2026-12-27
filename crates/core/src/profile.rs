@@ -11,11 +11,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use jojal_protocol::{Identity, PublicKey, Revocation};
+use jojal_protocol::{Handle, Identity, PublicKey, Revocation};
 use serde::{Deserialize, Serialize};
 
 const IDENTITY_FILE: &str = "identity.key";
 const FRIENDS_FILE: &str = "friends.json";
+const SOCIAL_FILE: &str = "social.json";
 
 /// 친구 한 명.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,11 +125,61 @@ impl Friends {
         Ok(())
     }
 
+    /// 닉네임으로 친구를 추가한다. 같은 이름의 친구가 이미 있으면 `닉네임#태그`로 구분한다.
+    /// 붙인 이름을 돌려준다.
+    pub fn add_handle(&mut self, handle: &Handle, key: PublicKey) -> Result<String> {
+        let taken = |f: &Self, n: &str| f.friends.iter().any(|x| x.name == n);
+        let name = if taken(self, &handle.nickname) {
+            handle.to_string()
+        } else {
+            handle.nickname.clone()
+        };
+        self.add(&name, key)?;
+        Ok(name)
+    }
+
     /// 이름으로 친구를 지운다. 지웠으면 true.
     pub fn remove(&mut self, name: &str) -> bool {
         let before = self.friends.len();
         self.friends.retain(|f| f.name != name);
         before != self.friends.len()
+    }
+}
+
+/// 닉네임, 서버, 보낸 친구 요청처럼 통화 밖의 일에 쓰는 설정.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Social {
+    /// 내 닉네임 (비어 있으면 아직 정하지 않음)
+    pub nickname: String,
+    /// 직접 넣은 시그널링 서버 (서버 PC 등)
+    pub servers: Vec<String>,
+    /// 같은 네트워크에서 서버를 찾고, 없으면 이 앱이 서버가 된다
+    pub lan: bool,
+    /// 보냈지만 아직 받아들여지지 않은 친구 요청
+    pub sent: Vec<SentRequest>,
+    /// 내가 거절한 친구 요청 (다시 와도 묻지 않는다)
+    pub declined: Vec<PublicKey>,
+}
+
+/// 보낸 친구 요청.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentRequest {
+    pub handle: Handle,
+    /// 찾은 키. 한 번 찾으면 바꾸지 않는다.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<PublicKey>,
+}
+
+impl Default for Social {
+    fn default() -> Self {
+        Self {
+            nickname: String::new(),
+            servers: vec![],
+            lan: true,
+            sent: vec![],
+            declined: vec![],
+        }
     }
 }
 
@@ -185,6 +236,23 @@ impl Profile {
         let text =
             fs::read_to_string(&path).with_context(|| format!("{} 읽기 실패", path.display()))?;
         serde_json::from_str(&text).with_context(|| format!("{} 형식 오류", path.display()))
+    }
+
+    /// 통화 밖의 설정을 읽는다. 파일이 없거나 깨졌으면 기본값.
+    pub fn load_social(&self) -> Social {
+        fs::read_to_string(self.dir.join(SOCIAL_FILE))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    /// 통화 밖의 설정을 저장한다.
+    pub fn save_social(&self, social: &Social) -> Result<()> {
+        fs::create_dir_all(&self.dir)
+            .with_context(|| format!("{} 폴더 만들기 실패", self.dir.display()))?;
+        let path = self.dir.join(SOCIAL_FILE);
+        let text = serde_json::to_string_pretty(social)? + "\n";
+        fs::write(&path, text).with_context(|| format!("{} 쓰기 실패", path.display()))
     }
 
     /// 친구 목록을 저장한다.

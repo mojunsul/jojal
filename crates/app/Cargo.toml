@@ -36,8 +36,10 @@ slint = { version = "1.19", default-features = false, features = [
     # "accessibility",
 ] }
 
-# 터미널에서 켰을 때 그 터미널에 결과를 출력하는 데만 쓴다.
 [target.'cfg(windows)'.dependencies]
+# Windows 알림 (전화, 친구 요청). Mac은 osascript, Linux는 notify-send를 써서 의존성이 없다.
+tauri-winrt-notification = "0.9"
+# 터미널에서 켰을 때 그 터미널에 결과를 출력하는 데만 쓴다.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [build-dependencies]
