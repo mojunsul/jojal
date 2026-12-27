@@ -613,9 +613,13 @@ fn print_event(ev: CallEvent) -> Option<Result<()>> {
                         format!("{f} 님이")
                     };
                     println!(
-                        "🔀 {whose}: {who} {}에게 대신 보낼 차례예요{} (아직 계획만, 영상은 직접 가요)",
+                        "🔀 {whose}: {who} {}에게 대신 보내요{}",
                         via.join(", "),
-                        if short { ", 업로드가 모자라 화질이 낮아질 수 있어요" } else { "" }
+                        if short {
+                            ", 업로드가 모자라 화질이 낮아질 수 있어요"
+                        } else {
+                            ""
+                        }
                     );
                 }
             }

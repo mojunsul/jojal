@@ -55,6 +55,11 @@ pub(crate) enum ControlMessage {
         via: Vec<String>,
         short: bool,
     },
+    /// 포워더가 공유하는 사람에게: 키프레임을 바로 만들어 달라 (시청자 대신 요청)
+    KeyFrame,
+    /// 포워더가 공유하는 사람에게: 이 계획대로 넘기기 시작했다. `refused`는 넘기지 못하는 시청자
+    /// (코덱이 다르거나 내가 다른 화면을 넘기는 중) — 공유하는 사람이 계속 직접 보낸다.
+    Forwarding { epoch: u64, refused: Vec<String> },
 }
 
 impl ControlMessage {

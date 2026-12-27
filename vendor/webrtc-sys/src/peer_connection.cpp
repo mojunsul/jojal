@@ -86,6 +86,12 @@ PeerConnection::PeerConnection(
 
 PeerConnection::~PeerConnection() {
   RTC_LOG(LS_VERBOSE) << "PeerConnection::~PeerConnection()";
+  // Jojal 패치: 이 객체가 libwebrtc PeerConnection의 옵저버다. libwebrtc 쪽이 다른 참조로 더 살아
+  // 있으면 이미 올려 둔 상태 변화 작업이 사라진 옵저버를 부를 수 있어서(Mac에서 SIGSEGV), 먼저 닫는다.
+  // 닫힌 PeerConnection은 옵저버를 더 부르지 않는다. 이미 닫혀 있으면 아무 일도 하지 않는다.
+  if (peer_connection_) {
+    peer_connection_->Close();
+  }
 }
 
 bool PeerConnection::Initialize(

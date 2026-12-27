@@ -23,6 +23,7 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 [dev-dependencies]
 jojal-signaling = { path = "../signaling" }
 tempfile = "3"
+env_logger = { version = "0.11", default-features = false }
 
 [lints]
 workspace = true
