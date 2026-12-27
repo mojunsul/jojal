@@ -6,6 +6,8 @@
 //! jojal id                                  내 공개키 보기
 //! jojal friend add 민수 <민수의 공개키>       친구 추가
 //! jojal call --server ws://192.168.0.10:8787 --room 우리방
+//! jojal sources                             공유할 수 있는 화면과 창 목록
+//! jojal capture-test --seconds 5            화면 캡처만 돌려서 속도와 CPU 재기
 //! ```
 
 use std::path::PathBuf;
@@ -19,6 +21,9 @@ use jojal_core::call::{
 use jojal_core::profile::Profile;
 use jojal_core::PublicKey;
 use tokio::io::{AsyncBufReadExt, BufReader};
+
+mod probe;
+mod share;
 
 /// Jojal: 친구끼리 쓰는 가벼운 P2P 음성 통화
 #[derive(Parser, Debug)]
@@ -46,6 +51,12 @@ enum Command {
 
     /// 친구와 1:1 음성 통화를 한다
     Call(CallArgs),
+
+    /// 공유할 수 있는 화면과 창 목록을 보여준다
+    Sources,
+
+    /// 화면 캡처만 돌려서 찍히는 장 수, 변환 시간, CPU 사용률을 잰다
+    CaptureTest(share::CaptureTestArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -132,6 +143,9 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Friend(cmd) => friend(&profile, cmd),
         Command::Devices => devices(),
         Command::Call(args) => call(&profile, args).await,
+        Command::Sources => share::sources(),
+        // 캡처는 자기 스레드에서 돌고, 여기서는 1초마다 숫자만 읽으므로 막아도 괜찮다.
+        Command::CaptureTest(args) => tokio::task::block_in_place(|| share::capture_test(args)),
     }
 }
 

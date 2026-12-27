@@ -2732,6 +2732,8 @@ dependencies = [
  "env_logger",
  "jojal-core",
  "log",
+ "sysinfo",
+ "tempfile",
  "tokio",
 ]
 

@@ -81,7 +81,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # 캐시는 main에서만 저장하고 PR은 main 캐시를 읽기만 한다.
+      # PR 브랜치마다 libwebrtc가 든 큰 캐시를 저장하면 저장소 캐시 한도(10GB)를 넘어 서로 밀어내서
+      # 결국 모두 처음부터 빌드하게 된다 (스택 PR 10여 개를 한꺼번에 돌렸을 때 실제로 그랬음).
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: clang 21과 glib, X11 헤더, 화면 라이브러리 설치 (Linux만)
         if: runner.os == 'Linux'
         run: |
@@ -101,6 +106,11 @@ jobs:
       - name: 테스트 (두 피어가 로컬 시그널링 서버를 거쳐 통화하는 테스트 포함)
         shell: bash
         run: cargo test --workspace $SKIP_APP
+      - name: 실제 화면 캡처 시험 (Linux, 가상 화면 Xvfb)
+        if: runner.os == 'Linux'
+        env:
+          JOJAL_SCREEN_TEST: "1"
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" cargo test -p jojal-core --lib real_screen -- --nocapture
       - name: 실행 파일 크기 (release)
         if: env.HEAVY == 'true'
         shell: bash
@@ -140,6 +150,18 @@ jobs:
           app=target/release/jojal-app
           run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
           out=$(run $app --home "$RUNNER_TEMP/jojal" --bench --seconds 10 --renderer software --source loopback --report "bench-${RUNNER_OS}-loopback.json")
+          echo "$out"
+          { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      # M3: 화면 캡처가 러너에서 되는지 참고로 본다. Mac 러너는 화면 기록 권한이 없어 실패할 수 있다.
+      - name: 화면 캡처 확인 (참고용)
+        if: env.HEAVY == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          cli=target/release/jojal
+          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
+          out=$( { run $cli sources; run $cli capture-test --share-source screen --seconds 3; } 2>&1 ) || true
           echo "$out"
           { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: 측정 결과 올리기

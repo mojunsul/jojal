@@ -1,0 +1,799 @@
+//! 화면 캡처.
+//!
+//! 화면 전체나 창 하나를 정해진 프레임 수(fps)로 찍어 I420 영상 프레임으로 넘긴다.
+//! 실제 캡처는 libwebrtc의 데스크톱 캡처가 맡는다.
+//!
+//! - Mac: ScreenCaptureKit. 처음 쓸 때 "화면 기록" 권한을 물어본다.
+//!   [`CaptureTarget::Picker`]를 쓰면 macOS가 직접 띄우는 창 고르기 화면이 나온다.
+//! - Windows: Windows.Graphics.Capture (WGC). 안 되면 DirectX 화면 복제.
+//! - Linux: X11 (Wayland에서는 PipeWire).
+//!
+//! 캡처 객체는 만든 스레드에서만 써야 해서, 캡처마다 전용 스레드 하나를 띄운다.
+//! 그 스레드는 정해진 간격마다 한 장씩 찍고, 찍힌 화면(BGRA)을 I420으로 바꾸고,
+//! 너무 크면(맥의 레티나 화면 등) 정한 최대 크기 안으로 줄여서 넘긴다.
+//!
+//! 실제 화면 대신 [`CaptureTarget::TestPattern`]을 고르면 움직이는 시험 영상을 같은 방식으로 넘긴다.
+//! 화면이 없는 CI나 자동 테스트에서 화면 공유 전체 흐름을 확인할 때 쓴다.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Result};
+use libwebrtc::desktop_capturer::{
+    CaptureError, CaptureSource, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions,
+    DesktopFrame,
+};
+use libwebrtc::native::yuv_helper;
+use libwebrtc::video_frame::{I420Buffer, VideoBuffer};
+
+use crate::video::TestPattern;
+
+/// 무엇을 찍을 수 있는 대상의 종류.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourceKind {
+    /// 모니터 하나 전체
+    Screen,
+    /// 창 하나
+    Window,
+}
+
+impl SourceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SourceKind::Screen => "화면",
+            SourceKind::Window => "창",
+        }
+    }
+
+    fn to_libwebrtc(self) -> DesktopCaptureSourceType {
+        match self {
+            SourceKind::Screen => DesktopCaptureSourceType::Screen,
+            SourceKind::Window => DesktopCaptureSourceType::Window,
+        }
+    }
+}
+
+/// 찍을 수 있는 화면이나 창 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceInfo {
+    pub kind: SourceKind,
+    /// 운영체제가 준 번호. 프로그램을 다시 켜면 바뀔 수 있다.
+    pub id: u64,
+    /// 창 제목 (화면이면 비어 있거나 모니터 이름)
+    pub title: String,
+}
+
+/// 무엇을 찍을지.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureTarget {
+    /// 화면 하나. `None`이면 첫 번째 화면.
+    Screen(Option<u64>),
+    /// 창 하나. `None`이면 목록의 첫 번째 창.
+    Window(Option<u64>),
+    /// 운영체제가 띄우는 고르기 화면에서 사용자가 고른 화면이나 창 (macOS 14 이상).
+    /// 다른 운영체제에서는 [`CaptureTarget::Window`]의 `None`과 같다.
+    Picker,
+    /// 실제 화면 대신 움직이는 시험 영상 (자동 테스트, CI용)
+    TestPattern { width: u32, height: u32 },
+}
+
+impl CaptureTarget {
+    /// 설명용 짧은 이름.
+    pub fn label(&self) -> String {
+        match self {
+            CaptureTarget::Screen(None) => "화면".into(),
+            CaptureTarget::Screen(Some(id)) => format!("화면 {id}"),
+            CaptureTarget::Window(None) => "창".into(),
+            CaptureTarget::Window(Some(id)) => format!("창 {id}"),
+            CaptureTarget::Picker => "고르기 화면에서 고른 화면".into(),
+            CaptureTarget::TestPattern { width, height } => format!("시험 영상 {width}×{height}"),
+        }
+    }
+}
+
+/// 캡처 설정.
+#[derive(Debug, Clone)]
+pub struct CaptureConfig {
+    pub target: CaptureTarget,
+    /// 1초에 찍을 장 수. 화면 공유 기본은 30.
+    pub fps: u32,
+    /// 이보다 크면 비율을 지키며 줄인다 (너비, 높이). 기본은 1920×1080.
+    pub max_size: (u32, u32),
+    /// 마우스 커서를 함께 찍을지
+    pub include_cursor: bool,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            target: CaptureTarget::Picker,
+            fps: DEFAULT_FPS,
+            max_size: (1920, 1080),
+            include_cursor: true,
+        }
+    }
+}
+
+/// 화면 공유 기본 프레임 수.
+///
+/// 60fps는 업로드가 1.5~2배 들고 화면 공유(글자, 문서)에서는 차이가 작아 30을 기본으로 한다.
+pub const DEFAULT_FPS: u32 = 30;
+/// 고를 수 있는 프레임 수 범위.
+pub const FPS_RANGE: std::ops::RangeInclusive<u32> = 1..=60;
+
+/// 찍어서 I420으로 바꾼 화면 한 장.
+pub struct CapturedFrame {
+    pub buffer: I420Buffer,
+    /// 찍은 시각 (마이크로초, 유닉스 시간). libwebrtc에 그대로 넘긴다.
+    pub timestamp_us: i64,
+}
+
+/// 캡처 스레드가 알리는 일.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureEvent {
+    /// 첫 화면을 찍음
+    Started { width: u32, height: u32 },
+    /// 화면 크기가 바뀜 (창 크기를 바꾸는 등)
+    Resized { width: u32, height: u32 },
+    /// 더는 찍을 수 없음 (창이 닫힘, 권한 없음 등). 캡처는 멈춘다.
+    Failed(String),
+}
+
+/// 캡처 숫자 (스레드 사이에서 읽는다).
+#[derive(Debug, Default)]
+pub struct CaptureCounters {
+    /// 넘긴 프레임 수
+    pub frames: AtomicU64,
+    /// 바뀐 게 없거나 잠깐 실패해서 건너뛴 횟수
+    pub skipped: AtomicU64,
+    /// BGRA → I420 변환과 줄이기에 쓴 시간 합 (마이크로초)
+    pub convert_us: AtomicU64,
+    /// 캡처 호출에 쓴 시간 합 (마이크로초)
+    pub capture_us: AtomicU64,
+}
+
+/// 숫자를 한 번에 읽은 것.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CaptureSnapshot {
+    pub frames: u64,
+    pub skipped: u64,
+    /// 프레임당 평균 변환 시간 (밀리초)
+    pub convert_ms: f64,
+    /// 프레임당 평균 캡처 시간 (밀리초)
+    pub capture_ms: f64,
+}
+
+impl CaptureCounters {
+    pub fn snapshot(&self) -> CaptureSnapshot {
+        let frames = self.frames.load(Ordering::Relaxed);
+        let per = |us: u64| {
+            if frames == 0 {
+                0.0
+            } else {
+                us as f64 / frames as f64 / 1000.0
+            }
+        };
+        CaptureSnapshot {
+            frames,
+            skipped: self.skipped.load(Ordering::Relaxed),
+            convert_ms: per(self.convert_us.load(Ordering::Relaxed)),
+            capture_ms: per(self.capture_us.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// 찍을 수 있는 화면이나 창 목록.
+///
+/// macOS에서는 고르기 화면을 쓰지 않는 설정으로 목록을 읽는다. 화면 기록 권한이 없으면
+/// 빈 목록이 올 수 있다. 창 목록에는 제목이 빈 창(메뉴 막대 등)은 넣지 않는다.
+pub fn list_sources(kind: SourceKind) -> Result<Vec<SourceInfo>> {
+    let capturer = new_capturer(kind, false, false)?;
+    let list = capturer
+        .get_source_list()
+        .into_iter()
+        .map(|s| SourceInfo {
+            kind,
+            id: s.id(),
+            title: s.title(),
+        })
+        .filter(|s| kind == SourceKind::Screen || !s.title.trim().is_empty())
+        .collect();
+    Ok(list)
+}
+
+/// 이 운영체제가 운영체제의 고르기 화면을 지원하는지.
+pub fn has_system_picker() -> bool {
+    cfg!(target_os = "macos")
+}
+
+fn new_capturer(kind: SourceKind, picker: bool, cursor: bool) -> Result<DesktopCapturer> {
+    let mut options = DesktopCapturerOptions::new(kind.to_libwebrtc());
+    options.set_include_cursor(cursor);
+    #[cfg(target_os = "macos")]
+    options.set_sck_system_picker(picker);
+    #[cfg(not(target_os = "macos"))]
+    let _ = picker;
+    DesktopCapturer::new(options).ok_or_else(|| {
+        anyhow!(
+            "{} 캡처를 시작할 수 없음 (Mac이면 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 기록에서 권한을 켜 주세요)",
+            kind.label()
+        )
+    })
+}
+
+/// 진행 중인 캡처. 버리거나 [`ScreenCapture::stop`]을 부르면 멈춘다.
+pub struct ScreenCapture {
+    stop: Arc<AtomicBool>,
+    counters: Arc<CaptureCounters>,
+    thread: Option<JoinHandle<()>>,
+    target: CaptureTarget,
+}
+
+impl ScreenCapture {
+    /// 캡처를 시작한다.
+    ///
+    /// - `on_frame`: 찍은 화면마다 캡처 스레드에서 불린다. 오래 걸리는 일을 하면 다음 캡처가 늦어진다.
+    /// - `on_event`: 시작, 크기 바뀜, 실패를 알린다 (캡처 스레드에서 불림).
+    ///
+    /// 캡처 객체를 만들지 못하면(권한 없음, 없는 창 번호 등) 바로 오류를 돌려준다.
+    pub fn start(
+        config: CaptureConfig,
+        on_frame: impl FnMut(CapturedFrame) + Send + 'static,
+        on_event: impl FnMut(CaptureEvent) + Send + 'static,
+    ) -> Result<Self> {
+        if !FPS_RANGE.contains(&config.fps) {
+            bail!(
+                "프레임 수는 {}~{} 사이여야 함 (받은 값 {})",
+                FPS_RANGE.start(),
+                FPS_RANGE.end(),
+                config.fps
+            );
+        }
+        let (max_w, max_h) = config.max_size;
+        if max_w < 64 || max_h < 64 {
+            bail!("최대 크기가 너무 작음 ({max_w}×{max_h})");
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(CaptureCounters::default());
+        let target = config.target.clone();
+
+        // 캡처 객체는 스레드 안에서 만든다. 만들기 결과를 먼저 받아서 오류를 바로 돌려준다.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+        let thread = {
+            let stop = stop.clone();
+            let counters = counters.clone();
+            std::thread::Builder::new()
+                .name("jojal-capture".into())
+                .spawn(move || {
+                    let mut worker = Worker {
+                        config,
+                        on_frame: Box::new(on_frame),
+                        on_event: Box::new(on_event),
+                        counters,
+                        stop,
+                        last_size: None,
+                    };
+                    worker.run(ready_tx);
+                })
+                .map_err(|e| anyhow!("캡처 스레드를 만들 수 없음: {e}"))?
+        };
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                stop,
+                counters,
+                thread: Some(thread),
+                target,
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(anyhow!("캡처 스레드가 갑자기 끝남"))
+            }
+        }
+    }
+
+    /// 찍고 있는 대상.
+    pub fn target(&self) -> &CaptureTarget {
+        &self.target
+    }
+
+    /// 지금까지의 숫자.
+    pub fn counters(&self) -> CaptureSnapshot {
+        self.counters.snapshot()
+    }
+
+    /// 캡처를 멈추고 스레드가 끝날 때까지 기다린다.
+    pub fn stop(mut self) {
+        self.shutdown();
+    }
+
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for ScreenCapture {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+type FrameFn = Box<dyn FnMut(CapturedFrame) + Send>;
+type EventFn = Box<dyn FnMut(CaptureEvent) + Send>;
+
+struct Worker {
+    config: CaptureConfig,
+    on_frame: FrameFn,
+    on_event: EventFn,
+    counters: Arc<CaptureCounters>,
+    stop: Arc<AtomicBool>,
+    last_size: Option<(u32, u32)>,
+}
+
+/// libwebrtc 캡처 콜백이 넘긴 결과를 캡처 루프로 가져오는 칸.
+///
+/// 캡처된 화면(`DesktopFrame`)은 스레드를 넘길 수 없어서, 콜백 안에서 바로 I420으로 바꿔 담는다.
+/// `Ok(None)`은 너무 작거나 데이터가 모자라 버린 화면이다.
+type Mailbox = Arc<Mutex<Option<std::result::Result<Option<I420Buffer>, CaptureError>>>>;
+
+impl Worker {
+    fn run(&mut self, ready: std::sync::mpsc::Sender<Result<()>>) {
+        match self.config.target.clone() {
+            CaptureTarget::TestPattern { width, height } => {
+                if width < 64 || height < 64 || width % 2 != 0 || height % 2 != 0 {
+                    let _ = ready.send(Err(anyhow!(
+                        "시험 영상 크기는 64 이상의 짝수여야 함 ({width}×{height})"
+                    )));
+                    return;
+                }
+                let _ = ready.send(Ok(()));
+                self.run_pattern(width, height);
+            }
+            target => {
+                let (capturer, mailbox) = match self.open(&target) {
+                    Ok(v) => {
+                        let _ = ready.send(Ok(()));
+                        v
+                    }
+                    Err(e) => {
+                        let _ = ready.send(Err(e));
+                        return;
+                    }
+                };
+                self.run_desktop(capturer, mailbox);
+            }
+        }
+    }
+
+    fn open(&self, target: &CaptureTarget) -> Result<(DesktopCapturer, Mailbox)> {
+        let cursor = self.config.include_cursor;
+        let (kind, wanted, picker) = match target {
+            CaptureTarget::Screen(id) => (SourceKind::Screen, *id, false),
+            CaptureTarget::Window(id) => (SourceKind::Window, *id, false),
+            CaptureTarget::Picker => (SourceKind::Window, None, has_system_picker()),
+            CaptureTarget::TestPattern { .. } => unreachable!("시험 영상은 따로 처리"),
+        };
+        let mut capturer = new_capturer(kind, picker, cursor)?;
+        let source: Option<CaptureSource> = if picker {
+            None
+        } else {
+            let list = capturer.get_source_list();
+            let found = match wanted {
+                Some(id) => list.into_iter().find(|s| s.id() == id),
+                None => list
+                    .into_iter()
+                    .find(|s| kind == SourceKind::Screen || !s.title().trim().is_empty()),
+            };
+            match (found, wanted) {
+                (Some(s), _) => Some(s),
+                (None, Some(id)) => bail!(
+                    "{} {id}번을 찾을 수 없음 (`jojal sources`로 번호 확인)",
+                    kind.label()
+                ),
+                (None, None) => bail!(
+                    "찍을 수 있는 {}이 없음 (Mac이면 화면 기록 권한을 확인해 주세요)",
+                    kind.label()
+                ),
+            }
+        };
+        let mailbox: Mailbox = Arc::new(Mutex::new(None));
+        let slot = mailbox.clone();
+        let max_size = self.config.max_size;
+        let counters = self.counters.clone();
+        capturer.start_capture(source, move |result| {
+            let converted = result.map(|frame| {
+                let started = Instant::now();
+                let buffer = convert_desktop_frame(&frame, max_size);
+                counters
+                    .convert_us
+                    .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+                buffer
+            });
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(converted);
+        });
+        Ok((capturer, mailbox))
+    }
+
+    fn run_desktop(&mut self, mut capturer: DesktopCapturer, mailbox: Mailbox) {
+        let interval = Duration::from_secs_f64(1.0 / self.config.fps as f64);
+        let mut next = Instant::now();
+        // 고르기 화면을 쓰면 사용자가 고를 때까지 계속 "잠깐 실패"가 온다.
+        // 그 밖의 경우 잠깐 실패가 이만큼 이어지면 멈춘 것으로 본다.
+        let give_up_after = if matches!(self.config.target, CaptureTarget::Picker) {
+            u32::MAX
+        } else {
+            self.config.fps * 10
+        };
+        let mut temporary_in_a_row = 0u32;
+        while !self.stop.load(Ordering::Acquire) {
+            let started = Instant::now();
+            capturer.capture_frame();
+            let taken = mailbox.lock().unwrap_or_else(|e| e.into_inner()).take();
+            self.counters
+                .capture_us
+                .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            match taken {
+                Some(Ok(Some(buffer))) => {
+                    temporary_in_a_row = 0;
+                    self.deliver(buffer);
+                }
+                Some(Ok(None)) => {
+                    self.counters.skipped.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(Err(CaptureError::Permanent)) => {
+                    (self.on_event)(CaptureEvent::Failed(
+                        "화면을 더 찍을 수 없음 (창이 닫혔거나 권한이 없음)".into(),
+                    ));
+                    return;
+                }
+                Some(Err(CaptureError::Temporary)) | None => {
+                    // 바뀐 게 없어 새 화면이 없거나(정상), 잠깐 실패함.
+                    self.counters.skipped.fetch_add(1, Ordering::Relaxed);
+                    temporary_in_a_row = temporary_in_a_row.saturating_add(1);
+                    if temporary_in_a_row >= give_up_after && self.last_size.is_none() {
+                        (self.on_event)(CaptureEvent::Failed(
+                            "화면을 찍지 못함 (Mac이면 화면 기록 권한을 확인해 주세요)".into(),
+                        ));
+                        return;
+                    }
+                }
+            }
+            next += interval;
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            } else {
+                // 너무 밀렸으면 따라잡으려 하지 말고 지금부터 다시 센다.
+                next = now;
+            }
+        }
+    }
+
+    fn run_pattern(&mut self, width: u32, height: u32) {
+        let (width, height) = fit_within(width, height, self.config.max_size);
+        let mut pattern = TestPattern::new(width, height);
+        let interval = Duration::from_secs_f64(1.0 / self.config.fps as f64);
+        let mut next = Instant::now();
+        while !self.stop.load(Ordering::Acquire) {
+            let started = Instant::now();
+            let buffer = pattern.next_frame();
+            self.counters
+                .convert_us
+                .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            self.deliver(buffer);
+            next += interval;
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            } else {
+                next = now;
+            }
+        }
+    }
+
+    fn deliver(&mut self, buffer: I420Buffer) {
+        let size = (buffer.width(), buffer.height());
+        match self.last_size {
+            None => (self.on_event)(CaptureEvent::Started {
+                width: size.0,
+                height: size.1,
+            }),
+            Some(prev) if prev != size => (self.on_event)(CaptureEvent::Resized {
+                width: size.0,
+                height: size.1,
+            }),
+            _ => {}
+        }
+        self.last_size = Some(size);
+        self.counters.frames.fetch_add(1, Ordering::Relaxed);
+        (self.on_frame)(CapturedFrame {
+            buffer,
+            timestamp_us: now_us(),
+        });
+    }
+}
+
+fn convert_desktop_frame(frame: &DesktopFrame, max_size: (u32, u32)) -> Option<I420Buffer> {
+    let (w, h) = (frame.width(), frame.height());
+    if w < 2 || h < 2 {
+        return None;
+    }
+    bgra_to_i420_fit(frame.data(), frame.stride(), w as u32, h as u32, max_size)
+}
+
+fn now_us() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as i64)
+        .unwrap_or(0)
+}
+
+/// `width`×`height`를 비율을 지키며 `max` 안에 들어가게 줄인 크기 (짝수로 맞춤, 키우지는 않음).
+pub fn fit_within(width: u32, height: u32, max: (u32, u32)) -> (u32, u32) {
+    let (mw, mh) = max;
+    let (w, h) = if width <= mw && height <= mh {
+        (width, height)
+    } else {
+        let scale = (mw as f64 / width as f64).min(mh as f64 / height as f64);
+        (
+            ((width as f64 * scale).round() as u32).max(2),
+            ((height as f64 * scale).round() as u32).max(2),
+        )
+    };
+    // I420은 2×2마다 색 정보가 하나라 짝수가 편하다.
+    ((w & !1).max(2), (h & !1).max(2))
+}
+
+/// BGRA(메모리 순서 B, G, R, A) 화면을 I420으로 바꾸고, `max`보다 크면 줄인다.
+///
+/// 크기가 홀수면 마지막 한 줄/한 칸은 버린다. 데이터가 모자라면 `None`.
+pub fn bgra_to_i420_fit(
+    data: &[u8],
+    stride: u32,
+    width: u32,
+    height: u32,
+    max: (u32, u32),
+) -> Option<I420Buffer> {
+    let (w, h) = (width & !1, height & !1);
+    if w < 2 || h < 2 || (stride as usize) < w as usize * 4 {
+        return None;
+    }
+    let needed = stride as usize * h as usize;
+    if data.len() < needed {
+        return None;
+    }
+    let mut full = I420Buffer::new(w, h);
+    {
+        let (sy, su, sv) = full.strides();
+        let (y, u, v) = full.data_mut();
+        // libyuv 이름의 "ARGB"는 32비트 값 기준이라 메모리에는 B, G, R, A 순서로 놓인다.
+        yuv_helper::argb_to_i420(
+            &data[..needed],
+            stride,
+            y,
+            sy,
+            u,
+            su,
+            v,
+            sv,
+            w as i32,
+            h as i32,
+        );
+    }
+    let (fw, fh) = fit_within(w, h, max);
+    if (fw, fh) == (w, h) {
+        Some(full)
+    } else {
+        Some(full.scale(fw as i32, fh as i32))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::video::{rgba_len, write_rgba};
+    use std::sync::mpsc;
+
+    #[test]
+    fn fit_keeps_aspect_and_even_sizes() {
+        assert_eq!(fit_within(1920, 1080, (1920, 1080)), (1920, 1080));
+        assert_eq!(fit_within(1280, 720, (1920, 1080)), (1280, 720));
+        // 맥북 에어 레티나 (2880×1864) → 1080 높이에 맞춤
+        assert_eq!(fit_within(2880, 1864, (1920, 1080)), (1668, 1080));
+        // 4K
+        assert_eq!(fit_within(3840, 2160, (1920, 1080)), (1920, 1080));
+        // 세로로 긴 창
+        assert_eq!(fit_within(1000, 3000, (1920, 1080)), (360, 1080));
+        // 홀수는 짝수로
+        assert_eq!(fit_within(801, 601, (1920, 1080)), (800, 600));
+    }
+
+    /// 한 가지 색으로 칠한 BGRA 이미지
+    fn solid_bgra(w: u32, h: u32, stride: u32, bgra: [u8; 4]) -> Vec<u8> {
+        let mut data = vec![0u8; stride as usize * h as usize];
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                let i = row * stride as usize + col * 4;
+                data[i..i + 4].copy_from_slice(&bgra);
+            }
+        }
+        data
+    }
+
+    fn center_rgba(buf: &I420Buffer) -> [u8; 4] {
+        let (w, h) = (buf.width(), buf.height());
+        let mut rgba = vec![0u8; rgba_len(w, h)];
+        write_rgba(buf, &mut rgba);
+        let i = ((h / 2) as usize * w as usize + (w / 2) as usize) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    }
+
+    #[test]
+    fn bgra_colors_survive_conversion() {
+        // 빨강 (B=0, G=0, R=255)
+        let data = solid_bgra(64, 48, 64 * 4 + 32, [0, 0, 255, 255]);
+        let buf = bgra_to_i420_fit(&data, 64 * 4 + 32, 64, 48, (1920, 1080)).unwrap();
+        assert_eq!((buf.width(), buf.height()), (64, 48));
+        let [r, g, b, _] = center_rgba(&buf);
+        assert!(r > 200 && g < 60 && b < 60, "빨강이어야 함: {r},{g},{b}");
+
+        // 파랑
+        let data = solid_bgra(64, 48, 64 * 4, [255, 0, 0, 255]);
+        let buf = bgra_to_i420_fit(&data, 64 * 4, 64, 48, (1920, 1080)).unwrap();
+        let [r, g, b, _] = center_rgba(&buf);
+        assert!(b > 200 && r < 60 && g < 60, "파랑이어야 함: {r},{g},{b}");
+    }
+
+    #[test]
+    fn big_frames_are_scaled_down() {
+        let (w, h) = (2880, 1864);
+        let data = solid_bgra(w, h, w * 4, [0, 255, 0, 255]);
+        let buf = bgra_to_i420_fit(&data, w * 4, w, h, (1920, 1080)).unwrap();
+        assert_eq!((buf.width(), buf.height()), (1668, 1080));
+        let [r, g, b, _] = center_rgba(&buf);
+        assert!(g > 200 && r < 60 && b < 60, "초록이어야 함: {r},{g},{b}");
+    }
+
+    #[test]
+    fn odd_sizes_and_short_data_are_handled() {
+        let data = solid_bgra(65, 49, 65 * 4, [10, 20, 30, 255]);
+        let buf = bgra_to_i420_fit(&data, 65 * 4, 65, 49, (1920, 1080)).unwrap();
+        assert_eq!((buf.width(), buf.height()), (64, 48));
+        assert!(bgra_to_i420_fit(&data[..100], 65 * 4, 65, 49, (1920, 1080)).is_none());
+        assert!(bgra_to_i420_fit(&data, 10, 65, 49, (1920, 1080)).is_none());
+    }
+
+    #[test]
+    fn test_pattern_capture_delivers_frames_at_rate() {
+        let (tx, rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let capture = ScreenCapture::start(
+            CaptureConfig {
+                target: CaptureTarget::TestPattern {
+                    width: 1280,
+                    height: 720,
+                },
+                fps: 30,
+                max_size: (1920, 1080),
+                include_cursor: false,
+            },
+            move |f| {
+                let _ = tx.send((f.buffer.width(), f.buffer.height()));
+            },
+            move |e| {
+                let _ = ev_tx.send(e);
+            },
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(2000));
+        let counters = capture.counters();
+        capture.stop();
+        let sizes: Vec<_> = rx.try_iter().collect();
+        // 30fps면 2초에 60장. CI 가상 머신(특히 Mac)은 디버그 빌드에서 느려 넉넉히 본다.
+        assert!(
+            (15..=70).contains(&sizes.len()),
+            "2초에 60장 안팎이어야 함: {}",
+            sizes.len()
+        );
+        assert!(sizes.iter().all(|s| *s == (1280, 720)));
+        // 숫자를 읽은 뒤 멈추기 전에 한 장 더 올 수 있다.
+        assert!(sizes.len() - counters.frames as usize <= 1);
+        assert_eq!(
+            ev_rx.try_recv().unwrap(),
+            CaptureEvent::Started {
+                width: 1280,
+                height: 720
+            }
+        );
+    }
+
+    #[test]
+    fn test_pattern_is_scaled_to_max_size() {
+        let (tx, rx) = mpsc::channel();
+        let capture = ScreenCapture::start(
+            CaptureConfig {
+                target: CaptureTarget::TestPattern {
+                    width: 3840,
+                    height: 2160,
+                },
+                fps: 10,
+                max_size: (1280, 720),
+                include_cursor: false,
+            },
+            move |f| {
+                let _ = tx.send((f.buffer.width(), f.buffer.height()));
+            },
+            |_| {},
+        )
+        .unwrap();
+        let first = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        capture.stop();
+        assert_eq!(first, (1280, 720));
+    }
+
+    #[test]
+    fn bad_settings_are_rejected() {
+        let config = |fps, target| CaptureConfig {
+            target,
+            fps,
+            max_size: (1920, 1080),
+            include_cursor: false,
+        };
+        let pattern = CaptureTarget::TestPattern {
+            width: 640,
+            height: 360,
+        };
+        assert!(ScreenCapture::start(config(0, pattern.clone()), |_| {}, |_| {}).is_err());
+        assert!(ScreenCapture::start(config(61, pattern), |_| {}, |_| {}).is_err());
+        let odd = CaptureTarget::TestPattern {
+            width: 641,
+            height: 360,
+        };
+        assert!(ScreenCapture::start(config(30, odd), |_| {}, |_| {}).is_err());
+    }
+
+    /// 실제 화면 캡처. 화면(Linux는 DISPLAY)이 있을 때만 돈다.
+    /// Linux CI에서는 Xvfb 안에서 돌려 X11 캡처 경로를 확인한다.
+    #[test]
+    fn real_screen_capture_when_display_available() {
+        if cfg!(target_os = "linux") && std::env::var_os("DISPLAY").is_none() {
+            eprintln!("DISPLAY가 없어 실제 화면 캡처 시험을 건너뜀");
+            return;
+        }
+        if std::env::var_os("JOJAL_SCREEN_TEST").is_none() {
+            eprintln!("JOJAL_SCREEN_TEST가 없어 실제 화면 캡처 시험을 건너뜀");
+            return;
+        }
+        let screens = list_sources(SourceKind::Screen).unwrap();
+        println!("화면 목록: {screens:?}");
+        assert!(!screens.is_empty(), "화면이 하나는 있어야 함");
+        let (tx, rx) = mpsc::channel();
+        let capture = ScreenCapture::start(
+            CaptureConfig {
+                target: CaptureTarget::Screen(None),
+                fps: 15,
+                max_size: (1920, 1080),
+                include_cursor: false,
+            },
+            move |f| {
+                let _ = tx.send((f.buffer.width(), f.buffer.height()));
+            },
+            |e| println!("캡처 이벤트: {e:?}"),
+        )
+        .unwrap();
+        let first = rx.recv_timeout(Duration::from_secs(5));
+        let counters = capture.counters();
+        capture.stop();
+        let (w, h) = first.expect("5초 안에 화면 한 장은 찍혀야 함");
+        println!("찍은 크기 {w}×{h}, {counters:?}");
+        assert!(w >= 64 && h >= 64);
+    }
+}
