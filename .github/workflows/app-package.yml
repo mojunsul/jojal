@@ -11,6 +11,7 @@ on:
       - "crates/app/**"
       - "crates/core/**"
       - "crates/protocol/**"
+      - "crates/signaling/**"
       - "vendor/**"
       - "packaging/**"
       - "Cargo.*"
