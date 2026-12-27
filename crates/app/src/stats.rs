@@ -2,7 +2,7 @@
 //!
 //! 프레임 하나가 지나는 길:
 //! 1. 만들어짐(시험 영상) 또는 받아서 풀림(되돌려 받기) → `captured_at`
-//! 2. RGBA로 바뀜 → `convert`
+//! 2. RGBA로 바뀜 → `convert` (GPU에서 색을 바꾸면 하는 일이 거의 없음)
 //! 3. UI 스레드가 이미지로 받아 화면 속성에 넣음 → [`VideoStats::on_shown`]
 //! 4. 화면에 그려짐 → [`VideoStats::on_rendered`] (GPU 그리기에서만 알 수 있음)
 //!
@@ -22,7 +22,7 @@ pub struct FrameMeta {
     pub id: u64,
     /// 만들어진(또는 보낸) 시각
     pub captured_at: Instant,
-    /// RGBA로 바꾸는 데 걸린 시간
+    /// 작업 스레드에서 RGBA로 바꾸는 데 걸린 시간
     pub convert: Duration,
     pub width: u32,
     pub height: u32,
@@ -40,6 +40,9 @@ struct Inner {
     intervals_ms: Vec<f32>,
     latencies_ms: Vec<f32>,
     converts_ms: Vec<f32>,
+    /// 지금 그리는 장을 그리기 시작한 때
+    draw_started: Option<Instant>,
+    draws_ms: Vec<f32>,
     cpu_samples: Vec<f32>,
     rss_samples_mb: Vec<f32>,
     last_size: (u32, u32),
@@ -109,10 +112,20 @@ impl VideoStats {
         }
     }
 
+    /// 화면 한 장을 그리기 시작한다 (GPU 그리기일 때 Slint가 부름).
+    pub fn on_render_started(&self) {
+        self.lock().draw_started = Some(Instant::now());
+    }
+
     /// 화면 한 장을 다 그렸다 (GPU 그리기일 때 Slint가 부름).
     pub fn on_rendered(&self) {
+        let now = Instant::now();
         let mut s = self.lock();
-        Self::present(&mut s, Instant::now());
+        if let Some(started) = s.draw_started.take() {
+            s.draws_ms
+                .push(now.duration_since(started).as_secs_f32() * 1000.0);
+        }
+        Self::present(&mut s, now);
     }
 
     fn present(s: &mut Inner, now: Instant) {
@@ -166,6 +179,7 @@ impl VideoStats {
             interval_ms: Percentiles::of(&s.intervals_ms),
             latency_ms: Percentiles::of(&s.latencies_ms),
             convert_ms: Percentiles::of(&s.converts_ms),
+            draw_ms: Percentiles::of(&s.draws_ms),
             cpu_percent: Percentiles::of(&s.cpu_samples),
             rss_mb: Percentiles::of(&s.rss_samples_mb),
             measured_at_render: self.has_render_hook(),
@@ -219,8 +233,10 @@ pub struct Summary {
     pub interval_ms: Percentiles,
     /// 만들어진(보낸) 때부터 그려질 때까지
     pub latency_ms: Percentiles,
-    /// RGBA 변환 시간 (프레임당)
+    /// 작업 스레드의 RGBA 변환 시간 (프레임당)
     pub convert_ms: Percentiles,
+    /// 화면 스레드가 화면 한 장을 그리는 시간. 텍스처 올리기가 들어간다 (GPU 그리기에서만 잼)
+    pub draw_ms: Percentiles,
     /// 이 프로세스의 CPU 사용률 (100% = 코어 하나)
     pub cpu_percent: Percentiles,
     /// 이 프로세스가 쓰는 실제 메모리
@@ -246,7 +262,7 @@ impl Summary {
              표시 {:.1}fps  (만듦 {:.1}, 버림 {})\n\
              간격 p95 {:.1}ms  최대 {:.1}ms  끊김 {}\n\
              지연 평균 {:.1}ms  p95 {:.1}ms\n\
-             변환 {:.2}ms  CPU {:.0}%  메모리 {:.0}MB",
+             변환 {:.2}ms  그리기 {:.2}ms  CPU {:.0}%  메모리 {:.0}MB",
             self.width,
             self.height,
             self.target_fps,
@@ -259,6 +275,7 @@ impl Summary {
             self.latency_ms.avg,
             self.latency_ms.p95,
             self.convert_ms.avg,
+            self.draw_ms.avg,
             self.cpu_percent.avg,
             self.rss_mb.max,
         )
@@ -322,6 +339,29 @@ mod tests {
         let s = stats.summary(30);
         assert_eq!(s.presented, 1);
         assert_eq!(s.produced, 1);
+    }
+
+    #[test]
+    fn drawing_time_is_from_start_to_end() {
+        let stats = VideoStats::new();
+        stats.set_render_hook(true);
+        stats.on_rendered();
+        assert_eq!(
+            stats.summary(30).draw_ms.max,
+            0.0,
+            "시작을 모르면 세지 않는다"
+        );
+        for ms in [20, 5] {
+            stats.on_render_started();
+            std::thread::sleep(Duration::from_millis(ms));
+            stats.on_rendered();
+            std::thread::sleep(Duration::from_millis(30));
+            stats.on_rendered();
+        }
+        let d = stats.summary(30).draw_ms;
+        assert!(d.max >= 20.0 && d.avg >= 12.0 && d.avg < d.max, "{d:?}");
+        stats.reset();
+        assert_eq!(stats.summary(30).draw_ms.max, 0.0);
     }
 
     #[test]
@@ -448,6 +488,10 @@ mod tests {
                 avg: 1.25,
                 ..Percentiles::default()
             },
+            draw_ms: Percentiles {
+                avg: 2.5,
+                ..Percentiles::default()
+            },
             cpu_percent: Percentiles {
                 avg: 42.0,
                 ..Percentiles::default()
@@ -478,7 +522,7 @@ mod tests {
              표시 30.0fps  (만듦 30.0, 버림 7)\n\
              간격 p95 40.0ms  최대 91.0ms  끊김 4\n\
              지연 평균 12.0ms  p95 13.0ms\n\
-             변환 1.25ms  CPU 42%  메모리 87MB"
+             변환 1.25ms  그리기 2.50ms  CPU 42%  메모리 87MB"
         );
     }
 

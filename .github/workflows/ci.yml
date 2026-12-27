@@ -140,6 +140,17 @@ jobs:
         env:
           JOJAL_SCREEN_TEST: "1"
         run: xvfb-run -a -s "-screen 0 1920x1080x24" cargo test -p jojal-core --lib real_screen -- --nocapture
+      # 진짜 창과 OpenGL로 영상을 그려, GPU가 바꾼 색이 CPU와 같은지 본다 (Linux는 Xvfb와 Mesa).
+      # Windows 러너는 OpenGL이 없어서, 예전 방식으로 돌아가 화면이 나오는지를 본다.
+      - name: 실제 창에 영상 그리기 시험
+        if: needs.changes.outputs.app == 'true'
+        timeout-minutes: 5
+        shell: bash
+        env:
+          JOJAL_WINDOW_TEST: "1"
+        run: |
+          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
+          run cargo test -p jojal-app --test gpu_video -- --nocapture --test-threads=1
       # 시스템 알림(전화, 친구 요청)을 실제로 띄워 본다. 러너의 알림 설정에 따라 실패할 수 있어 참고용이다.
       - name: 시스템 알림 시험 (Mac, Windows, 참고용)
         if: runner.os != 'Linux' && needs.changes.outputs.app == 'true'
@@ -169,16 +180,21 @@ jobs:
           out=$(run $app --home "$RUNNER_TEMP/jojal" --bench --seconds 10 --renderer software --report "bench-${RUNNER_OS}-software.json")
           echo "$out"
           { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - name: 1080p 영상 표시 측정 (GPU 그리기)
+      # 영상 색을 CPU에서 바꾸는 예전 방식과 GPU에서 바꾸는 방식을 같은 자리에서 견준다.
+      - name: 1080p 영상 표시 측정 (GPU 그리기, 색 바꾸기 CPU와 GPU)
         if: env.HEAVY == 'true'
         continue-on-error: true
         shell: bash
         run: |
           app=target/release/jojal-app
           run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
-          out=$(run $app --home "$RUNNER_TEMP/jojal" --bench --seconds 10 --renderer gpu --report "bench-${RUNNER_OS}-gpu.json")
-          echo "$out"
-          { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          for source in synthetic loopback; do
+            for frames in cpu auto; do
+              out=$(run $app --home "$RUNNER_TEMP/jojal" --bench --seconds 10 --renderer gpu --source $source --frames $frames --report "bench-${RUNNER_OS}-gpu-$source-$frames.json") || true
+              echo "$out"
+              { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            done
+          done
       - name: 1080p 압축 후 되돌려 받기 측정 (CPU 그리기)
         if: env.HEAVY == 'true'
         continue-on-error: true

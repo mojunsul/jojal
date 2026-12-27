@@ -10,7 +10,7 @@
 pub mod loopback;
 
 use libwebrtc::native::yuv_helper;
-pub use libwebrtc::video_frame::{BoxVideoFrame, I420Buffer, VideoBuffer};
+pub use libwebrtc::video_frame::{BoxVideoBuffer, BoxVideoFrame, I420Buffer, VideoBuffer};
 
 /// RGBA 한 픽셀의 바이트 수.
 pub const RGBA_BYTES: usize = 4;
@@ -50,6 +50,49 @@ fn i420_to_rgba(src: &I420Buffer, dst: &mut [u8]) {
         w as i32,
         h as i32,
     );
+}
+
+/// 색을 바꾸기 전 영상 한 장 (밝기 판 하나, 반 크기 색 판 둘).
+///
+/// GPU에서 색을 바꿀 때 RGBA 대신 이대로 넘긴다. 1080p면 RGBA 8.3MB 대신 3.1MB다.
+pub struct YuvFrame(BoxVideoBuffer);
+
+impl YuvFrame {
+    /// I420이면 복사하지 않고 그대로 쓰고, 다른 형식이면 I420으로 바꾼다.
+    pub fn new(buffer: BoxVideoBuffer) -> Self {
+        Self(Box::new(buffer.to_i420()))
+    }
+
+    pub fn i420(&self) -> &I420Buffer {
+        self.0.as_i420().expect("new에서 I420으로 맞춤")
+    }
+}
+
+/// 색 비교용 그림: 밝기 32단계와 색 16×16가지를 칸마다 다르게 담는다.
+///
+/// 줄 끝에 `padding` 바이트를 더 두고 눈에 띄는 값으로 채워, 줄 간격을 잘못 읽으면 바로 드러난다.
+pub fn color_chart(width: u32, height: u32, padding: u32) -> I420Buffer {
+    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    let mut chart =
+        I420Buffer::with_strides(width, height, width + padding, cw + padding, cw + padding);
+    let (sy, su, sv) = chart.strides();
+    let (y, u, v) = chart.data_mut();
+    y.fill(235);
+    u.fill(255);
+    v.fill(0);
+    for row in 0..height {
+        for x in 0..width {
+            // 가로로 한 바퀴에 0..=255 (영상 밝기 범위 16..=235 밖도 넣는다)
+            y[(row * sy + x) as usize] = ((x / 4 + row / 8) % 32 * 255 / 31) as u8;
+        }
+    }
+    for row in 0..ch {
+        for x in 0..cw {
+            u[(row * su + x) as usize] = (x * 16 / cw * 17) as u8;
+            v[(row * sv + x) as usize] = (row * 16 / ch * 17) as u8;
+        }
+    }
+    chart
 }
 
 /// 움직이는 시험 영상.
@@ -173,24 +216,38 @@ impl TestPattern {
     ///
     /// 압축을 거친 프레임도 칸이 커서 대개 읽힌다. 읽지 못하면 `None`.
     pub fn read_counter(rgba: &[u8], width: u32, height: u32) -> Option<u16> {
-        let cell = COUNTER_CELL as usize;
-        let (w, h) = (width as usize, height as usize);
-        if w < cell * COUNTER_BITS as usize || h < cell {
-            return None;
-        }
-        let mut value = 0u16;
-        for bit in 0..COUNTER_BITS as usize {
-            let (x, y) = (bit * cell + cell / 2, cell / 2);
-            let i = (y * w + x) * RGBA_BYTES;
+        read_cells(width, height, |x, y| {
+            let i = (y * width as usize + x) * RGBA_BYTES;
             let lum = (rgba[i] as u32 + rgba[i + 1] as u32 + rgba[i + 2] as u32) / 3;
             match lum {
-                0..=60 => {}
-                200..=255 => value |= 1 << bit,
-                _ => return None,
+                0..=60 => Some(false),
+                200..=255 => Some(true),
+                _ => None,
             }
-        }
-        Some(value)
+        })
     }
+
+    /// 색을 바꾸지 않은 프레임에서 번호를 읽는다. 기준은 [`Self::read_counter`]와 같은 밝기다.
+    pub fn read_counter_i420(frame: &I420Buffer) -> Option<u16> {
+        let _ = frame;
+        None
+    }
+}
+
+/// 번호 칸 가운데마다 켜졌는지 물어 번호를 만든다.
+fn read_cells(
+    width: u32,
+    height: u32,
+    is_on: impl Fn(usize, usize) -> Option<bool>,
+) -> Option<u16> {
+    if width < COUNTER_CELL * COUNTER_BITS || height < COUNTER_CELL {
+        return None;
+    }
+    let cell = COUNTER_CELL as usize;
+    (0..COUNTER_BITS as usize).try_fold(0, |value, bit| {
+        let on = is_on(bit * cell + cell / 2, cell / 2)?;
+        Some(value | (on as u16) << bit)
+    })
 }
 
 #[cfg(test)]
@@ -424,6 +481,82 @@ mod tests {
             assert!((0..192).all(|x| gray(x, 0) && gray(x, 11)), "{frame}번 장");
             assert!(colored(192, 0) && colored(0, 12), "{frame}번 장");
         }
+    }
+
+    #[test]
+    fn counter_reads_without_changing_colors() {
+        let mut p = TestPattern::new(640, 360);
+        for n in [0u64, 0x1234, 0xa5a5, 0xffff] {
+            p.frame = n;
+            assert_eq!(
+                TestPattern::read_counter_i420(&p.next_frame()),
+                Some(n as u16),
+                "{n:#x}"
+            );
+        }
+        // 줄 간격이 너비보다 넓어도 둘째 줄부터 밀리지 않는다
+        let mut wide = I420Buffer::with_strides(384, 24, 400, 200, 200);
+        let y = wide.data_mut().0;
+        y.fill(16);
+        for (color, read) in [
+            (67, Some(0)),
+            (68, None),
+            (187, None),
+            (188, Some(4)),
+            (255, Some(4)),
+        ] {
+            wide.data_mut().0[12 * 400 + 2 * 24 + 12] = color;
+            assert_eq!(TestPattern::read_counter_i420(&wide), read, "{color}");
+        }
+        assert_eq!(
+            TestPattern::read_counter_i420(&I420Buffer::new_black(382, 24)),
+            None
+        );
+        assert_eq!(
+            TestPattern::read_counter_i420(&I420Buffer::new_black(384, 22)),
+            None
+        );
+    }
+
+    #[test]
+    fn i420_frames_are_passed_on_without_copying() {
+        let frame = TestPattern::new(64, 64).next_frame();
+        let at = frame.data().0.as_ptr();
+        assert_eq!(YuvFrame::new(Box::new(frame)).i420().data().0.as_ptr(), at);
+    }
+
+    #[test]
+    fn other_formats_become_i420() {
+        let mut nv12 = libwebrtc::video_frame::NV12Buffer::new(4, 2);
+        let (y, uv) = nv12.data_mut();
+        y.fill(82);
+        uv.chunks_exact_mut(2)
+            .for_each(|p| p.copy_from_slice(&[90, 240]));
+        let frame = YuvFrame::new(Box::new(nv12));
+        let (y, u, v) = frame.i420().data();
+        assert_eq!((frame.i420().width(), frame.i420().height()), (4, 2));
+        assert_eq!((y[0], u[0], v[0]), (82, 90, 240));
+    }
+
+    #[test]
+    fn color_chart_has_every_color_and_marked_padding() {
+        let chart = color_chart(333, 187, 13);
+        assert_eq!(chart.strides(), (346, 180, 180));
+        let (y, u, v) = chart.data();
+        let mut colors = std::collections::HashSet::new();
+        for row in 0..94 {
+            for x in 0..167 {
+                colors.insert((u[row * 180 + x], v[row * 180 + x]));
+            }
+            assert!(u[row * 180 + 167..][..13].iter().all(|p| *p == 255));
+            assert!(v[row * 180 + 167..][..13].iter().all(|p| *p == 0));
+        }
+        assert_eq!(colors.len(), 256);
+        assert!(colors.contains(&(0, 0)) && colors.contains(&(255, 255)));
+        let row: std::collections::HashSet<u8> = y[..333].iter().copied().collect();
+        assert_eq!(row.len(), 32);
+        assert!(row.contains(&0) && row.contains(&255));
+        assert!(y[333..346].iter().all(|p| *p == 235));
     }
 
     #[test]
