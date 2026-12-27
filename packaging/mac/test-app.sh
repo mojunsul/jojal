@@ -31,5 +31,4 @@ wait_log "$home/logs/jojal.log"
 # 앱의 "시험용으로 하나 더 열기" 단추가 하는 일
 open -n "$app" --args --home "$home" --test-person
 wait_log "$home/test-2/logs/jojal.log"
-screencapture -x "${SHOT:-$work/shot.png}" || true
 pkill -x Jojal
