@@ -630,8 +630,8 @@ impl Lobby {
     }
 
     /// 태그가 길어지면서 버린 요청이 있으면 한 번 알리고, 다시 알리지 않게 저장한다.
-    fn explain_outdated_requests(&mut self) {
-        let names = std::mem::take(&mut self.social.outdated);
+    fn explain_outdated_requests(&self) {
+        let (_, names) = self.profile.load_social_and_outdated();
         if names.is_empty() {
             return;
         }
