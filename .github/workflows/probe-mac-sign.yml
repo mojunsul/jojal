@@ -9,4 +9,27 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sw_vers; packaging/mac/test-sign.sh
+      - run: |
+          set -x +e
+          mkdir bin; printf '#!/bin/sh\n[ -s k ] || cat > k\n' > bin/pbcopy; printf '#!/bin/sh\n' > bin/open; chmod +x bin/*
+          echo | PATH=$PWD/bin:$PATH packaging/mac/new-signing-key.sh >/dev/null
+          /usr/bin/openssl base64 -d -A < k > key.pem
+          P=abc /usr/bin/openssl pkcs12 -export -in key.pem -out k.p12 -passout env:P
+          kc=$PWD/s.keychain-db
+          security create-keychain -p abc $kc; security unlock-keychain -p abc $kc; security set-keychain-settings $kc
+          security import k.p12 -k $kc -P abc -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k abc $kc >/dev/null
+          security find-identity $kc; security find-identity -p codesigning $kc
+          id=$(/usr/bin/openssl x509 -in key.pem -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+          security list-keychains -d user
+          cp /bin/ls a; t() { codesign -f --timestamp=none "$@" a; codesign -d -r- a; }
+          echo "VAR name, no list"; t --keychain $kc -s "Jojal Code Signing"
+          security list-keychains -d user -s $kc $(security list-keychains -d user | tr -d '"')
+          security list-keychains -d user
+          echo "VAR id, list";  t --keychain $kc -s $id
+          echo "VAR id, list, no --keychain";  t -s $id
+          echo "VAR name, list";  t --keychain $kc -s "Jojal Code Signing"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain key.pem
+          echo "VAR id, trusted";  t --keychain $kc -s $id
+          security delete-keychain $kc;  security list-keychains -d user
+          true
