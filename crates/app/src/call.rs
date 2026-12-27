@@ -14,7 +14,7 @@ use slint::{Model, VecModel, Weak};
 use tokio::sync::mpsc;
 
 use crate::share::{show_remote, RemoteSlot};
-use crate::{AppWindow, ChatLine};
+use crate::{AppWindow, ChatLine, PeerItem};
 
 /// UI가 통화 조종 태스크에 보내는 일.
 #[derive(Debug)]
@@ -170,8 +170,10 @@ async fn run(
                         }
                         show_event(&window, ev);
                         let showing = remote_sharing;
+                        let sharer = remote.sharer().unwrap_or_default();
                         ui(&window, move |w| {
                             w.set_remote_sharing(showing);
+                            w.set_remote_sharer(sharer.into());
                             if !showing && !w.get_sharing() {
                                 w.set_share_stats("".into());
                             }
@@ -260,9 +262,7 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         }
         CallEvent::WaitingForFriend => ui(window, |w| {
             w.set_status_text("친구를 기다리는 중...".into());
-            w.set_peer_state("기다리는 중".into());
-            w.set_peer_connected(false);
-            w.set_chat_ready(false);
+            w.set_idle_text("친구를 기다리는 중".into());
         }),
         CallEvent::StrangerIgnored { key } => {
             let short = key.short();
@@ -273,18 +273,14 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
             });
         }
         CallEvent::Connecting { name } => ui(window, move |w| {
-            w.set_peer_name(name.clone().into());
-            w.set_peer_state("연결하는 중".into());
-            w.set_peer_connected(false);
+            upsert_peer(w, &name, "연결하는 중", false);
             w.set_status_text(format!("{name} 님과 연결하는 중...").into());
         }),
         CallEvent::Connected { name, elapsed } => {
             let ms = elapsed.as_millis();
             ui(window, move |w| {
-                w.set_peer_name(name.clone().into());
-                w.set_peer_state(format!("직접 연결됨 ({ms}ms)").into());
-                w.set_peer_connected(true);
-                w.set_status_text(format!("{name} 님과 통화 중").into());
+                upsert_peer(w, &name, &format!("직접 연결됨 ({ms}ms)"), true);
+                w.set_status_text(call_status(w).into());
             });
         }
         CallEvent::ChatReady { .. } => ui(window, |w| w.set_chat_ready(true)),
@@ -293,6 +289,7 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         // 받은 화면은 통화 조종 태스크가 따로 그린다.
         CallEvent::RemoteVideo { .. } => {}
         CallEvent::RemoteShare { name, sharing } => ui(window, move |w| {
+            set_peer_sharing(w, &name, sharing);
             w.set_status_text(
                 if sharing {
                     format!("{name} 님이 화면을 공유하고 있어요")
@@ -324,15 +321,15 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
             );
         }),
         CallEvent::PeerLeft { name } => ui(window, move |w| {
-            w.set_peer_state("나갔어요".into());
-            w.set_peer_connected(false);
-            w.set_chat_ready(false);
+            remove_peer(w, &name);
+            if w.get_peers().row_count() == 0 {
+                w.set_idle_text("친구가 모두 나갔어요".into());
+            }
             w.set_status_text(format!("{name} 님이 나갔어요").into());
         }),
         CallEvent::ConnectionLost { name, reason } => ui(window, move |w| {
-            w.set_peer_connected(false);
-            w.set_chat_ready(false);
-            w.set_peer_state("연결 끊김".into());
+            // 다시 연결을 시도하므로 칸은 남겨 둔다.
+            upsert_peer(w, &name, "연결 끊김", false);
             w.set_status_text(format!("{name} 님과 연결이 끊겼어요: {reason}").into());
         }),
         CallEvent::Warning(msg) => ui(window, move |w| w.set_status_text(msg.into())),
@@ -353,10 +350,89 @@ fn reset_share(w: &AppWindow) {
 }
 
 fn reset_peer(w: &AppWindow) {
-    w.set_peer_name("".into());
-    w.set_peer_state("통화 전".into());
-    w.set_peer_connected(false);
-    w.set_chat_ready(false);
+    with_peers(w, |model| model.clear());
+    w.set_idle_text("통화 전".into());
+    w.set_remote_sharer("".into());
+    refresh_connected(w);
+}
+
+/// 친구 칸을 이름으로 찾아 고치거나 새로 넣는다.
+fn upsert_peer(w: &AppWindow, name: &str, state: &str, connected: bool) {
+    with_peers(w, |model| {
+        let item = |sharing| PeerItem {
+            name: name.into(),
+            state_text: state.into(),
+            connected,
+            sharing,
+        };
+        match find_peer(model, name) {
+            Some(i) => {
+                let sharing = model.row_data(i).map(|p| p.sharing).unwrap_or(false);
+                model.set_row_data(i, item(sharing));
+            }
+            None => model.push(item(false)),
+        }
+    });
+    refresh_connected(w);
+}
+
+fn set_peer_sharing(w: &AppWindow, name: &str, sharing: bool) {
+    with_peers(w, |model| {
+        if let Some(i) = find_peer(model, name) {
+            if let Some(mut p) = model.row_data(i) {
+                p.sharing = sharing;
+                model.set_row_data(i, p);
+            }
+        }
+    });
+}
+
+fn remove_peer(w: &AppWindow, name: &str) {
+    with_peers(w, |model| {
+        if let Some(i) = find_peer(model, name) {
+            model.remove(i);
+        }
+    });
+    refresh_connected(w);
+}
+
+fn find_peer(model: &VecModel<PeerItem>, name: &str) -> Option<usize> {
+    model.iter().position(|p| p.name == name)
+}
+
+fn with_peers(w: &AppWindow, f: impl FnOnce(&VecModel<PeerItem>)) {
+    let current = w.get_peers();
+    if let Some(model) = current.as_any().downcast_ref::<VecModel<PeerItem>>() {
+        f(model);
+        return;
+    }
+    let model = std::rc::Rc::new(VecModel::<PeerItem>::default());
+    f(&model);
+    w.set_peers(model.into());
+}
+
+/// 연결된 친구가 한 명이라도 있으면 상태 점을 켜고 채팅을 연다.
+fn refresh_connected(w: &AppWindow) {
+    let any = w.get_peers().iter().any(|p| p.connected);
+    w.set_peer_connected(any);
+    if !any {
+        w.set_chat_ready(false);
+    }
+}
+
+/// "OO 님과 통화 중" 또는 "N명과 통화 중".
+fn call_status(w: &AppWindow) -> String {
+    let names: Vec<String> = w
+        .get_peers()
+        .iter()
+        .filter(|p| p.connected)
+        .map(|p| p.name.to_string())
+        .collect();
+    match names.as_slice() {
+        [] => "친구를 기다리는 중...".to_owned(),
+        [one] => format!("{one} 님과 통화 중"),
+        _ => format!("{}명과 통화 중", names.len()),
+    }
 }
 
 fn push_chat(w: &AppWindow, who: &str, text: &str, mine: bool) {
