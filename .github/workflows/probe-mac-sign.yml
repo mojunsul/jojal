@@ -1,0 +1,12 @@
+name: probe mac sign
+on:
+  push:
+    branches: [probe/mac-sign]
+permissions:
+  contents: read
+jobs:
+  t:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sw_vers; packaging/mac/test-sign.sh
