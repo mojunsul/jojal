@@ -133,6 +133,14 @@ jobs:
         env:
           JOJAL_SCREEN_TEST: "1"
         run: xvfb-run -a -s "-screen 0 1920x1080x24" cargo test -p jojal-core --lib real_screen -- --nocapture
+      # 시스템 알림(전화, 친구 요청)을 실제로 띄워 본다. 러너의 알림 설정에 따라 실패할 수 있어 참고용이다.
+      - name: 시스템 알림 시험 (Mac, Windows, 참고용)
+        if: runner.os != 'Linux' && needs.changes.outputs.app == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          JOJAL_NOTIFY_TEST: "1"
+        run: cargo test -p jojal-app real_notification
       - name: 실행 파일 크기 (release)
         if: env.HEAVY == 'true'
         shell: bash

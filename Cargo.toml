@@ -22,6 +22,10 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+# 태그 계산(해시 만여 번)이 개발 빌드에서도 느리지 않게 한다.
+[profile.dev.package.sha2]
+opt-level = 3
+
 # M5: 포워더가 받은 화면을 풀지 않고(암호문 그대로) 넘기려면 webrtc-sys에 작은 C++ 패치가 필요하다.
 # 패치한 사본을 vendor/에 두고 crates.io 판 대신 쓴다. 무엇을 고쳤는지와 판 올리는 법은 vendor/PATCHES.md.
 [patch.crates-io]
