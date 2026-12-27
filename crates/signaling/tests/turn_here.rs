@@ -108,10 +108,18 @@ async fn the_home_address_is_found_and_followed() {
     assert!(announces(&addr, A).await, "주소를 알아내지 못함");
     *says.lock().unwrap() = Some(B);
     assert!(announces(&addr, B).await, "바뀐 주소를 따라가지 못함");
-    // 잠깐 물어볼 수 없어도 알던 주소를 쓴다.
+}
+
+#[tokio::test]
+async fn a_known_address_is_kept_while_the_stun_server_is_silent() {
+    let says = Arc::new(Mutex::new(Some(A)));
+    let addr = start(vec![stun(says.clone()).await]).await;
+    assert!(announces(&addr, A).await);
     *says.lock().unwrap() = None;
-    sleep(Duration::from_millis(400)).await;
-    assert!(announces(&addr, B).await);
+    // 한 번 묻고 포기하는 데 3초쯤 걸린다.
+    sleep(Duration::from_millis(3500)).await;
+    let turn = turn_for(&addr, "127.0.0.1").await.expect("주소를 잊음");
+    assert_eq!(turn.urls, [format!("turn:{A}:3478")]);
 }
 
 #[tokio::test]
