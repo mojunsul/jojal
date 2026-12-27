@@ -103,6 +103,9 @@ pub struct CaptureConfig {
     pub max_size: (u32, u32),
     /// 마우스 커서를 함께 찍을지
     pub include_cursor: bool,
+    /// 컴퓨터 소리도 함께 보낼지 (시험 영상이면 시험음). 우리 앱 소리는 뺀다.
+    /// 녹음하지 못하면 화면만 보내고 [`crate::call::CallEvent::Warning`]으로 알린다.
+    pub audio: bool,
 }
 
 impl Default for CaptureConfig {
@@ -112,6 +115,7 @@ impl Default for CaptureConfig {
             fps: DEFAULT_FPS,
             max_size: (1920, 1080),
             include_cursor: true,
+            audio: false,
         }
     }
 }
@@ -1106,6 +1110,7 @@ mod tests {
                 fps: 30,
                 max_size: (1920, 1080),
                 include_cursor: false,
+                audio: false,
             },
             move |f| {
                 let _ = tx.send((f.buffer.width(), f.buffer.height()));
@@ -1149,6 +1154,7 @@ mod tests {
                 fps: 10,
                 max_size: (1280, 720),
                 include_cursor: false,
+                audio: false,
             },
             move |f| {
                 let _ = tx.send((f.buffer.width(), f.buffer.height()));
@@ -1168,6 +1174,7 @@ mod tests {
             fps,
             max_size: (1920, 1080),
             include_cursor: false,
+            audio: false,
         };
         let pattern = CaptureTarget::TestPattern {
             width: 640,
@@ -1204,6 +1211,7 @@ mod tests {
                 fps: 15,
                 max_size: (1920, 1080),
                 include_cursor: false,
+                audio: false,
             },
             move |f| {
                 let _ = tx.send((f.buffer.width(), f.buffer.height()));
@@ -1348,6 +1356,7 @@ mod tests {
                     fps: 60,
                     max_size,
                     include_cursor: false,
+                    audio: false,
                 },
                 |_| {},
                 |_| {},

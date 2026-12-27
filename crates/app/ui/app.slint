@@ -331,6 +331,8 @@ export component AppWindow inherits Window {
     callback refresh-share-sources();
     // 공유할 대상을 고르는 큰 창
     in-out property <bool> share-picker-open;
+    // 컴퓨터 소리도 함께 보낼지 (우리 앱 소리는 뺀다)
+    in-out property <bool> share-audio: true;
     callback start-share();
     callback cancel-share-picker();
     // 친구 칸의 단추 (이름으로)
@@ -971,6 +973,10 @@ export component AppWindow inherits Window {
                         model: root.share-fps-options;
                         current-index <=> root.share-fps-index;
                         width: 96px;
+                    }
+                    CheckBox {
+                        text: "컴퓨터 소리도 보내기";
+                        checked <=> root.share-audio;
                     }
                     Rectangle { horizontal-stretch: 1; }
                     Button {

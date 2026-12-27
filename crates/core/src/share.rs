@@ -19,7 +19,10 @@ use libwebrtc::video_stream::native::NativeVideoStream;
 use libwebrtc::video_track::RtcVideoTrack;
 use serde::{Deserialize, Serialize};
 
+use libwebrtc::audio_source::native::NativeAudioSource;
+
 use crate::capture::{CaptureConfig, CaptureEvent, ScreenCapture};
+use crate::share_audio::{RunningShareAudio, ShareAudioFeed};
 
 /// 제어용 데이터 채널 이름.
 pub(crate) const CONTROL_LABEL: &str = "jojal-control";
@@ -115,7 +118,10 @@ impl RemoteVideo {
 pub(crate) struct LocalShare {
     /// 연결마다 만드는 화면 트랙이 프레임을 받는 곳 (통화 내내 하나)
     pub(crate) source: NativeVideoSource,
+    /// 연결마다 만드는 공유 소리 트랙이 소리를 받는 곳 (통화 내내 하나)
+    pub(crate) audio_source: NativeAudioSource,
     capture: Mutex<Option<ScreenCapture>>,
+    audio: Mutex<Option<RunningShareAudio>>,
 }
 
 impl LocalShare {
@@ -139,7 +145,9 @@ impl LocalShare {
         });
         Arc::new(Self {
             source,
+            audio_source: crate::share_audio::new_source(),
             capture: Mutex::new(None),
+            audio: Mutex::new(None),
         })
     }
 
@@ -151,12 +159,19 @@ impl LocalShare {
     }
 
     /// 캡처를 시작해 찍은 화면을 트랙에 넣는다. 이미 공유 중이면 먼저 멈춘다.
+    ///
+    /// `config.audio`이면 소리도 함께 넣는다. 소리를 녹음하지 못하면 화면은 그대로 보내고
+    /// `on_audio_problem`으로 까닭을 알린다 (시작할 때도, 도중에 멈출 때도).
     pub(crate) fn start(
         &self,
         config: CaptureConfig,
         on_event: impl FnMut(CaptureEvent) + Send + 'static,
+        on_audio_problem: impl Fn(String) + Send + Sync + 'static,
     ) -> Result<()> {
         self.stop();
+        let feed = config
+            .audio
+            .then(|| ShareAudioFeed::for_target(&config.target));
         let source = self.source.clone();
         let capture = ScreenCapture::start(
             config,
@@ -171,11 +186,25 @@ impl LocalShare {
             on_event,
         )?;
         *self.capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture);
+        if let Some(feed) = feed {
+            let on_problem: crate::share_audio::OnProblem = Arc::new(on_audio_problem);
+            match crate::share_audio::start(feed, self.audio_source.clone(), on_problem.clone()) {
+                Ok(running) => {
+                    *self.audio.lock().unwrap_or_else(|e| e.into_inner()) = Some(running);
+                }
+                Err(reason) => {
+                    log::warn!("공유 소리를 보내지 못함: {reason}");
+                    on_problem(reason);
+                }
+            }
+        }
         Ok(())
     }
 
     /// 캡처를 멈춘다. 공유 중이었으면 `true`.
     pub(crate) fn stop(&self) -> bool {
+        // 소리를 먼저 멈춘다 (버리면 녹음과 넘기기가 멈춘다)
+        drop(self.audio.lock().unwrap_or_else(|e| e.into_inner()).take());
         let taken = self
             .capture
             .lock()
@@ -334,9 +363,13 @@ mod tests {
 
         let (tx, rx) = std::sync::mpsc::channel();
         share
-            .start(pattern(60), move |e| {
-                let _ = tx.send(e);
-            })
+            .start(
+                pattern(60),
+                move |e| {
+                    let _ = tx.send(e);
+                },
+                |_| {},
+            )
             .unwrap();
         assert!(share.is_sharing());
         let wait = std::time::Duration::from_secs(10);
@@ -353,13 +386,13 @@ mod tests {
         }
 
         // 다시 시작하면 앞의 캡처는 끝난다 (알림 통로가 닫힘)
-        share.start(pattern(1), |_| {}).unwrap();
+        share.start(pattern(1), |_| {}, |_| {}).unwrap();
         assert!(rx.recv_timeout(wait).is_err());
         assert!(share.is_sharing());
         assert!(share.stop());
         assert!(!share.is_sharing());
         // 시작하지 못하면 공유 중으로 남지 않는다
-        assert!(share.start(pattern(0), |_| {}).is_err());
+        assert!(share.start(pattern(0), |_| {}, |_| {}).is_err());
         assert!(!share.is_sharing());
     }
 }

@@ -647,14 +647,24 @@ async fn offer_and_answer_set_up_everything() {
         assert_eq!(encoding.max_framerate, Some(60.0));
         let session = s.s(&other);
         assert!(session.remote_session.is_some());
-        // 소리와 화면 모두 암호화한다
-        assert_eq!(session.sender_cryptors.len(), 2);
-        assert_eq!(session.receiver_cryptors.len(), 2);
+        // 마이크 소리, 화면, 공유 소리 모두 암호화한다
+        assert_eq!(session.sender_cryptors.len(), 3);
+        assert_eq!(session.receiver_cryptors.len(), 3);
+        // 공유 소리는 음악이 뭉개지지 않게 목소리(32kbps)보다 넉넉히 보낸다
+        let share_audio = session.share_audio_sender.clone().expect("공유 소리 자리");
+        assert_eq!(
+            share_audio.parameters().encodings[0].max_bitrate,
+            Some(crate::share_audio::SHARE_AUDIO_MAX_BITRATE)
+        );
+        assert_eq!(
+            share_audio.track().map(|t| t.id()).as_deref(),
+            Some(crate::share_audio::SHARE_AUDIO_TRACK)
+        );
         assert!(session.video_sender_cryptor.is_some());
         assert!(session.local_track.is_some());
         assert!(session.control_channel.is_some() && session.probe_channel.is_some());
         s.e.attach_cryptors(&other);
-        assert_eq!(s.s(&other).sender_cryptors.len(), 2, "한 번만 붙인다");
+        assert_eq!(s.s(&other).sender_cryptors.len(), 3, "한 번만 붙인다");
     }
     assert!(a.s(&kb).offerer && !b.s(&ka).offerer);
     // 이미 응답을 받은 뒤에 온 응답은 무시한다
@@ -783,6 +793,18 @@ async fn pictures_wait_for_the_key_even_if_the_engine_is_late() {
         s.e.share.stop();
         s.e.teardown_all();
     }
+}
+
+#[tokio::test]
+async fn share_audio_problem_is_told_and_the_screen_goes_on() {
+    let mut s = Side::new();
+    s.e.on_share_audio_problem("이 운영체제에서는 컴퓨터 소리를 녹음할 수 없어요".into());
+    assert_eq!(
+        s.log(),
+        [
+            r#"Warning("컴퓨터 소리는 보내지 못해요 (이 운영체제에서는 컴퓨터 소리를 녹음할 수 없어요). 화면만 공유해요.")"#
+        ]
+    );
 }
 
 #[tokio::test]

@@ -114,6 +114,7 @@ fn wire_buttons(window: &AppWindow, commands: &UnboundedSender<UiCommand>) {
         let _ = tx.send(UiCommand::StartShare(CaptureConfig {
             target,
             fps,
+            audio: w.get_share_audio(),
             ..CaptureConfig::default()
         }));
     });
@@ -407,6 +408,28 @@ mod tests {
             w.set_share_source_index(2);
             set_targets(&w, found_targets(false, vec![], vec![]));
             assert_eq!(w.get_share_source_index(), 0);
+        });
+    }
+
+    #[test]
+    fn computer_sound_can_be_switched_off_in_the_picker() {
+        on_ui(|| {
+            let w = window();
+            let (tx, mut commands) = unbounded_channel();
+            wire_buttons(&w, &tx);
+            set_targets(&w, initial_targets(false));
+            assert!(w.get_share_audio(), "컴퓨터 소리는 기본으로 함께 보낸다");
+            let mut start = |audio| {
+                w.set_share_picker_open(true);
+                w.set_share_audio(audio);
+                w.invoke_start_share();
+                match commands.try_recv() {
+                    Ok(UiCommand::StartShare(c)) => c.audio,
+                    _ => panic!("공유를 시작하지 않음"),
+                }
+            };
+            assert!(start(true));
+            assert!(!start(false));
         });
     }
 

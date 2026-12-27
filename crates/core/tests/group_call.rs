@@ -262,6 +262,7 @@ async fn four_friends_form_a_full_mesh() {
             fps: 15,
             max_size: (1920, 1080),
             include_cursor: false,
+            audio: false,
         })
         .unwrap();
     for member in m.iter_mut().filter(|x| x.name != "나") {
