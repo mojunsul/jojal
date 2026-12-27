@@ -405,6 +405,8 @@ pub struct PeerUplink {
 const TURN_MAX_HEIGHT: u32 = 720;
 /// TURN을 거치는 화면 공유의 비트레이트 상한
 const TURN_MAX_BITRATE_BPS: u64 = 1_500_000;
+/// 업로드를 직접 정하지 않았을 때, 대역폭 때문에 화질을 낮추는 것이 이만큼 이어지면 업로드가 모자라다고 본다.
+const LIMITED_FOR: Duration = Duration::from_secs(6);
 
 /// 내 업로드를 재는 간격
 const UPLINK_INTERVAL: Duration = Duration::from_secs(2);
@@ -603,6 +605,10 @@ pub async fn start_call(
         probing: None,
         probed: HashSet::new(),
         last_probe: None,
+        limited_since: None,
+        capacity_forward: false,
+        retired: Vec::new(),
+        closing: false,
         tone_task,
         pc_tx,
         events: events_tx,
@@ -710,6 +716,8 @@ struct Session {
     forwarding_to: bool,
     /// 포워딩(시청자 쪽): 이 친구(포워더)를 거쳐 받는 화면의 주인
     receiving_via: Option<PublicKey>,
+    /// 바꿔 끼운 뒤의 옛 풀기. libwebrtc가 아직 쓸 수 있어 이 연결을 닫은 뒤에 버린다.
+    retired_cryptors: Vec<FrameCryptor>,
     /// 상대가 보내는 채팅·제어 메시지 속도 제한
     inbox: Inbox,
 }
@@ -786,6 +794,14 @@ struct Engine {
     probed: HashSet<PublicKey>,
     /// 내가 마지막으로 업로드를 재 준 상대와 시각
     last_probe: Option<(PublicKey, Instant)>,
+    /// 화면을 보내는 연결이 대역폭 때문에 화질을 낮추기 시작한 시각
+    limited_since: Option<Instant>,
+    /// 업로드가 모자라서 포워딩 중 (이번 공유 동안 이어 간다)
+    capacity_forward: bool,
+    /// 다 쓴 암호화 객체와 넘기던 트랙. libwebrtc가 아직 쓸 수 있어 통화가 끝날 때 버린다.
+    retired: Vec<Box<dyn std::any::Any + Send>>,
+    /// 통화를 끝내는 중
+    closing: bool,
     /// 시험음 모드에서 소리를 계속 넣는 태스크
     tone_task: Option<JoinHandle<()>>,
     pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
@@ -1552,6 +1568,8 @@ impl Engine {
             self.resume_all_direct();
             self.probed.clear();
             self.probing = None;
+            self.capacity_forward = false;
+            self.limited_since = None;
         }
         if !sharing {
             self.emit(CallEvent::ShareStopped { reason });
@@ -1675,6 +1693,7 @@ impl Engine {
                 direct_paused: false,
                 forwarding_to: false,
                 receiving_via: None,
+                retired_cryptors: Vec::new(),
                 inbox: Inbox::new(),
             },
         );
@@ -2043,8 +2062,15 @@ impl Engine {
                 continue;
             };
             let mut route_changed = false;
+            let max = self.share_settings.max_bitrate_bps;
             if let Some(s) = self.sessions.get_mut(&peer) {
-                if let Some(sample) = crate::quality::link_sample(&raw, &mut s.uplink_history) {
+                let cap = if s.relayed {
+                    max.min(TURN_MAX_BITRATE_BPS)
+                } else {
+                    max
+                } as f64;
+                if let Some(sample) = crate::quality::link_sample(&raw, &mut s.uplink_history, cap)
+                {
                     route_changed = s.relayed != sample.relayed;
                     s.relayed = sample.relayed;
                     samples.push(sample);
@@ -2067,6 +2093,13 @@ impl Engine {
         };
         if turn != self.announced_turn {
             self.announced_uplink = None;
+        }
+        // 화면을 보내는 연결 중 하나라도 대역폭이 모자라면 그때부터 잰다.
+        let limited = self.sharing && samples.iter().any(|s| s.video_limited);
+        match (limited, self.limited_since) {
+            (true, None) => self.limited_since = Some(Instant::now()),
+            (false, Some(_)) => self.limited_since = None,
+            _ => {}
         }
         let now = Instant::now();
         self.uplink.update(now, &samples);
@@ -2121,14 +2154,27 @@ impl Engine {
             return;
         }
         let need = self.share_settings.max_bitrate_bps;
-        self.maybe_probe(me.bps, need, &viewers);
+        // 업로드를 직접 정하지 않았으면, 실제로 대역폭이 모자라 화질을 낮추는 것이 몇 초 이어질 때만
+        // 업로드가 모자라다고 본다. 혼잡 제어의 추정값은 보내는 양을 따라 올라가서, 넉넉한 회선에서도
+        // 시청자 수만큼 넉넉하게 나오지 않기 때문이다. 한 번 그래서 포워딩을 쓰면 이번 공유 동안은 이어 간다.
+        let evidence = self
+            .limited_since
+            .is_some_and(|t| now.duration_since(t) >= LIMITED_FOR);
+        let me_bps =
+            if me.basis == crate::relay::UplinkBasis::Set || evidence || self.capacity_forward {
+                me.bps
+            } else {
+                u64::MAX
+            };
+        self.maybe_probe(me_bps, need, &viewers);
         let previous = self
             .planner
             .current()
             .and_then(|(_, p)| p.forwarder().copied());
-        let Some((epoch, plan)) = self.planner.update(now, me.bps, need, &viewers) else {
+        let Some((epoch, plan)) = self.planner.update(now, me_bps, need, &viewers) else {
             return;
         };
+        self.capacity_forward = me_bps != u64::MAX && plan.forwarder().is_some();
         self.on_plan_adopted(previous, &plan);
         let (forwarder, via, short) = match &plan {
             RelayPlan::Direct => (None, vec![], false),
@@ -2227,10 +2273,13 @@ impl Engine {
     }
 
     fn teardown_all(&mut self) {
+        self.closing = true;
         let peers: Vec<PublicKey> = self.sessions.keys().copied().collect();
         for peer in peers {
             self.teardown(&peer);
         }
+        // 모든 연결을 닫은 뒤에 버린다.
+        self.retired.clear();
     }
 }
 
