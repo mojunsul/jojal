@@ -257,6 +257,32 @@ fn sharing_my_screen_and_theirs() {
 }
 
 #[test]
+fn share_button_works_again_after_the_picker_is_cancelled() {
+    on_ui(|| {
+        let w = window();
+        w.set_call_phase("in-call".into());
+        // 공유 버튼을 누르면 시작하는 동안 회색이 된다.
+        w.set_share_starting(true);
+        // macOS 고르기 화면을 취소하면 캡처가 멈춘다.
+        let text = show(
+            &w,
+            CallEvent::ShareStopped {
+                reason: Some("macOS 고르기 화면에서 고르지 않았어요".into()),
+            },
+        );
+        assert_eq!(
+            text,
+            "화면 공유가 멈췄어요: macOS 고르기 화면에서 고르지 않았어요"
+        );
+        assert!(!w.get_sharing());
+        assert!(
+            !w.get_share_starting(),
+            "공유 버튼을 다시 누를 수 있어야 함"
+        );
+    });
+}
+
+#[test]
 fn everything_is_cleared_when_the_call_stops() {
     on_ui(|| {
         let w = window();

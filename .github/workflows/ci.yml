@@ -235,3 +235,5 @@ jobs:
           tool: cargo-audit
       - name: cargo audit
         run: cargo audit
+      - name: 빼 둔 경고를 계속 빼도 되는지 보기
+        run: .github/check-ignored-advisories.sh
