@@ -64,7 +64,7 @@ if server public "$host" 2>/dev/null; then fail "설치하기 전인데 켜짐";
 sudo --preserve-env=JOJAL_RELEASE_URL bash "$www/jojal-server" install --port "$sport" || fail "설치"
 echo '# keep' | sudo tee -a "$conf" >/dev/null
 before=$(sudo cat "$conf")
-if jojal-server status | grep -q wss://; then fail "공개 주소가 나옴"; fi
+if grep -q wss:// <<<"$(jojal-server status)"; then fail "공개 주소가 나옴"; fi
 ok "설치만 하면 공개되지 않음"
 
 step "잘못된 주소는 거절하고 설정을 그대로 둠"
