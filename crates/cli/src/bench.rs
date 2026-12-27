@@ -91,6 +91,7 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
         ice_servers: vec![],
         audio: AudioMode::Synthetic,
         share,
+        hide_ip: false,
     };
     let friends = |name: &str, id: &Identity| -> Result<Friends> {
         let mut f = Friends::default();

@@ -244,6 +244,8 @@ pub struct CallStats {
     pub available_outgoing_bps: Option<f64>,
     /// 왕복 시간 (밀리초)
     pub rtt_ms: Option<f64>,
+    /// 지금 쓰는 길: 내 쪽 후보 종류 ("host" 같은 공유기 안 직접, "srflx" 공유기 밖 직접, "relay" TURN 중계)
+    pub route: Option<String>,
 }
 
 impl CallStats {
@@ -330,6 +332,7 @@ pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallS
             .unwrap_or_default()
     };
     let mut out = CallStats::default();
+    let mut local_candidate_id = None;
     for s in stats {
         match s {
             RtcStats::OutboundRtp(o) if o.stream.kind == "video" => {
@@ -372,9 +375,19 @@ pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallS
                 if p.current_round_trip_time > 0.0 {
                     out.rtt_ms = Some(p.current_round_trip_time * 1000.0);
                 }
+                local_candidate_id = Some(p.local_candidate_id.clone());
             }
             _ => {}
         }
+    }
+    if let Some(id) = local_candidate_id {
+        out.route = stats.iter().find_map(|s| match s {
+            RtcStats::LocalCandidate(c) if c.rtc.id == id => c
+                .local_candidate
+                .candidate_type
+                .map(|t| format!("{t:?}").to_lowercase()),
+            _ => None,
+        });
     }
     out
 }

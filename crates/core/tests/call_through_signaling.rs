@@ -30,6 +30,7 @@ fn config(url: &str, room: &str) -> CallConfig {
         ice_servers: vec![],
         audio: AudioMode::Synthetic,
         share: Default::default(),
+        hide_ip: false,
     }
 }
 

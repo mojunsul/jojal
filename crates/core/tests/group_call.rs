@@ -43,6 +43,7 @@ fn config(url: &str, room: &str) -> CallConfig {
             },
             ..Default::default()
         },
+        hide_ip: false,
     }
 }
 

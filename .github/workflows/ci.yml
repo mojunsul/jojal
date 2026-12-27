@@ -97,6 +97,21 @@ jobs:
           sudo bash llvm.sh 21
           echo "CC=clang-21" >> "$GITHUB_ENV"
           echo "CXX=clang++-21" >> "$GITHUB_ENV"
+      # M4 IP 숨기기 시험(hide_ip.rs)은 TURN 서버를 거쳐 연결되는지 본다. Linux 러너에서만 coturn을 띄운다.
+      - name: TURN 서버 띄우기 (Linux, IP 숨기기 시험용)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y -q coturn
+          # 패키지가 띄우는 기본 coturn과 겹치지 않게 끄고, 다른 포트를 쓴다.
+          sudo systemctl stop coturn 2>/dev/null || true
+          printf '%s\n' listening-ip=127.0.0.1 relay-ip=127.0.0.1 listening-port=3479 \
+            min-port=49160 max-port=49200 lt-cred-mech user=jojal:ci-only realm=jojal.test \
+            fingerprint no-tls no-dtls no-cli allow-loopback-peers log-file=stdout simple-log > "$RUNNER_TEMP/turn.conf"
+          nohup turnserver -c "$RUNNER_TEMP/turn.conf" > "$RUNNER_TEMP/turn.log" 2>&1 &
+          sleep 1
+          echo "JOJAL_TURN_URL=turn:127.0.0.1:3479" >> "$GITHUB_ENV"
+          echo "JOJAL_TURN_USER=jojal" >> "$GITHUB_ENV"
+          echo "JOJAL_TURN_PASS=ci-only" >> "$GITHUB_ENV"
       - name: 포맷 검사
         run: cargo fmt --all -- --check
       - name: Clippy
@@ -108,6 +123,9 @@ jobs:
         # 여러 시험이 한꺼번에 돌면 CPU가 모자라 영상이 멎으므로 하나씩 돌린다.
         shell: bash
         run: cargo test --workspace $SKIP_APP -- --test-threads=1
+      - name: TURN 서버 기록 (실패했을 때)
+        if: failure() && runner.os == 'Linux'
+        run: tail -n 50 "$RUNNER_TEMP/turn.log" || true
       - name: 실제 화면 캡처 시험 (Linux, 가상 화면 Xvfb)
         if: runner.os == 'Linux'
         env:
