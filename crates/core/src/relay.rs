@@ -702,6 +702,7 @@ mod tests {
                 available_bps: 5_000_000.0,
                 sent_bps: 40_000.0,
                 relayed: false,
+                video_limited: false,
             }],
         );
         assert_eq!(m.current(t0).unwrap().basis, Rough);
