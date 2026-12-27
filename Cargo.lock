@@ -2898,8 +2898,6 @@ dependencies = [
 [[package]]
 name = "libwebrtc"
 version = "0.5.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d5b5ed20500bf16a6b0574153de34bc487f5c50a54a0d8ac84d44c7e8a8f4cea"
 dependencies = [
  "cxx",
  "jni 0.21.1",
@@ -5934,8 +5932,6 @@ dependencies = [
 [[package]]
 name = "webrtc-sys"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b84005da1a0089470a5f3ff18b99ac1166f8feee5bd5d6e802059697befba09"
 dependencies = [
  "cc",
  "cxx",
