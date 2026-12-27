@@ -27,7 +27,7 @@ pub struct ShareArgs {
     #[arg(long = "share-id")]
     pub id: Option<u64>,
 
-    /// 1초에 찍을 장 수 (1~60). 글자·문서 공유는 30이면 충분하고 60은 업로드가 1.5~2배 든다
+    /// 1초에 찍을 장 수 (1~60). 기본 60, 글자·문서 공유는 30이면 충분하고 업로드가 절반쯤 든다
     #[arg(long = "share-fps", default_value_t = DEFAULT_FPS,
           value_parser = clap::value_parser!(u32).range(1..=60))]
     pub fps: u32,
@@ -388,6 +388,19 @@ pub async fn count_frames(mut video: RemoteVideo, counter: Arc<ReceiveCounter>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_fps_defaults_to_60() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            share: ShareArgs,
+        }
+        let cli = <Cli as clap::Parser>::try_parse_from(["jojal"]).unwrap();
+        assert_eq!(cli.share.fps, 60);
+        let cli = <Cli as clap::Parser>::try_parse_from(["jojal", "--share-fps", "30"]).unwrap();
+        assert_eq!(cli.share.fps, 30);
+    }
 
     #[test]
     fn sizes_parse() {

@@ -642,8 +642,9 @@ async fn offer_and_answer_set_up_everything() {
     assert!(b.log().is_empty());
     for (s, other) in [(&mut a, kb), (&mut b, ka)] {
         let encoding = s.encoding(&other);
-        assert_eq!(encoding.max_bitrate, Some(3_000_000));
-        assert_eq!(encoding.max_framerate, Some(30.0));
+        // 기본 60fps, 크기를 모르면 1080p로 보고 자동 상한 6Mbps
+        assert_eq!(encoding.max_bitrate, Some(6_000_000));
+        assert_eq!(encoding.max_framerate, Some(60.0));
         let session = s.s(&other);
         assert!(session.remote_session.is_some());
         // 소리와 화면 모두 암호화한다
@@ -1173,6 +1174,8 @@ async fn stats_and_uplinks_are_sorted_by_name() {
 async fn sharer(my_mbps: Option<u64>) -> (Side, PublicKey, PublicKey) {
     let mut c = config();
     c.share.upload_bps = my_mbps.map(|m| m * 1_000_000);
+    // 포워딩 시험은 화면 한 줄을 3Mbps로 본다 (자동 상한이면 fps에 따라 바뀐다).
+    c.share.max_bitrate_auto = false;
     let mut s = Side::with(Identity::generate().unwrap(), c);
     let (a, b) = (s.connected("가"), s.connected("나나"));
     s.e.on_share_changed(true, None);
