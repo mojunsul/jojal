@@ -2745,7 +2745,6 @@ dependencies = [
  "env_logger",
  "jojal-core",
  "jojal-signaling",
- "log",
  "serde",
  "serde_json",
  "sysinfo",
