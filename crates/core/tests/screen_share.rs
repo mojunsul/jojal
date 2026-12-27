@@ -256,6 +256,7 @@ async fn share_starts_streams_and_stops() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn share_started_before_connecting_is_announced() {
+    let _ = env_logger::builder().is_test(true).format_timestamp_millis().try_init();
     let url = start_server().await;
     let a_id = Arc::new(Identity::generate().unwrap());
     let b_id = Arc::new(Identity::generate().unwrap());
