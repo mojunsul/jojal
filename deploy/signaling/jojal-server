@@ -5,7 +5,7 @@
 #   sudo jojal-server update                       새 판으로 업데이트 (안 켜지면 앞 판으로 되돌림)
 #   sudo jojal-server rollback                     바로 앞 판으로 되돌리기
 #   sudo jojal-server public <서브도메인>          Cloudflare Tunnel로 인터넷에 열 때 설정 (끄기: public off)
-#   jojal-server status                            잘 켜져 있는지, 앱에 넣을 주소가 무엇인지
+#   jojal-server status                            잘 켜져 있는지, 인터넷에서 접속되는지
 #   sudo jojal-server uninstall [--purge]          지우기 (--purge는 데이터와 설정까지)
 #
 # 서버 PC에서는 아무것도 빌드하지 않는다. CI가 만들어 GitHub 릴리스에 올린 파일만 받는다.
@@ -181,15 +181,9 @@ download_and_apply() { # 포트
 }
 
 lan_ip() { ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1; }
-lan_net() {
-  local dev; dev=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
-  [ -n "$dev" ] || return 0
-  ip -4 route show dev "$dev" scope link | awk '$1 ~ /\// {print $1; exit}'
-}
-
 print_address() {
   local addr; addr=$(lan_ip)
-  say "앱에 넣을 서버 주소: ws://${addr:-서버PC주소}:$(listen_port)"
+  say "집 안 주소: ws://${addr:-서버PC주소}:$(listen_port) (터미널 jojal로 시험할 때만 써요)"
 }
 
 public_host() { sed -n 's/^JOJAL_PUBLIC_HOST=//p' "$CONF" 2>/dev/null | tail -n 1; }
@@ -198,7 +192,7 @@ public_host() { sed -n 's/^JOJAL_PUBLIC_HOST=//p' "$CONF" 2>/dev/null | tail -n 
 check_public() { # 서브도메인
   local code; code=$(ws_code "https://$1/" 5)
   if [ "$code" = 101 ]; then
-    say "✅ 인터넷에서 접속돼요. 앱에 넣을 주소: wss://$1"
+    say "✅ 인터넷에서 접속돼요: wss://$1"
     return 0
   fi
   say "❌ 공개 주소 $1 로는 아직 접속되지 않아요 (응답 $code)."
@@ -210,15 +204,6 @@ check_public() { # 서브도메인
     5*) say "   터널이 서버에 닿지 못해요. 'systemctl status cloudflared'와 터널의 Service URL(http://localhost:$(listen_port))을 보세요." ;;
   esac
   return 1
-}
-
-print_firewall_hint() {
-  command -v ufw >/dev/null || return 0
-  grep -q '^Status: active' <<<"$(LC_ALL=C ufw status 2>/dev/null)" || return 0
-  local net; net=$(lan_net)
-  # proto를 적지 않으면 TCP(접속)와 UDP(앱이 서버를 저절로 찾기)를 함께 연다
-  say "방화벽(ufw)이 켜져 있어요. 집 안의 다른 기기에만 열리게 이 줄을 실행하세요 (TCP와 UDP 모두):"
-  say "  sudo ufw allow from ${net:-192.168.0.0/16} to any port $(listen_port)"
 }
 
 cmd_install() {
@@ -241,8 +226,7 @@ cmd_install() {
   fi
   download_and_apply "$port"
   print_address
-  if [ "$port" != 8787 ]; then say "8787이 아닌 포트에서는 앱이 서버를 저절로 찾지 못해요. 위 주소를 앱에 직접 넣어 주세요."; fi
-  print_firewall_hint
+  if [ -z "$(public_host)" ]; then say "앱은 공개 주소로만 접속해요. 이어서 'sudo jojal-server public 서브도메인'으로 인터넷에 열어 주세요."; fi
 }
 
 cmd_update() {
@@ -309,7 +293,7 @@ cmd_public() { # 서브도메인 또는 off
   fi
   say "✅ 서버를 공개 주소용으로 설정했어요."
   say "Cloudflare 터널에 이렇게 넣으세요: Hostname $host, Service URL http://localhost:$(listen_port)"
-  say "앱에 넣을 주소: wss://$host"
+  say "앱이 접속할 주소: wss://$host"
   say "터널까지 만든 뒤 'jojal-server status'로 인터넷에서 접속되는지 볼 수 있어요."
 }
 

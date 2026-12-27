@@ -31,7 +31,7 @@ if sudo --preserve-env=JOJAL_RELEASE_URL bash "$www/jojal-server" install --port
 ok "포트 충돌 막기"
 
 step "처음 설치"
-sudo --preserve-env=JOJAL_RELEASE_URL bash "$www/jojal-server" install --port "$sport" || fail "설치"
+sudo --preserve-env=JOJAL_RELEASE_URL bash "$www/jojal-server" install --port "$sport" | tee /tmp/install.txt || fail "설치"
 expect_version "$A"
 jojal-server status || fail "일반 사용자로 status"
 systemctl is-enabled jojal-signaling || fail "부팅할 때 켜지지 않음"
@@ -40,31 +40,14 @@ systemctl is-enabled jojal-signaling || fail "부팅할 때 켜지지 않음"
 systemd-analyze security jojal-signaling --no-pager | tail -n 1
 ok "처음 설치"
 
-step "같은 네트워크에서 저절로 찾기 (UDP)"
-if has --no-discovery "$("$bin" --help)"; then
-  python3 -I - "$sport" <<'PY' || fail "systemd 제한 안에서 UDP 답이 오지 않음"
-import json, socket, subprocess, sys
-port = int(sys.argv[1])
-query = b"jojal-find-v1\0".ljust(128, b"\0")
-out = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"], capture_output=True, text=True, check=True).stdout
-brd = [w[w.index("brd") + 1] for w in map(str.split, out.splitlines()) if "brd" in w and w[1].startswith(("e", "w"))]
-for target in ["127.0.0.1", *brd]:
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    s.settimeout(3)
-    s.sendto(query, (target, port))
-    data, addr = s.recvfrom(256)
-    assert json.loads(data)["port"] == port, data
-    print(f"{target} 로 물으니 {addr[0]} 이 답함: {data.decode()}")
-PY
-else
-  echo "이 판의 서버에는 찾기 기능이 없어 건너뜀"
-fi
-# 안내하는 방화벽 명령이 맞는 문법이고 TCP와 UDP를 모두 여는지 (실제로 바꾸지는 않음)
-sudo ufw --dry-run allow from 192.168.0.0/24 to any port "$sport" | tee /tmp/ufw.txt
-grep -q -- "-p tcp --dport $sport -s 192.168.0.0/24" /tmp/ufw.txt && grep -q -- "-p udp --dport $sport -s 192.168.0.0/24" /tmp/ufw.txt ||
-  fail "ufw 명령이 TCP와 UDP를 함께 열지 않음"
-ok "저절로 찾기와 방화벽 안내"
+step "앱에 맞는 안내"
+out=$(cat /tmp/install.txt; jojal-server status)
+has "sudo jojal-server public" "$out" || fail "인터넷에 여는 방법을 알려 주지 않음"
+for old in "앱에 넣을" "저절로 찾" ufw; do
+  if has "$old" "$out"; then fail "앱에서 없앤 기능을 안내함: $old"; fi
+done
+[ -z "$(ss -H -lun "sport = :$sport")" ] || fail "집 안에서 찾는 데 쓰던 UDP 포트를 아직 엶"
+ok "앱에 맞는 안내"
 
 step "죽으면 저절로 다시 켜짐"
 old_pid=$(systemctl show -P MainPID jojal-signaling)

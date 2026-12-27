@@ -26,12 +26,16 @@ wait_log() { # <로그 파일> <기다릴 글>
   done
   echo "'$2'이(가) 나오지 않음: $1"; cat "$1" || true; return 1
 }
+# 시험이 실제 서버에 붙지 않게, 워크플로가 이 이름을 이 컴퓨터로 돌려 둔다.
+server=jojal.mojunsul.com
+python3 "$(dirname "$0")/../server-is-blocked.py" "$server"
 open -n "$app" --args --home "$home"
 wait_log "$home/logs/jojal.log" "창을 띄움"
-# 같은 네트워크에 서버가 없으면 첫 앱이 서버를 켜고, 두 번째 앱은 그 서버를 찾아 붙는다.
-wait_log "$home/logs/jojal.log" "이 앱이 서버를 켬"
+# 설정 없이 정해진 서버로 접속한다. 여기서는 막아 두었으므로 붙지 못했다는 줄이 나온다.
+tried="로비 접속 끊김 (wss://$server)"
+wait_log "$home/logs/jojal.log" "$tried"
 # 앱의 "시험용으로 하나 더 열기" 단추가 하는 일
 open -n "$app" --args --home "$home" --test-person
 wait_log "$home/test-2/logs/jojal.log" "창을 띄움"
-wait_log "$home/test-2/logs/jojal.log" "로비에 붙음"
+wait_log "$home/test-2/logs/jojal.log" "$tried"
 pkill -x Jojal

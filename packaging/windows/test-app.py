@@ -56,10 +56,14 @@ def open_app(folder, title, expect, *args):
     return p
 
 
-# 같은 네트워크에 서버가 없으면 첫 앱이 서버를 켜고, 두 번째 앱은 그 서버를 찾아 붙는다.
+# 시험이 실제 서버에 붙지 않게, 워크플로가 이 이름을 이 컴퓨터로 돌려 둔다.
+SERVER = "jojal.mojunsul.com"
+subprocess.run([sys.executable, Path(__file__).parents[1] / "server-is-blocked.py", SERVER], check=True)
+# 설정 없이 정해진 서버로 접속한다. 막아 두었으므로 붙지 못했다는 줄이 나온다.
+tried = f"로비 접속 끊김 (wss://{SERVER})"
 opened = [
-    open_app(home, "Jojal", "이 앱이 서버를 켬"),
-    open_app(home / "test-2", "Jojal (시험용 2)", "로비에 붙음", "--test-person"),
+    open_app(home, "Jojal", tried),
+    open_app(home / "test-2", "Jojal (시험용 2)", tried, "--test-person"),
 ]
 for p in opened:
     p.kill()
