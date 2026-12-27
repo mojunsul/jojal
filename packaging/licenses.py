@@ -31,7 +31,7 @@ parts = ["Jojal에 들어간 오픈소스 라이브러리와 라이선스"]
 
 
 def add(title, bodies):
-    parts.append(f"==== {title} ====\n" + ("\n\n".join(bodies) or "(라이선스 파일이 함께 오지 않음)"))
+    parts.append(f"==== {title} ====\n" + ("\n\n".join(bodies) or "(라이선스 글이 따로 오지 않음. 같은 종류의 글은 다른 항목에 있음)"))
 
 
 # libwebrtc는 미리 빌드된 것을 받아 쓰고, 그 안에 든 라이브러리의 라이선스가 LICENSE.md에 모여 있다.
@@ -41,7 +41,7 @@ if not webrtc:
 add("libwebrtc", [webrtc[0].read_text("utf-8", "replace").strip()])
 
 docs = Path(run("rustc", "--print", "sysroot").strip()) / "share/doc/rust"
-add("Rust 표준 라이브러리", [f.read_text("utf-8", "replace").strip()
+add("Rust 표준 라이브러리 (MIT OR Apache-2.0)", [f.read_text("utf-8", "replace").strip()
                       for n in ("COPYRIGHT", "LICENSE-MIT") if (f := docs / n).exists()])
 
 for p in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
