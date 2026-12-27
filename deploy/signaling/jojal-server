@@ -5,6 +5,7 @@
 #   sudo jojal-server update                       새 판으로 업데이트 (안 켜지면 앞 판으로 되돌림)
 #   sudo jojal-server rollback                     바로 앞 판으로 되돌리기
 #   sudo jojal-server public <서브도메인>          Cloudflare Tunnel로 인터넷에 열 때 설정 (끄기: public off)
+#   sudo jojal-server turn on|off                  직접 이어지지 않는 통화를 서버 PC가 중계하기 (공유기에서 UDP 3478을 연다)
 #   jojal-server status                            잘 켜져 있는지, 인터넷에서 접속되는지
 #   sudo jojal-server uninstall [--purge]          지우기 (--purge는 데이터와 설정까지)
 #
@@ -23,6 +24,10 @@ BACKUP=/var/backups/jojal
 UNIT=/etc/systemd/system/$SERVICE.service
 SELF=/usr/local/bin/jojal-server
 VERSION_RE='[0-9]{8}-[0-9a-f]{7,40}'
+TURN=jojal-turn                      # 통화를 중계하는 coturn 서비스
+TURN_PORT=3478
+TURN_UNIT=/etc/systemd/system/$TURN.service
+TURN_DIR=/etc/jojal                  # turn.env(비밀 값), turn.conf(coturn 설정), turn.nft(방화벽 규칙)
 KEEP=3                               # 남겨 둘 판과 데이터 백업 수
 
 say() { printf '%s\n' "$*"; }
@@ -136,6 +141,10 @@ apply() { # 폴더 포트
   fi
   if activate "$new"; then
     prune_versions
+    if turn_on; then
+      turn_apply
+      turn_start || say "⚠️  통화 중계(TURN)가 켜지지 않았어요. 로그: sudo journalctl -u $TURN -n 50"
+    fi
     say "✅ $new 판이 켜졌어요."
     return 0
   fi
@@ -288,6 +297,11 @@ cmd_public() { # 서브도메인 또는 off
   rm -f -- "$CONF.before"
 
   if [ "$host" = off ]; then
+    if turn_on; then
+      turn_remove
+      systemctl restart "$SERVICE" || true
+      say "통화 중계(TURN)도 껐어요. 공유기에 열어 둔 UDP $TURN_PORT 도 지우세요."
+    fi
     say "✅ 공개 설정을 껐어요. 인터넷에서 닿지 않게 하려면 Cloudflare의 터널에서도 이 주소를 지우거나 'sudo systemctl disable --now cloudflared'를 실행하세요."
     return 0
   fi
@@ -297,9 +311,256 @@ cmd_public() { # 서브도메인 또는 off
   say "터널까지 만든 뒤 'jojal-server status'로 인터넷에서 접속되는지 볼 수 있어요."
 }
 
+### 중계(TURN) ###
+#
+# 앱 둘이 직접 이어지지 않을 때 coturn이 통화를 나른다. 소리와 화면은 암호화된 채로 지나간다.
+# 두 앱 모두 이 서버에 자리를 얻으므로, 자리끼리는 이 컴퓨터 안의 주소 127.0.0.77에서 만난다. 그래서
+#   - 공유기에서 열 포트가 하나뿐이고(중계용 포트 범위는 열지 않는다),
+#   - 비밀번호를 얻은 사람도 인터넷이나 집 안의 다른 곳으로는 아무것도 보내지 못한다.
+
+turn_on() { [ -e "$TURN_UNIT" ]; }
+# STUN 서버에 물어본 이 컴퓨터의 주소
+ask() { "$OPT/current/jojal-signaling" --ask "$1" 2>/dev/null; }
+first_stun() { sed -n 's/^JOJAL_ICE_STUN=//p' "$CONF" 2>/dev/null | tail -n 1 | cut -d, -f1; }
+turn_secret() { sed -n 's/^JOJAL_ICE_TURN_SECRET=//p' "$TURN_DIR/turn.env" 2>/dev/null || true; }
+
+turn_conf() { # 비밀값
+  cat <<EOF
+# jojal-server가 만드는 파일. 고쳐도 업데이트할 때 새로 쓴다.
+listening-ip=0.0.0.0
+listening-port=$TURN_PORT
+fingerprint
+# 시그널링 서버가 만들어 주는 12시간짜리 비밀번호만 받는다
+use-auth-secret
+static-auth-secret=$1
+realm=jojal
+# 중계 자리는 이 컴퓨터 안에만 두고, 다른 자리 말고는 어디로도 보내지 않는다.
+# (allow-loopback-peers는 바로 아래 두 줄과 turn.nft로 이 주소 하나에만 열어 준다)
+relay-ip=127.0.0.77
+min-port=49152
+max-port=49407
+allow-loopback-peers
+denied-peer-ip=0.0.0.0-255.255.255.255
+allowed-peer-ip=127.0.0.77
+no-multicast-peers
+# 상한: 자리 하나 2.5Mbps(바이트로 적음), 인터넷 주소 하나에 자리 48개, 모두 256개
+max-bps=320000
+user-quota=48
+total-quota=256
+# 쓰지 않는 기능
+no-tcp
+no-tcp-relay
+no-tls
+no-dtls
+no-cli
+userdb=/tmp/turndb
+pidfile=/tmp/turn.pid
+syslog
+EOF
+}
+
+turn_nft() {
+  cat <<EOF
+# jojal-server가 만드는 파일. $TURN 서비스가 켜질 때 넣고 꺼질 때 뺀다.
+table inet jojal_turn
+delete table inet jojal_turn
+table inet jojal_turn {
+  chain input {
+    type filter hook input priority 0;
+    # 중계 자리에서 나온 것은 다른 자리로만 간다. 이 컴퓨터의 다른 프로그램에는 닿지 못한다.
+    ip saddr 127.0.0.77 udp sport 49152-49407 udp dport != 49152-49407 drop
+    # 모두 합쳐 20Mbps. 받은 만큼만 내보내므로 업로드도 이만큼으로 묶인다.
+    udp dport $TURN_PORT limit rate over 2500 kbytes/second burst 500 kbytes drop
+  }
+}
+EOF
+}
+
+turn_unit() {
+  cat <<EOF
+# 직접 이어지지 않는 Jojal 통화를 중계하는 coturn. jojal-server가 만들고, 업데이트할 때 새로 쓴다.
+[Unit]
+Description=Jojal TURN relay (coturn)
+Documentation=https://github.com/mojunsul/jojal/tree/main/deploy/signaling
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=$TURN
+Group=$TURN
+ExecStartPre=+$(command -v nft) -f $TURN_DIR/turn.nft
+# coturn은 설정 파일을 읽지 못하면 누구나 쓰게 열린 채로 켜진다. 비밀번호가 꼭 있어야 한다고 여기에도 적는다.
+ExecStart=$(command -v turnserver) -c $TURN_DIR/turn.conf --use-auth-secret --realm=jojal
+ExecStopPost=+-$(command -v nft) delete table inet jojal_turn
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+# 같은 서버 PC에서 도는 다른 서비스를 지키는 상한
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=64
+LimitNOFILE=4096
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# 표준 입력의 내용이 지금 파일과 다르면 바꾸고 CHANGED에 적는다
+CHANGED=
+put_file() { # 그룹 권한 파일
+  local new; new=$(mktemp "$3.XXXXXX")
+  cat > "$new"
+  chgrp "$1" "$new"
+  chmod "$2" "$new"
+  if cmp -s "$new" "$3"; then
+    chgrp "$1" "$3"
+    chmod "$2" "$3"
+    rm -f -- "$new"
+    return 0
+  fi
+  mv "$new" "$3"
+  CHANGED=1
+}
+
+# 설정을 이 판의 것으로 쓰고, 바뀌었거나 꺼져 있으면 다시 켠다
+turn_apply() {
+  local secret; secret=$(turn_secret)
+  # shellcheck disable=SC2018,SC2019
+  if [ -z "$secret" ]; then secret=$(head -c 48 /dev/urandom | base64 -w 0 | tr -dc 'A-Za-z0-9'); fi
+  if ! getent passwd "$TURN" >/dev/null; then
+    useradd --system --user-group --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin "$TURN"
+  fi
+  CHANGED=
+  printf 'JOJAL_ICE_TURN_SECRET=%s\n' "$secret" | put_file root 0600 "$TURN_DIR/turn.env"
+  turn_conf "$secret" | put_file "$TURN" 0640 "$TURN_DIR/turn.conf"
+  turn_nft | put_file root 0644 "$TURN_DIR/turn.nft"
+  turn_unit | put_file root 0644 "$TURN_UNIT"
+}
+
+turn_start() {
+  local _
+  systemctl daemon-reload
+  systemctl enable --quiet "$TURN"
+  if [ -n "$CHANGED" ]; then systemctl restart "$TURN" || true; else systemctl start "$TURN" || true; fi
+  for _ in $(seq 1 10); do
+    if ask "stun:127.0.0.1:$TURN_PORT" >/dev/null; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+turn_remove() {
+  systemctl disable --now "$TURN" 2>/dev/null || true
+  rm -f -- "$TURN_UNIT" "$TURN_DIR/turn.env" "$TURN_DIR/turn.conf" "$TURN_DIR/turn.nft"
+  systemctl daemon-reload
+  userdel "$TURN" 2>/dev/null || true
+  if command -v ufw >/dev/null; then ufw delete allow "$TURN_PORT/udp" >/dev/null 2>&1 || true; fi
+  if [ -e "$CONF" ]; then conf_put "$CONF" JOJAL_ICE_TURN_PORT; fi
+}
+
+turn_install() {
+  if command -v turnserver >/dev/null && command -v nft >/dev/null; then return 0; fi
+  command -v apt-get >/dev/null || die "coturn과 nftables를 먼저 설치한 뒤 다시 실행해 주세요."
+  local had=; if command -v turnserver >/dev/null; then had=1; fi
+  say "coturn을 설치하고 있어요."
+  { apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends coturn nftables; } >/dev/null ||
+    die "coturn을 설치하지 못했어요. 'sudo apt install coturn nftables'의 오류를 확인해 주세요."
+  # 패키지가 함께 켜는 기본 coturn은 쓰지 않는다. 전부터 있던 것이면 건드리지 않는다.
+  if [ -z "$had" ]; then systemctl disable --now coturn 2>/dev/null || true; fi
+}
+
+cmd_turn() { # on 또는 off
+  case "${1:-}" in on|off) ;; *) die "'sudo jojal-server turn on'이나 'turn off'로 실행해 주세요." ;; esac
+  need_root; need_system
+  if ! [ -e "$OPT/current" ] || ! [ -e "$CONF" ]; then die "아직 설치되지 않았어요. install을 먼저 실행해 주세요."; fi
+  if [ "$1" = off ]; then
+    turn_remove
+    systemctl restart "$SERVICE" || true
+    wait_healthy || die "중계는 껐는데 서버가 켜지지 않아요. 로그: sudo journalctl -u $SERVICE -n 50"
+    say "✅ 통화 중계를 껐어요. 공유기에 열어 둔 UDP $TURN_PORT 도 지우세요. coturn 프로그램은 남아 있어요 (지우기: sudo apt remove coturn)."
+    return 0
+  fi
+
+  [ -n "$(public_host)" ] || die "먼저 'sudo jojal-server public 서브도메인'으로 서버를 인터넷에 열어 주세요."
+  [ -n "$(first_stun)" ] || die "$CONF 에 JOJAL_ICE_STUN이 있어야 집의 인터넷 주소를 알아낼 수 있어요."
+  if ! turn_on && [ -n "$(ss -H -lun "sport = :$TURN_PORT")" ]; then
+    die "UDP $TURN_PORT 포트를 다른 프로그램이 쓰고 있어요. 'sudo ss -lunp sport = :$TURN_PORT'로 확인해 주세요."
+  fi
+  turn_install
+  turn_apply
+  if ! turn_start; then
+    journalctl -u "$TURN" -n 15 --no-pager -o cat >&2 || true
+    turn_remove
+    die "coturn이 켜지지 않아 되돌렸어요. 위 로그를 확인해 주세요."
+  fi
+  if ! grep -qx "JOJAL_ICE_TURN_PORT=$TURN_PORT" "$CONF" || [ -n "$CHANGED" ]; then
+    conf_put "$CONF" JOJAL_ICE_TURN_PORT "$TURN_PORT"
+    systemctl restart "$SERVICE" || true
+  fi
+  if ! wait_healthy; then
+    turn_remove
+    systemctl restart "$SERVICE" || true
+    die "새 설정으로 서버가 켜지지 않아 되돌렸어요. 로그: sudo journalctl -u $SERVICE -n 50"
+  fi
+  # 이 컴퓨터의 방화벽(ufw)을 쓰고 있으면 여기도 연다
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    ufw allow "$TURN_PORT/udp" >/dev/null && say "이 컴퓨터의 방화벽(ufw)에서 UDP $TURN_PORT 를 열었어요."
+  fi
+  say "✅ 통화 중계를 켰어요. 이제 공유기의 포트 포워딩에 이것 하나를 넣으세요."
+  say "   프로토콜 UDP, 외부 포트 $TURN_PORT, 내부 IP $(lan_ip), 내부 포트 $TURN_PORT"
+  say "넣은 뒤 'jojal-server status'로 바깥에서 닿는지 볼 수 있어요."
+}
+
+# 중계 서버가 켜져 있는지, 바깥에서 닿는지 본다
+check_turn() {
+  if ! ask "stun:127.0.0.1:$TURN_PORT" >/dev/null; then
+    say "❌ 통화 중계(TURN)가 꺼져 있어요. 로그: sudo journalctl -u $TURN -n 50"
+    return 1
+  fi
+  local public
+  if ! public=$(ask "$(first_stun)"); then
+    say "❌ 집의 인터넷 주소를 알아내지 못해 통화 중계(TURN)를 쓸 수 없어요. 인터넷 연결을 확인해 주세요."
+    return 1
+  fi
+  if ask "stun:$public:$TURN_PORT" >/dev/null; then
+    say "✅ 직접 이어지지 않는 통화를 중계할 수 있어요 (TURN)."
+    return 0
+  fi
+  say "⚠️  통화 중계(TURN)는 켜져 있는데, 공유기의 UDP $TURN_PORT 가 열렸는지는 확인하지 못했어요."
+  say "   공유기 포트 포워딩: 프로토콜 UDP, 외부 포트 $TURN_PORT, 내부 IP $(lan_ip), 내부 포트 $TURN_PORT"
+  say "   이미 넣었다면, 집 안에서 자기 주소로 접속하는 것을 막는 공유기일 수 있어요. 휴대폰 핫스팟에서 통화해 보면 알 수 있어요."
+}
+
 cmd_status() {
   [ -e "$OPT/current" ] || die "아직 설치되지 않았어요."
-  local boot=아니요
+  local boot=아니요 bad=
   if systemctl is-enabled --quiet "$SERVICE"; then boot=예; fi
   say "판: $(version_of current)"
   say "부팅할 때 자동으로 켜짐: $boot"
@@ -307,7 +568,9 @@ cmd_status() {
     say "✅ 켜져 있고 접속을 받아요."
     print_address
     local host; host=$(public_host)
-    if [ -n "$host" ]; then check_public "$host" || return 1; fi
+    if [ -n "$host" ]; then check_public "$host" || bad=1; fi
+    if turn_on; then check_turn || bad=1; fi
+    [ -z "$bad" ] || return 1
   else
     say "❌ 접속을 받지 않아요. 로그: sudo journalctl -u $SERVICE -n 50"
     return 1
@@ -316,6 +579,7 @@ cmd_status() {
 
 cmd_uninstall() {
   need_root
+  if turn_on; then turn_remove; fi
   systemctl disable --now "$SERVICE" 2>/dev/null || true
   rm -f -- "$UNIT" "$SELF"
   systemctl daemon-reload
@@ -329,7 +593,7 @@ cmd_uninstall() {
   fi
 }
 
-usage() { sed -n '3,10s/^# \{0,1\}//p' "$0"; }
+usage() { sed -n '3,11s/^# \{0,1\}//p' "$0"; }
 
 main() {
   local cmd=${1:-}
@@ -339,9 +603,12 @@ main() {
     update) cmd_update ;;
     rollback) cmd_rollback ;;
     public) cmd_public "$@" ;;
+    turn) cmd_turn "$@" ;;
     status) cmd_status ;;
     uninstall) cmd_uninstall "$@" ;;
     __apply) need_root; apply "$@" ;;
+    __turn-conf) turn_conf "$@" ;;   # 앱 둘을 잇는 시험(turn_only.rs)이 같은 설정을 쓴다
+    __turn-nft) turn_nft ;;
     *) usage; [ -z "$cmd" ] || [ "$cmd" = help ] || [ "$cmd" = --help ] || exit 2 ;;
   esac
 }

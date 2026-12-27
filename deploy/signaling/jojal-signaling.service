@@ -24,6 +24,8 @@ StateDirectory=jojal
 StateDirectoryMode=0700
 Environment=JOJAL_SIGNALING_REVOKED=/var/lib/jojal/revoked.txt
 EnvironmentFile=/etc/jojal/signaling.env
+# 통화 중계(TURN)를 켰을 때만 있는 비밀 값. 관리자만 읽을 수 있다
+EnvironmentFile=-/etc/jojal/turn.env
 
 # 같은 서버 PC에서 도는 다른 서비스를 지키는 상한 (평소에는 몇 MB만 쓴다)
 MemoryMax=256M
