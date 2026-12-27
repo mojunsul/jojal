@@ -198,9 +198,14 @@ pub fn list_sources(kind: SourceKind) -> Result<Vec<SourceInfo>> {
             id: s.id(),
             title: s.title(),
         })
-        .filter(|s| kind == SourceKind::Screen || !s.title.trim().is_empty())
+        .filter(|s| can_show(kind, &s.title))
         .collect();
     Ok(list)
+}
+
+/// 제목이 빈 창은 메뉴 막대처럼 사용자가 고를 창이 아니다. 화면에는 제목이 없어도 된다.
+fn can_show(kind: SourceKind, title: &str) -> bool {
+    kind == SourceKind::Screen || !title.trim().is_empty()
 }
 
 /// 이 운영체제가 운영체제의 고르기 화면을 지원하는지.
@@ -380,9 +385,7 @@ impl Worker {
             let list = capturer.get_source_list();
             let found = match wanted {
                 Some(id) => list.into_iter().find(|s| s.id() == id),
-                None => list
-                    .into_iter()
-                    .find(|s| kind == SourceKind::Screen || !s.title().trim().is_empty()),
+                None => list.into_iter().find(|s| can_show(kind, &s.title())),
             };
             match (found, wanted) {
                 (Some(s), _) => Some(s),
@@ -787,5 +790,188 @@ mod tests {
         let (w, h) = first.expect("5초 안에 화면 한 장은 찍혀야 함");
         println!("찍은 크기 {w}×{h}, {counters:?}");
         assert!(w >= 64 && h >= 64);
+    }
+
+    fn worker(events: mpsc::Sender<CaptureEvent>, frames: mpsc::Sender<CapturedFrame>) -> Worker {
+        Worker {
+            config: CaptureConfig::default(),
+            on_frame: Box::new(move |f| frames.send(f).unwrap()),
+            on_event: Box::new(move |e| events.send(e).unwrap()),
+            counters: Arc::default(),
+            stop: Arc::default(),
+            last_size: None,
+        }
+    }
+
+    #[test]
+    fn size_changes_are_announced_once() {
+        let (ev_tx, events) = mpsc::channel();
+        let (frame_tx, frames) = mpsc::channel();
+        let mut w = worker(ev_tx, frame_tx);
+        let before = now_us();
+        for (width, height) in [(64, 48), (64, 48), (64, 50), (66, 50), (66, 50)] {
+            w.deliver(I420Buffer::new_black(width, height));
+        }
+        let (started, resized) = (
+            |width, height| CaptureEvent::Started { width, height },
+            |width, height| CaptureEvent::Resized { width, height },
+        );
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [started(64, 48), resized(64, 50), resized(66, 50)]
+        );
+        let frames: Vec<_> = frames.try_iter().collect();
+        assert_eq!(frames.len(), 5);
+        assert_eq!(w.counters.snapshot().frames, 5);
+        // 유닉스 시간 마이크로초: 2020년보다 뒤이고, 방금 찍은 것
+        assert!(before > 1_577_836_800_000_000);
+        assert!(frames[0].timestamp_us >= before && frames[0].timestamp_us <= now_us());
+    }
+
+    #[test]
+    fn counters_are_averaged_per_frame() {
+        let c = CaptureCounters::default();
+        c.capture_us.store(500, Ordering::Relaxed);
+        assert_eq!(
+            c.snapshot(),
+            CaptureSnapshot::default(),
+            "0으로 나누지 않음"
+        );
+        c.frames.store(4, Ordering::Relaxed);
+        c.skipped.store(3, Ordering::Relaxed);
+        c.convert_us.store(10_000, Ordering::Relaxed);
+        assert_eq!(
+            c.snapshot(),
+            CaptureSnapshot {
+                frames: 4,
+                skipped: 3,
+                convert_ms: 2.5,
+                capture_ms: 0.125,
+            }
+        );
+    }
+
+    #[test]
+    fn targets_have_names_people_understand() {
+        for (target, name) in [
+            (CaptureTarget::Screen(None), "화면"),
+            (CaptureTarget::Screen(Some(2)), "화면 2"),
+            (CaptureTarget::Window(None), "창"),
+            (CaptureTarget::Window(Some(7)), "창 7"),
+            (CaptureTarget::Picker, "고르기 화면에서 고른 화면"),
+            (
+                CaptureTarget::TestPattern {
+                    width: 64,
+                    height: 48,
+                },
+                "시험 영상 64×48",
+            ),
+        ] {
+            assert_eq!(target.label(), name);
+        }
+        assert_eq!(SourceKind::Screen.label(), "화면");
+        assert_eq!(SourceKind::Window.label(), "창");
+        assert!(matches!(
+            SourceKind::Screen.to_libwebrtc(),
+            DesktopCaptureSourceType::Screen
+        ));
+        assert!(matches!(
+            SourceKind::Window.to_libwebrtc(),
+            DesktopCaptureSourceType::Window
+        ));
+    }
+
+    #[test]
+    fn default_capture_is_what_we_promise() {
+        let c = CaptureConfig::default();
+        assert_eq!(c.target, CaptureTarget::Picker);
+        assert_eq!((c.fps, c.max_size), (30, (1920, 1080)));
+        assert!(c.include_cursor);
+        assert_eq!(has_system_picker(), cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn tiny_sizes_stay_usable() {
+        assert_eq!(fit_within(1, 1, (100, 100)), (2, 2));
+        // 아주 납작한 창을 줄여도 0이 되지 않는다
+        assert_eq!(fit_within(10_000, 3, (100, 100)), (100, 2));
+        assert_eq!(fit_within(3, 10_000, (100, 100)), (2, 100));
+        // 한쪽만 넘쳐도 줄인다
+        assert_eq!(fit_within(200, 50, (100, 100)), (100, 24));
+        assert_eq!(fit_within(50, 200, (100, 100)), (24, 100));
+    }
+
+    #[test]
+    fn smallest_images_and_exact_lengths() {
+        let one = [1u8; 4 * 2 * 4];
+        assert!(bgra_to_i420_fit(&one, 8, 2, 2, (64, 64)).is_some());
+        assert!(bgra_to_i420_fit(&one, 8, 1, 2, (64, 64)).is_none());
+        assert!(bgra_to_i420_fit(&one, 8, 2, 1, (64, 64)).is_none());
+        assert!(bgra_to_i420_fit(&one[..16], 8, 2, 2, (64, 64)).is_some());
+        assert!(bgra_to_i420_fit(&one[..15], 8, 2, 2, (64, 64)).is_none());
+        assert!(bgra_to_i420_fit(&one, 7, 2, 2, (64, 64)).is_none());
+    }
+
+    #[test]
+    fn too_small_settings_are_rejected_at_the_limit() {
+        let start = |max_size, width, height| {
+            ScreenCapture::start(
+                CaptureConfig {
+                    target: CaptureTarget::TestPattern { width, height },
+                    fps: 60,
+                    max_size,
+                    include_cursor: false,
+                },
+                |_| {},
+                |_| {},
+            )
+            .map(ScreenCapture::stop)
+        };
+        start((64, 64), 64, 64).unwrap();
+        for (max_size, width, height) in [
+            ((63, 64), 64, 64),
+            ((64, 63), 64, 64),
+            ((64, 64), 62, 64),
+            ((64, 64), 64, 62),
+            ((64, 64), 65, 64),
+            ((64, 64), 64, 65),
+        ] {
+            assert!(
+                start(max_size, width, height).is_err(),
+                "{max_size:?} {width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn dropping_the_capture_stops_the_thread() {
+        let (tx, rx) = mpsc::channel();
+        let capture = ScreenCapture::start(
+            CaptureConfig {
+                target: CaptureTarget::TestPattern {
+                    width: 64,
+                    height: 64,
+                },
+                fps: 60,
+                ..CaptureConfig::default()
+            },
+            move |f| {
+                let _ = tx.send(f);
+            },
+            |_| {},
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(capture);
+        // 스레드가 끝났으면 통로도 닫혀 있다 (남은 것만 읽고 끝)
+        while rx.try_recv().is_ok() {}
+        assert_eq!(rx.try_recv().err(), Some(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn windows_without_a_title_are_left_out() {
+        assert!(can_show(SourceKind::Window, "메모"));
+        assert!(!can_show(SourceKind::Window, "  "));
+        assert!(can_show(SourceKind::Screen, ""));
     }
 }

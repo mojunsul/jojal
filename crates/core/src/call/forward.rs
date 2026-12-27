@@ -82,8 +82,7 @@ impl ForwardSink {
         a.source.capture_encoded_frame(&EncodedVideoFrame {
             codec,
             payload: data,
-            // RTP 시각(90kHz)을 마이크로초로. 패스스루는 순서와 간격만 쓴다.
-            timestamp_us: info.rtp_timestamp as i64 * 100 / 9,
+            timestamp_us: rtp_to_us(info.rtp_timestamp),
             frame_type: if info.keyframe {
                 EncodedFrameType::Key
             } else {
@@ -104,9 +103,14 @@ impl ForwardSink {
     }
 }
 
+/// RTP 시각(90kHz)을 마이크로초로. 패스스루는 순서와 간격만 쓴다.
+fn rtp_to_us(rtp: u32) -> i64 {
+    rtp as i64 * 100 / 9
+}
+
 /// 내가 포워더로 넘기는 중인 것.
 pub(super) struct Forwarding {
-    sharer: PublicKey,
+    pub(super) sharer: PublicKey,
     epoch: u64,
     via: Vec<PublicKey>,
     track: RtcVideoTrack,
@@ -167,7 +171,7 @@ impl Engine {
     }
 
     /// 이 시청자에게 내 화면을 직접 보낼지.
-    fn set_direct_video(&mut self, peer: &PublicKey, on: bool) {
+    pub(super) fn set_direct_video(&mut self, peer: &PublicKey, on: bool) {
         let Some(s) = self.sessions.get_mut(peer) else {
             return;
         };
@@ -574,5 +578,94 @@ impl Engine {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use libwebrtc::native::encoded_tap::TappedFrameInfo;
+
+    #[test]
+    fn codec_names_match_the_negotiated_ones() {
+        for (codec, mime) in [
+            (EncodedVideoCodec::H264, "video/H264"),
+            (EncodedVideoCodec::H265, "video/H265"),
+            (EncodedVideoCodec::VP8, "video/VP8"),
+            (EncodedVideoCodec::VP9, "video/VP9"),
+            (EncodedVideoCodec::AV1, "video/AV1"),
+        ] {
+            assert_eq!(codec_mime(codec), mime);
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_pass_from_the_first_keyframe_of_the_sharer() {
+        let key = || jojal_protocol::Identity::generate().unwrap().public_key();
+        let (sharer, other) = (key(), key());
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let sink = ForwardSink::default();
+        let frame = |keyframe, width| TappedFrameInfo {
+            codec: Some(EncodedVideoCodec::VP8),
+            keyframe,
+            width,
+            height: width / 2,
+            rtp_timestamp: 90,
+        };
+        sink.on_frame(sharer, frame(true, 64), &[0]); // 넘기는 중이 아님
+        *sink.active.lock().unwrap() = Some(ActiveSink {
+            sharer,
+            generation: 7,
+            source: NativeVideoSource::new_encoded(VideoResolution {
+                width: 16,
+                height: 16,
+            }),
+            waiting_key: true,
+            size: (0, 0),
+            started_sent: false,
+            events,
+        });
+        let state = || {
+            let guard = sink.active.lock().unwrap();
+            let a = guard.as_ref().unwrap();
+            (a.waiting_key, a.size)
+        };
+        sink.on_frame(other, frame(true, 64), &[0]);
+        sink.on_frame(sharer, frame(false, 64), &[0]);
+        let unknown = TappedFrameInfo {
+            codec: None,
+            ..frame(true, 64)
+        };
+        sink.on_frame(sharer, unknown, &[0]);
+        assert_eq!(state(), (true, (0, 0)));
+        assert!(rx.try_recv().is_err());
+
+        sink.on_frame(sharer, frame(true, 64), &[0]);
+        assert_eq!(state(), (false, (64, 32)));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok((7, PcEvent::ForwardStarted(EncodedVideoCodec::VP8)))
+        ));
+        // 크기가 없는 델타 프레임은 앞의 크기를 이어 쓴다
+        sink.on_frame(sharer, frame(false, 0), &[0]);
+        assert_eq!(state(), (false, (64, 32)));
+        assert!(rx.try_recv().is_err(), "시작은 한 번만 알린다");
+        // 한쪽만 0인 크기도 믿지 않는다
+        for (width, height) in [(80, 0), (0, 80)] {
+            let half = TappedFrameInfo {
+                width,
+                height,
+                ..frame(false, 0)
+            };
+            sink.on_frame(sharer, half, &[0]);
+            assert_eq!(state(), (false, (64, 32)));
+        }
+    }
+
+    #[test]
+    fn rtp_clock_is_ninety_thousand_a_second() {
+        assert_eq!(rtp_to_us(90_000), 1_000_000);
+        assert_eq!(rtp_to_us(3_000), 33_333);
+        assert_eq!(rtp_to_us(u32::MAX), 47_721_858_833);
     }
 }

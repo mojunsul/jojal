@@ -234,4 +234,208 @@ mod tests {
         // 디버그 빌드에서도 넉넉히 통과할 기준 (30fps면 프레임당 33ms)
         assert!(per_frame.as_millis() < 200, "너무 느림: {per_frame:?}");
     }
+
+    fn rgba_of(frame: &I420Buffer) -> Vec<u8> {
+        let mut rgba = vec![0u8; rgba_len(frame.width(), frame.height())];
+        write_rgba(frame, &mut rgba);
+        rgba
+    }
+
+    #[test]
+    fn colors_come_out_in_red_green_blue_order() {
+        let mut frame = I420Buffer::new(4, 2);
+        // 영상 규격(BT.601)의 빨강
+        let (y, u, v) = frame.data_mut();
+        y.fill(82);
+        u.fill(90);
+        v.fill(240);
+        let rgba = rgba_of(&frame);
+        assert_eq!(rgba.len(), 4 * 2 * 4);
+        for px in rgba.chunks_exact(4) {
+            assert!(px[0] > 230 && px[1] < 25 && px[2] < 25, "{px:?}");
+            assert_eq!(px[3], 255);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "RGBA 버퍼 크기")]
+    fn wrong_buffer_size_is_caught() {
+        write_rgba(&I420Buffer::new_black(4, 4), &mut [0; 60]);
+    }
+
+    /// 상자 가운데 줄에서 흰 부분의 시작과 길이, 위아래 끝.
+    fn find_box(frame: &I420Buffer) -> (usize, usize, usize, usize) {
+        let (w, h) = (frame.width() as usize, frame.height() as usize);
+        let stride = frame.strides().0 as usize;
+        let y = frame.data().0;
+        let row = &y[h / 2 * stride..h / 2 * stride + w];
+        let x0 = row.iter().position(|p| *p == 235).unwrap();
+        let side = row.iter().filter(|p| **p == 235).count();
+        // 번호 칸(위 24줄)은 빼고 본다
+        let column: Vec<usize> = (24..h).filter(|r| y[r * stride + x0] == 235).collect();
+        (x0, side, column[0], column.len())
+    }
+
+    #[test]
+    fn box_goes_right_then_comes_back() {
+        // 640×360: 상자는 360/7=51 → 50, 다닐 수 있는 길은 590, 한 장에 16씩
+        let mut p = TestPattern::new(640, 360);
+        let boxes: Vec<_> = (0..76).map(|_| find_box(&p.next_frame())).collect();
+        assert_eq!(boxes[0], (0, 50, 154, 50));
+        assert_eq!(boxes[1].0, 16);
+        assert_eq!(boxes[36].0, 576);
+        // 37번째: 592는 오른쪽 끝(590)을 넘으므로 588로 돌아온다
+        assert_eq!(boxes[37].0, 588);
+        assert_eq!(boxes[38].0, 572);
+        assert_eq!(boxes[73].0, 12);
+        // 한 바퀴(1180)를 돌면 다시 오른쪽으로
+        assert_eq!(boxes[74].0, 4);
+        assert_eq!(boxes[75].0, 20);
+        assert!(boxes.iter().all(|b| (b.1, b.2, b.3) == (50, 154, 50)));
+    }
+
+    #[test]
+    fn background_flows_and_changes_color() {
+        let mut p = TestPattern::new(640, 360);
+        assert_eq!(p.frames_made(), 0);
+        let frames: Vec<_> = (0..91).map(|_| p.next_frame()).collect();
+        assert_eq!(p.frames_made(), 91);
+        let luma =
+            |f: &I420Buffer, x: usize, row: usize| f.data().0[row * f.strides().0 as usize + x];
+        // 가운데가 가장 밝고 양 끝이 어두운 그러데이션이 아래로 갈수록 왼쪽으로 밀린다
+        assert_eq!(luma(&frames[0], 320 - 50, 100), 176);
+        assert!((16..=17).contains(&luma(&frames[0], 640 - 50, 100)));
+        assert_eq!(luma(&frames[0], 160 - 50, 100), 96);
+        assert_eq!(luma(&frames[0], 480 - 50, 100), 96);
+        // 프레임마다 12칸씩 더
+        assert_eq!(luma(&frames[1], 320 - 50 - 12, 100), 176);
+        // 색은 1도씩 돈다 (0도: U가 가장 큼, 90도: V가 가장 큼)
+        let chroma = |f: &I420Buffer| {
+            let (_, u, v) = f.data();
+            let (_, su, sv) = f.strides();
+            (u[179 * su as usize + 300], v[179 * sv as usize + 300])
+        };
+        assert_eq!(chroma(&frames[0]), (168, 128));
+        let (u, v) = chroma(&frames[90]);
+        assert!((127..=128).contains(&u) && v == 168, "{u},{v}");
+        // 상자와 번호 칸은 색이 없는 흰색·검정이다
+        for f in &frames[..3] {
+            let (x0, side, y0, _) = find_box(f);
+            let (_, u, v) = f.data();
+            let (_, su, sv) = f.strides();
+            for (x, y) in [(x0, y0), (x0 + side - 2, y0 + side - 2), (0, 0), (382, 22)] {
+                assert_eq!(u[y / 2 * su as usize + x / 2], 128, "({x},{y})");
+                assert_eq!(v[y / 2 * sv as usize + x / 2], 128, "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn counter_uses_all_sixteen_bits() {
+        let mut p = TestPattern::new(640, 360);
+        for n in [0x1234u64, 0xa5a5, 0xffff, 0x1_0002] {
+            p.frame = n;
+            let rgba = rgba_of(&p.next_frame());
+            assert_eq!(
+                TestPattern::read_counter(&rgba, 640, 360),
+                Some(n as u16),
+                "{n:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn counter_is_not_guessed() {
+        let mut p = TestPattern::new(384, 64);
+        let mut rgba = rgba_of(&p.next_frame());
+        assert_eq!(TestPattern::read_counter(&rgba, 384, 64), Some(0));
+        // 칸이 다 들어가지 않는 크기
+        assert_eq!(TestPattern::read_counter(&rgba, 383, 64), None);
+        assert_eq!(TestPattern::read_counter(&rgba, 384, 23), None);
+        assert_eq!(TestPattern::read_counter(&rgba, 384, 24), Some(0));
+        // 셋째 칸이 흰색도 검은색도 아니면 읽지 않는다
+        let at = (12 * 384 + 2 * 24 + 12) * 4;
+        for (color, read) in [
+            ([60, 60, 60], Some(0)),
+            ([61, 61, 61], None),
+            ([199, 199, 199], None),
+            ([200, 200, 200], Some(4)),
+            ([255, 0, 0], None),
+            ([0, 255, 0], None),
+            ([0, 0, 255], None),
+        ] {
+            rgba[at..at + 3].copy_from_slice(&color);
+            assert_eq!(TestPattern::read_counter(&rgba, 384, 64), read, "{color:?}");
+        }
+    }
+
+    #[test]
+    fn background_color_changes_slowly() {
+        let mut p = TestPattern::new(64, 64);
+        let colors: Vec<(u8, u8)> = (0..271)
+            .map(|_| {
+                let frame = p.next_frame();
+                let (_, u, v) = frame.data();
+                // 왼쪽 아래 구석: 번호 칸도 흰 상자도 지나가지 않는 곳
+                (
+                    u[u.len() - frame.strides().1 as usize],
+                    v[v.len() - frame.strides().2 as usize],
+                )
+            })
+            .collect();
+        assert_eq!(colors[0], (168, 128));
+        assert_eq!(colors[45], (156, 156));
+        assert_eq!(colors[90].1, 168);
+        assert_eq!(colors[180].0, 88);
+        assert_eq!(colors[270].1, 88);
+    }
+
+    #[test]
+    fn white_box_moves_right_and_comes_back() {
+        // 512x256에서 상자는 36칸이고, 한 장에 16칸씩 0~476 사이를 오간다
+        let mut p = TestPattern::new(512, 256);
+        let (side, y0) = (36, 110);
+        for (frame, x0) in (0..60).map(|n| (n, n * 16)) {
+            let image = p.next_frame();
+            if frame < 2 {
+                continue; // 처음 두 장은 바탕색도 회색에 가깝다
+            }
+            let x0 = if x0 < 476 { x0 } else { 952 - x0 };
+            let (sy, su, sv) = image.strides();
+            let (y, u, v) = image.data();
+            let luma = |x: usize, row: usize| y[row * sy as usize + x];
+            let color = |x: usize, row: usize| (u[row * su as usize + x], v[row * sv as usize + x]);
+            let gray = |x: usize, row: usize| color(x, row) == (128, 128);
+            let colored = |x: usize, row: usize| {
+                let (u, v) = color(x, row);
+                u != 128 && v != 128
+            };
+            for (x, row) in [(x0, y0), (x0 + side - 1, y0 + side - 1)] {
+                assert_eq!(luma(x, row), 235, "{frame}번 장 {x},{row}");
+                assert!(gray(x / 2, row / 2), "{frame}번 장 {x},{row}");
+            }
+            assert!(colored(x0 / 2, y0 / 2 - 1), "{frame}번 장 위쪽");
+            assert!(colored(x0 / 2, (y0 + side) / 2), "{frame}번 장 아래쪽");
+            assert!(colored((x0 + side) / 2, y0 / 2), "{frame}번 장 오른쪽");
+            if x0 > 0 {
+                assert!(colored(x0 / 2 - 1, y0 / 2), "{frame}번 장 왼쪽");
+            }
+            // 번호 칸 16개(24칸씩)도 색이 없어야 압축을 거쳐도 읽힌다
+            assert!((0..192).all(|x| gray(x, 0) && gray(x, 11)), "{frame}번 장");
+            assert!(colored(192, 0) && colored(0, 12), "{frame}번 장");
+        }
+    }
+
+    #[test]
+    fn small_patterns_have_fewer_bits() {
+        // 64칸 너비에는 번호 칸이 두 개만 들어간다 (넘치면 안 됨)
+        let mut p = TestPattern::new(64, 64);
+        for _ in 0..4 {
+            p.next_frame();
+        }
+        assert!(std::panic::catch_unwind(|| TestPattern::new(62, 64)).is_err());
+        assert!(std::panic::catch_unwind(|| TestPattern::new(64, 62)).is_err());
+        assert!(std::panic::catch_unwind(|| TestPattern::new(65, 64)).is_err());
+        assert!(std::panic::catch_unwind(|| TestPattern::new(64, 65)).is_err());
+    }
 }

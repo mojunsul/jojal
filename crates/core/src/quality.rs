@@ -809,6 +809,9 @@ mod tests {
         assert_eq!(moved.len(), sdp.len());
         // 없는 코덱이면 그대로
         assert_eq!(move_video_codec_first(sdp, "AV1"), sdp);
+        // 상대가 보낸 글이라 모양이 틀릴 수 있다. 그래도 멈추지 않는다.
+        let short = "m=video\r\na=rtpmap:98 VP8/90000\r\n";
+        assert_eq!(move_video_codec_first(short, "VP8"), short);
     }
 
     #[test]
@@ -832,5 +835,292 @@ mod tests {
         let info = encoder_info();
         println!("영상 인코더: {info:?}");
         assert!(info.software.iter().any(|c| c == "VP8"));
+    }
+
+    #[test]
+    fn choices_map_to_codec_names() {
+        for (choice, name) in [
+            (ShareCodec::Auto, None),
+            (ShareCodec::H264, Some("H264")),
+            (ShareCodec::Vp8, Some("VP8")),
+            (ShareCodec::Vp9, Some("VP9")),
+            (ShareCodec::Av1, Some("AV1")),
+        ] {
+            assert_eq!(choice.sdp_name(), name);
+            if let Some(name) = name {
+                assert_eq!(codec_order(choice, &info(&[]))[0], name);
+            }
+        }
+        assert_eq!(
+            ShareQuality::Balanced.degradation(),
+            DegradationPreference::Balanced
+        );
+        assert_eq!(
+            ShareQuality::Smooth.degradation(),
+            DegradationPreference::MaintainFramerate
+        );
+        let s = ShareSettings::default();
+        assert_eq!(
+            (s.max_bitrate_bps, s.start_bitrate_bps),
+            (3_000_000, 1_000_000)
+        );
+    }
+
+    #[test]
+    fn encoder_is_found_in_either_list() {
+        let i = EncoderInfo {
+            hardware: vec!["H264".into()],
+            ..info(&["VP8"])
+        };
+        assert!(i.has("H264") && i.has("VP8") && !i.has("AV1"));
+        for (codec, name) in [
+            (VideoCodec::VP8, "VP8"),
+            (VideoCodec::VP9, "VP9"),
+            (VideoCodec::AV1, "AV1"),
+            (VideoCodec::H264, "H264"),
+            (VideoCodec::H265, "H265"),
+        ] {
+            assert_eq!(codec_name(codec), name);
+        }
+    }
+
+    #[test]
+    fn h264_profiles_are_ranked() {
+        let rank = |fmtp: &str| h264_rank(&h264(fmtp));
+        let one = |profile: &str| rank(&format!("packetization-mode=1;profile-level-id={profile}"));
+        assert_eq!(
+            ["42e01f", "640c1f", "42001f", "4d001f", "64001f", "f4001f"].map(one),
+            [0, 1, 2, 3, 4, 5]
+        );
+        // 쪼개 보내기를 못 하는 형식(mode 0)은 모두 그 뒤
+        assert_eq!(rank("profile-level-id=42e01f;packetization-mode=0"), 10);
+        assert_eq!(rank("Profile-Level-Id=42E01F; Packetization-Mode=1"), 0);
+        assert_eq!(rank("packetization-mode=1;profile-level-id=42"), 5);
+        assert_eq!(h264_rank(&cap("video/H264")), 15);
+    }
+
+    #[test]
+    fn unknown_codecs_go_between_real_ones_and_helpers() {
+        let caps = ["video/flexfec-03", "video/ulpfec", "이상함", "video/H265"].map(cap);
+        let sorted: Vec<_> = sort_codecs(caps.to_vec(), &["VP8"])
+            .into_iter()
+            .map(|c| c.mime_type)
+            .collect();
+        assert_eq!(
+            sorted,
+            ["이상함", "video/H265", "video/flexfec-03", "video/ulpfec"]
+        );
+    }
+
+    #[test]
+    fn offering_side_keeps_every_codec() {
+        let all = screen_codecs(
+            windows_caps(),
+            ShareCodec::Vp8,
+            &info(&["VP8", "H264"]),
+            None,
+        );
+        assert_eq!(all.len(), windows_caps().len());
+        assert_eq!(cap_name(&all[0]), "VP8");
+    }
+
+    #[test]
+    fn only_video_lines_are_changed() {
+        // 영상 줄 둘과 그 사이의 소리 줄, 줄바꿈이 \n뿐인 SDP
+        let sdp = "m=video 9 X 96 97\na=rtpmap:96 VP8/90000\na=rtpmap:97 H264/90000\nm=audio 9 X 97 96\na=rtpmap:96 H264/90000\nm=video 9 X 96 98\na=rtpmap:98 h264/90000\na=mid:2\n";
+        let moved = move_video_codec_first(sdp, "H264");
+        let lines: Vec<_> = moved.lines().collect();
+        assert_eq!(lines[0], "m=video 9 X 97 96");
+        assert_eq!(lines[3], "m=audio 9 X 97 96");
+        assert_eq!(lines[5], "m=video 9 X 98 96");
+        assert_eq!(lines[7], "a=mid:2");
+        assert_eq!(lines.len(), 8);
+        // 번호가 없는 영상 줄은 건드리지 않는다
+        let empty = "m=video 0 X\r\na=rtpmap:96 VP8/90000\r\n";
+        assert_eq!(move_video_codec_first(empty, "VP8"), empty);
+        assert_eq!(sdp_video_codecs(sdp), ["VP8", "H264"]);
+        assert!(sdp_video_codecs("m=audio 9 X 0\na=rtpmap:0 PCMU/8000\n").is_empty());
+    }
+
+    #[test]
+    fn rate_ignores_resets_and_repeated_times() {
+        let mut prev = Some((2_000_000, 1000));
+        assert_eq!(rate(&mut prev, 2_000_000, 2000), 0.0, "같은 시각");
+        assert_eq!(rate(&mut prev, 3_000_000, 500), 0.0, "처음부터 다시 셈");
+        assert_eq!(rate(&mut prev, 3_500_000, 500), 0.0);
+        assert_eq!(rate(&mut prev, 4_000_000, 625), 2000.0);
+    }
+
+    fn stats(json: &str) -> Vec<RtcStats> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    /// 보내기, 받기, 연결이 모두 있는 통계. 소리와 고르지 않은 후보도 섞여 있다.
+    fn call_stats(time_us: u64, bytes: u64, reason: &str) -> Vec<RtcStats> {
+        stats(&format!(
+            r#"[
+            {{"type":"codec","id":"c1","mimeType":"video/H264"}},
+            {{"type":"codec","id":"c2","mimeType":"video/VP8"}},
+            {{"type":"outbound-rtp","id":"o0","kind":"audio","frameWidth":9}},
+            {{"type":"outbound-rtp","id":"o1","timestamp":{time_us},"kind":"video","codecId":"c1",
+              "bytesSent":{bytes},"frameWidth":1280,"frameHeight":720,"framesPerSecond":30.0,
+              "targetBitrate":2500000.0,"encoderImplementation":"OpenH264",
+              "powerEfficientEncoder":false,"qualityLimitationReason":"{reason}","active":true}},
+            {{"type":"inbound-rtp","id":"i1","timestamp":{time_us},"kind":"video","codecId":"c2",
+              "bytesReceived":{bytes},"frameWidth":640,"frameHeight":360,"framesPerSecond":15.0,
+              "decoderImplementation":"libvpx","powerEfficientDecoder":true,
+              "framesDropped":2,"freezeCount":1}},
+            {{"type":"inbound-rtp","id":"i0","kind":"audio","frameWidth":9}},
+            {{"type":"candidate-pair","id":"p0","nominated":false,"localCandidateId":"l0",
+              "currentRoundTripTime":9.0,"availableOutgoingBitrate":9.0}},
+            {{"type":"candidate-pair","id":"p1","timestamp":{time_us},"nominated":true,
+              "localCandidateId":"l1","currentRoundTripTime":0.025,
+              "availableOutgoingBitrate":4200000.0,"bytesSent":{bytes}}},
+            {{"type":"candidate-pair","id":"p2","nominated":false,"localCandidateId":"l0",
+              "currentRoundTripTime":9.0,"availableOutgoingBitrate":9.0}},
+            {{"type":"local-candidate","id":"l0","candidateType":"host"}},
+            {{"type":"local-candidate","id":"l1","candidateType":"relay"}},
+            {{"type":"media-source","id":"m1","kind":"video","framesPerSecond":30.0}}
+        ]"#
+        ))
+    }
+
+    #[test]
+    fn call_numbers_are_picked_out() {
+        let mut history = StatsHistory::default();
+        summarize(&call_stats(1_000_000, 0, "none"), &mut history);
+        let s = summarize(&call_stats(2_000_000, 250_000, "bandwidth"), &mut history);
+        assert_eq!(
+            s.video_send,
+            Some(VideoSendStats {
+                width: 1280,
+                height: 720,
+                fps: 30.0,
+                bitrate_bps: 2_000_000.0,
+                target_bitrate_bps: 2_500_000.0,
+                encoder: "OpenH264".into(),
+                hardware: false,
+                limited_by: "대역폭".into(),
+                codec: "video/H264".into(),
+            })
+        );
+        assert_eq!(
+            s.video_recv,
+            Some(VideoRecvStats {
+                width: 640,
+                height: 360,
+                fps: 15.0,
+                bitrate_bps: 2_000_000.0,
+                decoder: "libvpx".into(),
+                hardware: true,
+                frames_dropped: 2,
+                freezes: 1,
+                codec: "video/VP8".into(),
+            })
+        );
+        assert_eq!(s.available_outgoing_bps, Some(4_200_000.0));
+        assert_eq!(s.rtt_ms, Some(25.0));
+        assert_eq!(s.route.as_deref(), Some("relay"));
+        assert_eq!(
+            s.send_line().unwrap(),
+            "1280x720 30fps 2.00Mbps (목표 2.50Mbps) H264 OpenH264, 대역폭 때문에 낮춤, 업로드 여유 4.2Mbps"
+        );
+        assert_eq!(
+            s.recv_line().unwrap(),
+            "640x360 15fps 2.00Mbps VP8 libvpx(하드웨어), 멈춤 1번, 버린 프레임 2, 왕복 25ms"
+        );
+    }
+
+    #[test]
+    fn reasons_are_in_plain_words() {
+        for (reason, shown) in [("none", ""), ("cpu", "CPU"), ("other", "기타")] {
+            let s = summarize(&call_stats(1, 0, reason), &mut StatsHistory::default());
+            assert_eq!(s.video_send.unwrap().limited_by, shown);
+        }
+    }
+
+    #[test]
+    fn lines_leave_out_what_is_unknown() {
+        assert_eq!(
+            summarize(&[], &mut StatsHistory::default()),
+            CallStats::default()
+        );
+        let pair = stats(
+            r#"[{"type":"candidate-pair","id":"p","nominated":true,"localCandidateId":"x"}]"#,
+        );
+        let s = summarize(&pair, &mut StatsHistory::default());
+        assert_eq!(s, CallStats::default(), "0은 모르는 값이다");
+        assert_eq!((s.send_line(), s.recv_line()), (None, None));
+        let mut s = CallStats {
+            video_send: Some(VideoSendStats {
+                hardware: true,
+                codec: "H264".into(),
+                encoder: "VT".into(),
+                ..VideoSendStats::default()
+            }),
+            video_recv: Some(VideoRecvStats {
+                codec: "video/VP8".into(),
+                decoder: "D".into(),
+                ..VideoRecvStats::default()
+            }),
+            ..CallStats::default()
+        };
+        // 크기가 0이면 아직 한 장도 보내거나 받지 않은 것
+        assert_eq!((s.send_line(), s.recv_line()), (None, None));
+        s.video_send.as_mut().unwrap().width = 2;
+        s.video_recv.as_mut().unwrap().width = 2;
+        assert_eq!(
+            s.send_line().unwrap(),
+            "2x0 0fps 0.00Mbps (목표 0.00Mbps) H264 VT(하드웨어)"
+        );
+        assert_eq!(s.recv_line().unwrap(), "2x0 0fps 0.00Mbps VP8 D");
+        for (freezes, dropped) in [(1, 0), (0, 1)] {
+            let r = s.video_recv.as_mut().unwrap();
+            (r.freezes, r.frames_dropped) = (freezes, dropped);
+            assert!(s.recv_line().unwrap().contains("멈춤"));
+        }
+    }
+
+    #[test]
+    fn link_is_sampled_from_the_chosen_pair() {
+        let mut history = None;
+        assert!(link_sample(&[], &mut history, 3e6).is_none());
+        link_sample(&call_stats(1_000_000, 0, "none"), &mut history, 3e6).unwrap();
+        let s = link_sample(&call_stats(2_000_000, 125_000, "none"), &mut history, 3e6).unwrap();
+        assert_eq!((s.available_bps, s.sent_bps), (4_200_000.0, 1_000_000.0));
+        assert!(s.relayed && !s.video_limited);
+        let s = link_sample(&call_stats(3_000_000, 0, "bandwidth"), &mut history, 3e6).unwrap();
+        assert!(s.video_limited);
+    }
+
+    #[test]
+    fn low_target_alone_is_not_a_shortage() {
+        // (목표, 보낸 fps, 찍은 fps, 켜져 있는지) → 모자란지. 상한은 1Mbps
+        for (target, sent_fps, source_fps, active, limited) in [
+            (699_999.0, 20.9, 30.0, true, true),
+            (700_000.0, 20.9, 30.0, true, false),
+            (699_999.0, 21.1, 30.0, true, false),
+            (699_999.0, 0.0, 0.0, true, false),
+            (0.0, 0.0, 30.0, true, false),
+            (699_999.0, 20.9, 30.0, false, false),
+        ] {
+            let s = stats(&format!(
+                r#"[{{"type":"candidate-pair","id":"p","nominated":true,"localCandidateId":"l"}},
+                {{"type":"local-candidate","id":"l","candidateType":"host"}},
+                {{"type":"local-candidate","id":"r","candidateType":"relay"}},
+                {{"type":"media-source","id":"m0","kind":"audio","framesPerSecond":99.0}},
+                {{"type":"media-source","id":"m1","kind":"video","framesPerSecond":{source_fps:.1}}},
+                {{"type":"outbound-rtp","id":"a","kind":"audio","active":true,
+                  "qualityLimitationReason":"bandwidth"}},
+                {{"type":"outbound-rtp","id":"o","kind":"video","active":{active},
+                  "targetBitrate":{target:.1},"framesPerSecond":{sent_fps:.1}}}]"#
+            ));
+            let got = link_sample(&s, &mut None, 1e6).unwrap();
+            assert!(!got.relayed, "고르지 않은 후보가 TURN인 것은 상관없다");
+            assert_eq!(
+                got.video_limited, limited,
+                "{target} {sent_fps}/{source_fps} {active}"
+            );
+        }
     }
 }
