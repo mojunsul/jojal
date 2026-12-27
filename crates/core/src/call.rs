@@ -1570,6 +1570,10 @@ impl Engine {
                 self.set_remote_session(&from, &session);
                 self.apply_video_params(&from);
                 self.attach_cryptors(&from);
+                // 키가 조금 늦게 오는 것을 흉내 낸다
+                if let Some(ms) = std::env::var("JOJAL_PROBE_KEY_MS").ok().and_then(|v| v.parse().ok()) {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
                 self.flush_pending(&from).await;
             }
             SignalBody::Candidate {

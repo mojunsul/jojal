@@ -16,7 +16,7 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
         order: [old, new]
-        part: [0, 1]
+        part: [0]
     defaults:
       run:
         shell: bash
