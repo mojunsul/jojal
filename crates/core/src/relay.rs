@@ -203,6 +203,8 @@ pub struct Viewer<K> {
     pub key: K,
     /// 이 시청자가 알려 준 업로드 (아직 모르면 `None`)
     pub uplink: Option<Uplink>,
+    /// 포워딩을 맡길 수 있는지 (자기 화면을 공유 중이면 안 된다)
+    pub can_forward: bool,
 }
 
 /// 지금 상태만 보고 정한다.
@@ -226,14 +228,16 @@ pub fn plan<K: Clone + Ord>(
     let forwarder = viewers
         .iter()
         .filter_map(|v| v.uplink.map(|u| (v, u)))
-        .filter(|(_, u)| !u.relayed && u.basis != UplinkBasis::Rough && slots(u.bps) >= 1)
+        .filter(|(v, u)| {
+            v.can_forward && !u.relayed && u.basis != UplinkBasis::Rough && slots(u.bps) >= 1
+        })
         .max_by(|(a, ua), (b, ub)| ua.bps.cmp(&ub.bps).then_with(|| b.key.cmp(&a.key)))
         .or_else(|| {
             // 잰 값이 없으면 대략 값이라도 쓴다.
             viewers
                 .iter()
                 .filter_map(|v| v.uplink.map(|u| (v, u)))
-                .filter(|(_, u)| !u.relayed && slots(u.bps) >= 1)
+                .filter(|(v, u)| v.can_forward && !u.relayed && slots(u.bps) >= 1)
                 .max_by(|(a, ua), (b, ub)| ua.bps.cmp(&ub.bps).then_with(|| b.key.cmp(&a.key)))
         });
     let Some((forwarder, f_uplink)) = forwarder else {
@@ -310,8 +314,11 @@ impl<K: Clone + Ord + std::hash::Hash> Planner<K> {
             self.pending = None;
             return None;
         }
-        let uplinks: HashMap<&K, Option<Uplink>> =
-            viewers.iter().map(|v| (&v.key, v.uplink)).collect();
+        let uplinks: HashMap<&K, Option<Uplink>> = viewers
+            .iter()
+            .filter(|v| v.can_forward)
+            .map(|v| (&v.key, v.uplink))
+            .collect();
         let need = need_per_viewer_bps as f64 * HEADROOM;
         let immediate = match (&current, &fresh) {
             (RelayPlan::Forward { forwarder: cur, .. }, _) => {
@@ -391,6 +398,7 @@ mod tests {
                 basis,
                 relayed: false,
             }),
+            can_forward: true,
         }
     }
 
@@ -492,9 +500,24 @@ mod tests {
             Viewer {
                 key: "b".to_string(),
                 uplink: None,
+                can_forward: true,
             },
         ];
         assert_eq!(plan(3 * MBPS, 3 * MBPS, &viewers), RelayPlan::Direct);
+    }
+
+    #[test]
+    fn sharing_viewer_never_forwards() {
+        let mut viewers = vec![
+            v("a", 20, Measured),
+            v("b", 50, Measured),
+            v("c", 10, Measured),
+        ];
+        viewers[1].can_forward = false;
+        assert_eq!(
+            plan(4 * MBPS, 3 * MBPS, &viewers),
+            fwd("a", &["b", "c"], false)
+        );
     }
 
     #[test]

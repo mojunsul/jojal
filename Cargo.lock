@@ -2746,6 +2746,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "directories",
+ "env_logger",
  "futures-util",
  "jojal-protocol",
  "jojal-signaling",

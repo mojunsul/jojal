@@ -51,6 +51,8 @@ use crate::quality::{
     codec_order, encoder_info_from, receiver_video_codecs, sort_codecs, summarize, CallStats,
     EncoderInfo, ShareSettings, StatsHistory,
 };
+mod forward;
+
 use crate::relay::{Planner, RelayPlan, Uplink, UplinkMeter, Viewer};
 use crate::share::{ControlMessage, LocalShare, CONTROL_CHANNEL_ID, CONTROL_LABEL};
 use crate::signaling::{SignalingClient, SignalingEvent};
@@ -165,8 +167,9 @@ pub enum CallEvent {
     PeerKicked { name: String, by: String },
     /// 친구를 차단함 (연결을 끊고 다시 잇지 않음)
     PeerBlocked { name: String },
-    /// 화면 공유 포워딩 계획이 정해지거나 바뀜 (M5 진행 중: 아직 누가 맡을지만 정하고
-    /// 영상은 여전히 공유하는 사람이 모두에게 직접 보낸다).
+    /// 화면 공유 포워딩 계획이 정해지거나 바뀜. 포워더가 정해지면 공유하는 사람은 포워더에게 보내고,
+    /// 포워더가 받은 화면을 풀지 않고 `via`에게 넘긴다. 포워더를 거쳐 오는 화면은 공유하는 사람
+    /// 이름의 [`CallEvent::RemoteVideo`]로 한 번 더 온다.
     RelayPlan {
         /// 공유하는 사람
         sharer: String,
@@ -585,6 +588,9 @@ pub async fn start_call(
         planner: Planner::new(),
         share_started: None,
         remote_plans: HashMap::new(),
+        forward: None,
+        forward_sink: Arc::new(forward::ForwardSink::default()),
+        last_keyframe: None,
         tone_task,
         pc_tx,
         events: events_tx,
@@ -617,6 +623,10 @@ impl EngineAudio {
 
 /// libwebrtc 콜백에서 엔진으로 넘어오는 일. 콜백은 다른 스레드에서 불리므로 채널로 넘긴다.
 enum PcEvent {
+    /// 포워딩: 공유하는 사람의 첫 키프레임을 꺼냄 (이 코덱으로)
+    ForwardStarted(libwebrtc::video_frame::EncodedVideoCodec),
+    /// 포워딩: 내가 넘기는 시청자 중 누군가 키프레임을 원함
+    ForwardKeyFrameWanted,
     Candidate {
         mid: String,
         mline_index: i32,
@@ -666,6 +676,20 @@ struct Session {
     sender_cryptors: Vec<FrameCryptor>,
     /// 상대 트랙의 풀기 (살려 두기만 한다)
     receiver_cryptors: Vec<FrameCryptor>,
+    /// 화면 공유 트랙의 암호화 (`sender_cryptors` 안의 번호)
+    video_sender_cryptor: Option<usize>,
+    /// 상대 화면 트랙의 풀기 (`receiver_cryptors` 안의 번호)와 그 받는 쪽
+    video_receiver: Option<(usize, libwebrtc::rtp_receiver::RtpReceiver)>,
+    /// 내 화면 공유 트랙 (포워딩을 멈추면 되돌린다)
+    screen_track: Option<libwebrtc::video_track::RtcVideoTrack>,
+    /// 포워딩: 이 친구 화면의 풀기 앞에 끼운 탭 (한 번 끼우면 둔다)
+    tap: Option<libwebrtc::native::encoded_tap::EncodedTap>,
+    /// 포워딩(공유하는 사람 쪽): 이 시청자에게는 포워더가 대신 보내서 직접 보내기를 멈춤
+    direct_paused: bool,
+    /// 포워딩(포워더 쪽): 이 시청자에게 받은 화면을 넘기는 중
+    forwarding_to: bool,
+    /// 포워딩(시청자 쪽): 이 친구(포워더)를 거쳐 받는 화면의 주인
+    receiving_via: Option<PublicKey>,
     /// 상대가 보내는 채팅·제어 메시지 속도 제한
     inbox: Inbox,
 }
@@ -724,6 +748,12 @@ struct Engine {
     share_started: Option<Instant>,
     /// 공유 중인 친구가 보낸 포워딩 계획 (번호)
     remote_plans: HashMap<PublicKey, u64>,
+    /// 내가 포워더로 넘기는 중인 화면
+    forward: Option<forward::Forwarding>,
+    /// 탭과 같이 보는 포워딩 상태
+    forward_sink: Arc<forward::ForwardSink>,
+    /// 포워더의 부탁으로 마지막에 키프레임을 만든 시각
+    last_keyframe: Option<Instant>,
     /// 시험음 모드에서 소리를 계속 넣는 태스크
     tone_task: Option<JoinHandle<()>>,
     pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
@@ -1096,18 +1126,29 @@ impl Engine {
         let peer_id = peer.to_string();
         let mut senders = Vec::new();
         let mut receivers = Vec::new();
+        let mut video_sender = None;
+        let mut video_receiver = None;
         for t in s.pc.transceivers() {
-            if t.sender().track().is_some() {
+            if let Some(track) = t.sender().track() {
+                if matches!(track, MediaStreamTrack::Video(_)) {
+                    video_sender = Some(senders.len());
+                }
                 senders.push(self.keys.sender_cryptor(&self.factory, t.sender()));
+            }
+            let receiver = t.receiver();
+            if matches!(receiver.track(), Some(MediaStreamTrack::Video(_))) {
+                video_receiver = Some((receivers.len(), receiver.clone()));
             }
             receivers.push(
                 self.keys
-                    .receiver_cryptor(&self.factory, &peer_id, t.receiver()),
+                    .receiver_cryptor(&self.factory, &peer_id, receiver),
             );
         }
         if let Some(s) = self.sessions.get_mut(peer) {
             s.sender_cryptors = senders;
             s.receiver_cryptors = receivers;
+            s.video_sender_cryptor = video_sender;
+            s.video_receiver = video_receiver;
         }
     }
 
@@ -1348,6 +1389,7 @@ impl Engine {
         let track = self
             .factory
             .create_video_track("jojal-screen", self.share.source.clone());
+        let track_for_restore = track.clone();
         let track_id = track.id();
         let sender = pc
             .add_track(MediaStreamTrack::Video(track), &["jojal"])
@@ -1369,6 +1411,7 @@ impl Engine {
         }
         if let Some(s) = self.sessions.get_mut(peer) {
             s.video_sender = Some(sender);
+            s.screen_track = Some(track_for_restore);
         }
         Ok(())
     }
@@ -1448,6 +1491,7 @@ impl Engine {
         } else {
             self.share_started = None;
             self.planner.reset();
+            self.resume_all_direct();
         }
         if !sharing {
             self.emit(CallEvent::ShareStopped { reason });
@@ -1557,6 +1601,13 @@ impl Engine {
                 connected: false,
                 sender_cryptors: Vec::new(),
                 receiver_cryptors: Vec::new(),
+                video_sender_cryptor: None,
+                video_receiver: None,
+                screen_track: None,
+                tap: None,
+                direct_paused: false,
+                forwarding_to: false,
+                receiving_via: None,
                 inbox: Inbox::new(),
             },
         );
@@ -1662,6 +1713,10 @@ impl Engine {
         let remote_video_sent = s.remote_video_sent;
         let was_connected = s.connected;
         match ev {
+            PcEvent::ForwardStarted(codec) => self.on_forward_started(peer, codec),
+            PcEvent::ForwardKeyFrameWanted => {
+                self.send_control(&peer, &ControlMessage::KeyFrame);
+            }
             PcEvent::Candidate {
                 mid,
                 mline_index,
@@ -1751,6 +1806,7 @@ impl Engine {
                     } else {
                         self.remote_sharing.remove(&peer);
                         self.remote_plans.remove(&peer);
+                        self.on_sharer_gone(peer);
                     }
                     self.emit(CallEvent::RemoteShare {
                         name: self.name(&peer),
@@ -1778,6 +1834,10 @@ impl Engine {
                     via,
                     short,
                 }) => self.on_remote_plan(peer, epoch, forwarder, via, short),
+                Some(ControlMessage::KeyFrame) => self.on_keyframe_request(peer),
+                Some(ControlMessage::Forwarding { epoch, refused }) => {
+                    self.on_forwarding_ack(peer, epoch, refused)
+                }
                 Some(ControlMessage::Kick { key }) => self.on_kick(peer, &key),
                 Some(ControlMessage::Key { index, key }) => {
                     if let Err(e) = self.keys.set_peer_key(&peer.to_string(), index, &key) {
@@ -1863,6 +1923,9 @@ impl Engine {
 
     /// 한 친구와의 연결을 닫는다. 이후 그 연결의 콜백은 세대 번호가 없어 무시된다.
     fn teardown(&mut self, peer: &PublicKey) {
+        if self.sessions.contains_key(peer) {
+            self.on_sharer_gone(*peer);
+        }
         if let Some(s) = self.sessions.remove(peer) {
             // 내 키를 받았을 수 있는 사람이 나갔으니 새 키로 바꾼다.
             if s.connected || !s.sender_cryptors.is_empty() {
@@ -1879,6 +1942,8 @@ impl Engine {
                 dc.close();
             }
             s.pc.close();
+            // 포워더가 나갔으면 바로 다음 사람에게 넘긴다.
+            self.replan();
         }
     }
 
@@ -1944,15 +2009,21 @@ impl Engine {
             .map(|s| Viewer {
                 key: s.peer,
                 uplink: self.peer_uplinks.get(&s.peer).copied(),
+                can_forward: !self.remote_sharing.contains(&s.peer),
             })
             .collect();
         if viewers.is_empty() {
             return;
         }
         let need = self.share_settings.max_bitrate_bps;
+        let previous = self
+            .planner
+            .current()
+            .and_then(|(_, p)| p.forwarder().copied());
         let Some((epoch, plan)) = self.planner.update(now, me.bps, need, &viewers) else {
             return;
         };
+        self.on_plan_adopted(previous, &plan);
         let (forwarder, via, short) = match &plan {
             RelayPlan::Direct => (None, vec![], false),
             RelayPlan::Forward {
@@ -2015,6 +2086,7 @@ impl Engine {
         };
         let via: Vec<PublicKey> = via.iter().filter_map(|v| parse(v)).collect();
         self.remote_plans.insert(peer, epoch);
+        self.follow_remote_plan(peer, epoch, forwarder, via.clone());
         self.emit(CallEvent::RelayPlan {
             sharer: self.name(&peer),
             me_sharing: false,

@@ -402,7 +402,7 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
             upsert_peer(w, &name, "연결 끊김", false);
             w.set_status_text(format!("{name} 님과 연결이 끊겼어요: {reason}").into());
         }),
-        // 포워딩은 아직 계획만 정하므로 화면에는 보이지 않는다.
+        // 포워더를 거쳐 오는 화면은 공유한 사람 이름의 RemoteVideo로 따로 오므로 여기서 할 일은 없다.
         CallEvent::RelayPlan { .. } => {}
         CallEvent::Warning(msg) => ui(window, move |w| w.set_status_text(msg.into())),
         CallEvent::Stopped { reason } => ui(window, move |w| {
