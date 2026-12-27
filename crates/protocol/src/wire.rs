@@ -212,7 +212,7 @@ mod tests {
             payload: "p".into(),
             signature: "s".into(),
         };
-        let tag: Tag = "7K3M9Q".parse().unwrap();
+        let tag: Tag = "7K3M9QXT4B".parse().unwrap();
         let kind = |v: serde_json::Value| v["type"].as_str().unwrap().to_owned();
         let client = [
             (

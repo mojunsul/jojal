@@ -557,6 +557,7 @@ impl Lobby {
     ) {
         let (found_tx, mut found_rx) = mpsc::unbounded_channel::<Vec<FoundServer>>();
         let mut discovering = false;
+        self.explain_outdated_requests();
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -671,6 +672,19 @@ impl Lobby {
         if let Err(e) = self.profile.save_social(&self.social) {
             self.notice(format!("설정을 저장하지 못했어요: {e:#}"));
         }
+    }
+
+    /// 태그가 길어지면서 버린 요청이 있으면 한 번 알리고, 다시 알리지 않게 저장한다.
+    fn explain_outdated_requests(&self) {
+        let (_, names) = self.profile.load_social_and_outdated();
+        if names.is_empty() {
+            return;
+        }
+        self.save_social();
+        self.notice(format!(
+            "태그가 10자로 길어졌어요. 아직 찾지 못한 친구 요청({})은 지웠으니, 새 닉네임#태그를 받아 다시 보내 주세요",
+            names.join(", ")
+        ));
     }
 
     /// 친구 목록을 고치고 저장한다. 다른 곳(CLI)에서 바꿨을 수 있어 먼저 다시 읽는다.
@@ -1003,7 +1017,7 @@ impl Lobby {
                 self.push_requests();
             }
             _ => {
-                // 우연히 겹칠 확률은 10억 분의 1쯤이라, 누군가 일부러 만든 키일 수 있다.
+                // 우연히 겹칠 일은 사실상 없으므로, 누군가 일부러 만든 키일 수 있다.
                 self.social.sent.remove(pos);
                 self.save_social();
                 self.notice(format!(
