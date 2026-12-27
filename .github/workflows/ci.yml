@@ -189,7 +189,7 @@ jobs:
           app=target/release/jojal-app
           run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
           for source in synthetic loopback; do
-            for frames in cpu auto; do
+            for frames in cpu gpu; do
               out=$(run $app --home "$RUNNER_TEMP/jojal" --bench --seconds 10 --renderer gpu --source $source --frames $frames --report "bench-${RUNNER_OS}-gpu-$source-$frames.json") || true
               echo "$out"
               { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

@@ -67,7 +67,8 @@ struct Args {
     #[arg(long, value_enum, default_value_t = Renderer::Gpu)]
     renderer: Renderer,
 
-    /// 영상의 색을 바꾸는 곳: auto(되면 GPU, 기본) 또는 cpu(예전 방식, 비교와 문제 확인용)
+    /// 영상의 색을 바꾸는 곳: auto(그래픽 카드가 있으면 GPU, 기본), gpu(CPU로 흉내 내는 OpenGL도 씀, 시험용),
+    /// cpu(예전 방식, 비교와 문제 확인용)
     #[arg(long, value_enum, default_value_t = Frames::Auto)]
     frames: Frames,
 
@@ -99,6 +100,7 @@ struct Args {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Frames {
     Auto,
+    Gpu,
     Cpu,
 }
 
@@ -224,15 +226,15 @@ fn run(args: Args, home: &Home) -> Result<i32> {
         let stats_for_hook = stats.clone();
         let stats = stats.clone();
         let weak = window.as_weak();
-        let gpu_frames = args.frames == Frames::Auto;
+        let frames = args.frames;
         let hooked = window
             .window()
             .set_rendering_notifier(move |state, api| {
                 if let RenderingState::BeforeRendering = state {
                     stats.on_render_started();
                 }
-                if gpu_frames {
-                    gpu_video::on_render(&weak, &state, api);
+                if frames != Frames::Cpu {
+                    gpu_video::on_render(&weak, &state, api, frames == Frames::Gpu);
                 }
                 if let RenderingState::AfterRendering = state {
                     stats.on_rendered();

@@ -47,7 +47,7 @@ fn has_opengl(report: &Value) -> bool {
 
 /// GPU에서 색을 바꾼 그림이 CPU에서 바꾼 것과 같다.
 fn gpu_colors_match(source: &str) {
-    let Some((r, text)) = bench(source, &["--source", source]) else {
+    let Some((r, text)) = bench(source, &["--source", source, "--frames", "gpu"]) else {
         return;
     };
     if has_opengl(&r) {
@@ -83,6 +83,9 @@ fn received_video_colors_match() {
 fn colors_can_still_be_changed_on_the_cpu() {
     for (name, options) in [
         ("cpu", ["--frames", "cpu"]),
+        // CI의 Linux에는 그래픽 카드가 없어서, 고르지 않으면 CPU에서 바꾸는 쪽이 낫다
+        #[cfg(target_os = "linux")]
+        ("auto", ["--frames", "auto"]),
         ("software", ["--renderer", "software"]),
     ] {
         let Some((r, _)) = bench(name, &options) else {
