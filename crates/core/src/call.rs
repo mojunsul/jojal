@@ -401,6 +401,11 @@ pub struct PeerUplink {
     pub uplink: Option<Uplink>,
 }
 
+/// TURN(서버 PC)을 거치는 화면 공유의 세로 크기 상한 (#61)
+const TURN_MAX_HEIGHT: u32 = 720;
+/// TURN을 거치는 화면 공유의 비트레이트 상한
+const TURN_MAX_BITRATE_BPS: u64 = 1_500_000;
+
 /// 내 업로드를 재는 간격
 const UPLINK_INTERVAL: Duration = Duration::from_secs(2);
 /// 바뀌지 않아도 이만큼 지나면 내 업로드를 다시 알린다.
@@ -585,6 +590,9 @@ pub async fn start_call(
         uplink: UplinkMeter::new(config.share.upload_bps),
         announced_uplink: None,
         peer_uplinks: HashMap::new(),
+        peer_turn: HashMap::new(),
+        announced_turn: Vec::new(),
+        share_size: None,
         remote_sharing: HashSet::new(),
         planner: Planner::new(),
         share_started: None,
@@ -680,6 +688,8 @@ struct Session {
     stats_history: StatsHistory,
     /// 업로드 재기용 지난 보낸 바이트
     uplink_history: Option<(i64, u64)>,
+    /// 이 친구와 TURN 중계(서버 PC)로만 이어졌는지 (2초마다 다시 본다)
+    relayed: bool,
     started: Instant,
     connected: bool,
     /// 내 송신 트랙의 암호화 (키를 바꿀 때 번호를 바꾼다)
@@ -750,6 +760,12 @@ struct Engine {
     announced_uplink: Option<(Uplink, Instant)>,
     /// 친구들이 알려 준 업로드
     peer_uplinks: HashMap<PublicKey, Uplink>,
+    /// 친구들이 알려 준 "TURN으로만 이어진 참가자"
+    peer_turn: HashMap<PublicKey, Vec<PublicKey>>,
+    /// 마지막으로 알린 내 "TURN으로만 이어진 참가자"
+    announced_turn: Vec<PublicKey>,
+    /// 내 화면 공유 크기 (TURN으로 보낼 때 720p로 줄이는 데 쓴다)
+    share_size: Option<(u32, u32)>,
     /// 화면을 공유 중인 친구
     remote_sharing: HashSet<PublicKey>,
     /// 내가 공유할 때 포워딩 계획
@@ -1442,18 +1458,44 @@ impl Engine {
         else {
             return;
         };
+        if self.sessions.get(peer).is_some_and(|s| s.forwarding_to) {
+            // 받은 화면을 그대로 넘기는 자리는 크기나 비트레이트를 바꿀 수 없다.
+            return;
+        }
         let mut params = sender.parameters();
         if params.encodings.is_empty() {
             log::debug!("화면 공유 인코딩 설정이 아직 없음");
             return;
         }
+        let relayed = self.sessions.get(peer).is_some_and(|s| s.relayed);
+        let (max_bitrate, scale) = if relayed {
+            // TURN(서버 PC)을 거치면 720p, 1.5Mbps까지만 보낸다 (#61).
+            let height = self.share_size.map(|(_, h)| h).unwrap_or(0) as f64;
+            let scale = (height / TURN_MAX_HEIGHT as f64).max(1.0);
+            (
+                self.share_settings
+                    .max_bitrate_bps
+                    .min(TURN_MAX_BITRATE_BPS),
+                scale,
+            )
+        } else {
+            (self.share_settings.max_bitrate_bps, 1.0)
+        };
         for enc in &mut params.encodings {
-            enc.max_bitrate = Some(self.share_settings.max_bitrate_bps);
+            enc.max_bitrate = Some(max_bitrate);
             enc.max_framerate = Some(self.share_fps as f64);
+            enc.scale_resolution_down_by = Some(scale);
         }
         params.set_degradation_preference(self.share_settings.quality.degradation());
         if let Err(e) = sender.set_parameters(params) {
             log::warn!("화면 공유 화질 설정 실패: {e:?}");
+        }
+    }
+
+    /// TURN으로 이어진 친구들의 화면 공유 크기 상한을 다시 맞춘다 (화면 크기가 바뀌었을 때).
+    fn apply_turn_caps(&self) {
+        for s in self.sessions.values().filter(|s| s.relayed) {
+            self.apply_video_params(&s.peer);
         }
     }
 
@@ -1519,9 +1561,13 @@ impl Engine {
     fn on_capture_event(&mut self, ev: CaptureEvent) {
         match ev {
             CaptureEvent::Started { width, height } => {
+                self.share_size = Some((width, height));
+                self.apply_turn_caps();
                 self.emit(CallEvent::ShareStarted { width, height })
             }
             CaptureEvent::Resized { width, height } => {
+                self.share_size = Some((width, height));
+                self.apply_turn_caps();
                 self.emit(CallEvent::ShareResized { width, height })
             }
             CaptureEvent::Failed(reason) => {
@@ -1617,6 +1663,7 @@ impl Engine {
                 remote_video_sent: false,
                 stats_history: StatsHistory::default(),
                 uplink_history: None,
+                relayed: false,
                 started: Instant::now(),
                 connected: false,
                 sender_cryptors: Vec::new(),
@@ -1811,7 +1858,7 @@ impl Engine {
                     self.send_control(&peer, &ControlMessage::Share { sharing: true });
                 }
                 if let Some((up, _)) = self.announced_uplink {
-                    self.send_control(&peer, &uplink_message(&up));
+                    self.send_control(&peer, &uplink_message(&up, &self.announced_turn));
                 }
             }
             PcEvent::ControlMessage(data) if !self.allow_message(&peer) => {
@@ -1839,7 +1886,10 @@ impl Engine {
                     bps,
                     basis,
                     relayed,
+                    turn,
                 }) => {
+                    self.peer_turn
+                        .insert(peer, turn.iter().filter_map(|t| t.parse().ok()).collect());
                     self.peer_uplinks.insert(
                         peer,
                         Uplink {
@@ -1958,6 +2008,7 @@ impl Engine {
             }
             self.keys.forget(&peer.to_string());
             self.peer_uplinks.remove(peer);
+            self.peer_turn.remove(peer);
             self.remote_sharing.remove(peer);
             self.remote_plans.remove(peer);
             if let Some(dc) = &s.data_channel {
@@ -1991,11 +2042,31 @@ impl Engine {
             let Ok(raw) = pc.get_stats().await else {
                 continue;
             };
+            let mut route_changed = false;
             if let Some(s) = self.sessions.get_mut(&peer) {
                 if let Some(sample) = crate::quality::link_sample(&raw, &mut s.uplink_history) {
+                    route_changed = s.relayed != sample.relayed;
+                    s.relayed = sample.relayed;
                     samples.push(sample);
                 }
             }
+            if route_changed {
+                // TURN으로 바뀌면 720p로 줄이고, 직접으로 바뀌면 되돌린다.
+                self.apply_video_params(&peer);
+            }
+        }
+        let turn: Vec<PublicKey> = {
+            let mut t: Vec<PublicKey> = self
+                .sessions
+                .values()
+                .filter(|s| s.relayed)
+                .map(|s| s.peer)
+                .collect();
+            t.sort();
+            t
+        };
+        if turn != self.announced_turn {
+            self.announced_uplink = None;
         }
         let now = Instant::now();
         self.uplink.update(now, &samples);
@@ -2008,7 +2079,8 @@ impl Engine {
                 }
             };
             if due && !self.sessions.is_empty() {
-                let msg = uplink_message(&up);
+                self.announced_turn = turn.clone();
+                let msg = uplink_message(&up, &turn);
                 for peer in self.sessions.keys() {
                     self.send_control(peer, &msg);
                 }
@@ -2041,6 +2113,8 @@ impl Engine {
                 key: s.peer,
                 uplink: self.peer_uplinks.get(&s.peer).copied(),
                 can_forward: !self.remote_sharing.contains(&s.peer),
+                turn_to_sharer: s.relayed,
+                turn_peers: self.peer_turn.get(&s.peer).cloned().unwrap_or_default(),
             })
             .collect();
         if viewers.is_empty() {
@@ -2160,11 +2234,12 @@ impl Engine {
     }
 }
 
-fn uplink_message(up: &Uplink) -> ControlMessage {
+fn uplink_message(up: &Uplink, turn: &[PublicKey]) -> ControlMessage {
     ControlMessage::Uplink {
         bps: up.bps,
         basis: up.basis,
         relayed: up.relayed,
+        turn: turn.iter().map(|t| t.to_string()).collect(),
     }
 }
 

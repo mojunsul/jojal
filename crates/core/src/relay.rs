@@ -216,15 +216,27 @@ pub struct Viewer<K> {
     pub uplink: Option<Uplink>,
     /// 포워딩을 맡길 수 있는지 (자기 화면을 공유 중이면 안 된다)
     pub can_forward: bool,
+    /// 공유하는 사람과 TURN 중계(서버 PC)로만 이어졌는지
+    pub turn_to_sharer: bool,
+    /// 이 시청자가 TURN 중계로만 이어진 다른 참가자들 (이 시청자가 알려 준 것)
+    pub turn_peers: Vec<K>,
+}
+
+/// 두 시청자가 TURN 없이 직접 이어졌는지 (둘 중 한쪽이라도 TURN이라고 알렸으면 아님).
+fn direct_between<K: PartialEq>(a: &Viewer<K>, b: &Viewer<K>) -> bool {
+    !a.turn_peers.contains(&b.key) && !b.turn_peers.contains(&a.key)
 }
 
 /// 지금 상태만 보고 정한다.
 ///
-/// - 공유하는 사람의 업로드로 시청자 모두에게 보낼 수 있으면 [`RelayPlan::Direct`].
-/// - 아니면 TURN을 타지 않고 업로드가 가장 넉넉한 시청자에게 맡긴다. 직접 정한 값과 잰 값을
-///   대략 값보다 먼저 본다. 공유하는 사람은 포워더와, 남는 업로드만큼의 시청자에게 직접 보낸다.
-///   TURN을 타는 시청자는 공유하는 사람이 먼저 맡는다(포워더와 직접 이어지지 않을 수 있어서).
-/// - 맡길 사람이 없으면 [`RelayPlan::Direct`] (화질이 낮아진다).
+/// 포워딩을 쓰는 까닭은 둘이다.
+/// - 공유하는 사람의 업로드로 시청자 모두에게 보낼 수 없을 때.
+/// - 공유하는 사람과 TURN으로만 이어진 시청자가 있을 때. 서버 PC 회선을 아끼려고, 그 시청자와 직접
+///   이어진 참가자가 대신 보낸다 (#60). 직접 이어진 참가자가 없으면 TURN으로 받는다.
+///
+/// 포워더는 공유하는 사람과 직접 이어지고 업로드가 가장 넉넉한 시청자다. 직접 정한 값과 잰 값을
+/// 대략 값보다 먼저 본다. 공유하는 사람은 포워더와 직접 이어지지 않은 시청자를 꼭 맡고, 업로드가 남으면
+/// TURN을 타지 않는 시청자를 더 맡는다. 나머지는 포워더가 맡는다. 맡길 사람이 없으면 [`RelayPlan::Direct`].
 pub fn plan<K: Clone + Ord>(
     sharer_bps: u64,
     need_per_viewer_bps: u64,
@@ -233,38 +245,63 @@ pub fn plan<K: Clone + Ord>(
     let need = (need_per_viewer_bps.max(1) as f64) * HEADROOM;
     let slots = |bps: u64| (bps as f64 / need).floor() as usize;
     let sharer_slots = slots(sharer_bps);
-    if sharer_slots >= viewers.len() || viewers.len() < 2 {
+    let short_of_upload = sharer_slots < viewers.len();
+    let any_turn = viewers.iter().any(|v| v.turn_to_sharer);
+    if viewers.len() < 2 || (!short_of_upload && !any_turn) {
         return RelayPlan::Direct;
     }
-    let forwarder = viewers
-        .iter()
-        .filter_map(|v| v.uplink.map(|u| (v, u)))
-        .filter(|(v, u)| {
-            v.can_forward && !u.relayed && u.basis != UplinkBasis::Rough && slots(u.bps) >= 1
-        })
-        .max_by(|(a, ua), (b, ub)| ua.bps.cmp(&ub.bps).then_with(|| b.key.cmp(&a.key)))
-        .or_else(|| {
-            // 잰 값이 없으면 대략 값이라도 쓴다.
-            viewers
-                .iter()
-                .filter_map(|v| v.uplink.map(|u| (v, u)))
-                .filter(|(v, u)| v.can_forward && !u.relayed && slots(u.bps) >= 1)
-                .max_by(|(a, ua), (b, ub)| ua.bps.cmp(&ub.bps).then_with(|| b.key.cmp(&a.key)))
-        });
-    let Some((forwarder, f_uplink)) = forwarder else {
+    let pick = |measured_only: bool| {
+        viewers
+            .iter()
+            .filter(|v| v.can_forward && !v.turn_to_sharer)
+            .filter_map(|v| v.uplink.map(|u| (v, u)))
+            .filter(|(_, u)| slots(u.bps) >= 1 && (!measured_only || u.basis != UplinkBasis::Rough))
+            // 업로드는 넉넉하고 TURN 때문에만 쓰는 경우에는 TURN 시청자와 직접 이어진 사람이어야 한다.
+            .filter(|(v, _)| {
+                short_of_upload
+                    || viewers
+                        .iter()
+                        .any(|t| t.turn_to_sharer && t.key != v.key && direct_between(v, t))
+            })
+            .max_by(|(a, ua), (b, ub)| ua.bps.cmp(&ub.bps).then_with(|| b.key.cmp(&a.key)))
+    };
+    // 잰 값이 없으면 대략 값이라도 쓴다.
+    let Some((forwarder, f_uplink)) = pick(true).or_else(|| pick(false)) else {
         return RelayPlan::Direct;
     };
-    // 공유하는 사람이 직접 맡을 시청자: 포워더 몫 한 줄을 뺀 나머지 자리만큼, TURN을 타는 사람 먼저.
     let mut others: Vec<&Viewer<K>> = viewers.iter().filter(|v| v.key != forwarder.key).collect();
-    others.sort_by(|a, b| {
-        let ra = a.uplink.map(|u| u.relayed).unwrap_or(false);
-        let rb = b.uplink.map(|u| u.relayed).unwrap_or(false);
-        rb.cmp(&ra).then_with(|| a.key.cmp(&b.key))
-    });
-    let direct = sharer_slots.saturating_sub(1).min(others.len());
-    let mut via: Vec<K> = others[direct..].iter().map(|v| v.key.clone()).collect();
+    let forwardable = |v: &Viewer<K>| direct_between(forwarder, v);
+    let mut via = Vec::new();
+    let mut direct = 0usize;
+    if short_of_upload {
+        // 포워더와 직접 못 잇는 사람 먼저, 그다음 TURN을 타지 않는 사람 순으로 공유하는 사람이 맡는다.
+        others.sort_by_key(|v| (forwardable(v), v.turn_to_sharer, v.key.clone()));
+        let mut free = sharer_slots.saturating_sub(1);
+        for v in others {
+            if !forwardable(v) {
+                direct += 1;
+                free = free.saturating_sub(1);
+            } else if free > 0 && !v.turn_to_sharer {
+                direct += 1;
+                free -= 1;
+            } else {
+                via.push(v.key.clone());
+            }
+        }
+    } else {
+        for v in others {
+            if v.turn_to_sharer && forwardable(v) {
+                via.push(v.key.clone());
+            } else {
+                direct += 1;
+            }
+        }
+    }
+    if via.is_empty() {
+        return RelayPlan::Direct;
+    }
     via.sort();
-    let short = sharer_slots == 0 || via.len() > slots(f_uplink.bps);
+    let short = sharer_slots < direct + 1 || via.len() > slots(f_uplink.bps);
     RelayPlan::Forward {
         forwarder: forwarder.key.clone(),
         via,
@@ -325,9 +362,10 @@ impl<K: Clone + Ord + std::hash::Hash> Planner<K> {
             self.pending = None;
             return None;
         }
+        // 포워더를 맡을 수 있는 사람만 (공유 중이거나 공유하는 사람과 TURN으로만 이어지면 빠진다)
         let uplinks: HashMap<&K, Option<Uplink>> = viewers
             .iter()
-            .filter(|v| v.can_forward)
+            .filter(|v| v.can_forward && !v.turn_to_sharer)
             .map(|v| (&v.key, v.uplink))
             .collect();
         let need = need_per_viewer_bps as f64 * HEADROOM;
@@ -338,8 +376,8 @@ impl<K: Clone + Ord + std::hash::Hash> Planner<K> {
                     None => true,
                     Some(u) => {
                         let u = u.unwrap_or_default();
-                        // 포워더가 TURN을 타거나 한 줄도 못 보내게 됨
-                        let broken = u.relayed || (u.bps as f64) < need;
+                        // 포워더가 한 줄도 못 보내게 됨
+                        let broken = (u.bps as f64) < need;
                         // 포워더는 그대로이고 시청자만 바뀜
                         let same_forwarder = fresh.forwarder() == Some(cur);
                         broken || same_forwarder
@@ -410,12 +448,16 @@ mod tests {
                 relayed: false,
             }),
             can_forward: true,
+            turn_to_sharer: false,
+            turn_peers: vec![],
         }
     }
 
+    /// 공유하는 사람과 TURN으로만 이어진 시청자
     fn turn(key: &str, mbps: u64) -> Viewer<String> {
         let mut x = v(key, mbps, UplinkBasis::Measured);
         x.uplink.as_mut().unwrap().relayed = true;
+        x.turn_to_sharer = true;
         x
     }
 
@@ -475,18 +517,42 @@ mod tests {
     }
 
     #[test]
-    fn turn_viewers_never_forward_and_go_to_sharer_first() {
+    fn turn_viewers_never_forward_and_go_through_forwarder_first() {
         let viewers = [
             turn("a", 100),
             v("b", 20, Measured),
             v("c", 10, Measured),
             v("d", 10, Measured),
         ];
-        // 공유하는 사람 두 줄: 포워더 b + TURN을 타는 a
+        // 공유하는 사람 두 줄: 포워더 b + TURN을 타지 않는 c. TURN을 타는 a는 b가 맡는다.
         assert_eq!(
             plan(8 * MBPS, 3 * MBPS, &viewers),
-            fwd("b", &["c", "d"], false)
+            fwd("b", &["a", "d"], false)
         );
+    }
+
+    #[test]
+    fn turn_viewer_alone_is_reason_to_forward() {
+        // 업로드는 넉넉하지만 a가 TURN으로만 이어져서, a와 직접 이어진 b가 대신 보낸다.
+        let viewers = [turn("a", 10), v("b", 20, Measured), v("c", 10, Measured)];
+        assert_eq!(plan(20 * MBPS, 3 * MBPS, &viewers), fwd("b", &["a"], false));
+        // b와 c 모두 a와도 TURN으로만 이어지면 TURN으로 받는다.
+        let mut viewers = viewers;
+        viewers[1].turn_peers = vec!["a".into()];
+        viewers[2].turn_peers = vec!["a".into()];
+        assert_eq!(plan(20 * MBPS, 3 * MBPS, &viewers), RelayPlan::Direct);
+    }
+
+    #[test]
+    fn viewer_unreachable_from_forwarder_stays_with_sharer() {
+        let mut viewers = vec![
+            v("a", 20, Measured),
+            v("b", 50, Measured),
+            v("c", 10, Measured),
+        ];
+        viewers[1].turn_peers = vec!["c".into()];
+        // 공유하는 사람은 한 줄뿐이지만 b가 c와 직접 못 이으므로 c도 맡아야 한다 (모자람).
+        assert_eq!(plan(4 * MBPS, 3 * MBPS, &viewers), fwd("b", &["a"], true));
     }
 
     #[test]
@@ -512,6 +578,8 @@ mod tests {
                 key: "b".to_string(),
                 uplink: None,
                 can_forward: true,
+                turn_to_sharer: false,
+                turn_peers: vec![],
             },
         ];
         assert_eq!(plan(3 * MBPS, 3 * MBPS, &viewers), RelayPlan::Direct);
@@ -569,7 +637,7 @@ mod tests {
             v("c", 10, Measured),
         ];
         p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
-        viewers[1].uplink.as_mut().unwrap().relayed = true;
+        viewers[1].turn_to_sharer = true;
         let (_, plan) = p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
         assert_eq!(plan, fwd("a", &["b", "c"], false));
     }
