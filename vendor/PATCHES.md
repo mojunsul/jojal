@@ -1,0 +1,30 @@
+# vendor/ 패치
+
+M5 화면 공유 포워딩에서 포워더가 받은 화면을 **풀지 않고**(공유한 사람의 키로 암호화된 그대로) 다른 시청자에게
+넘기려면, 받는 쪽에서 복호화 전에 인코딩된 프레임을 꺼낼 수 있어야 한다. crates.io의 webrtc-sys에는 이 길이
+없어서 사본을 두고 조금 고쳤다. libwebrtc 자체(미리 빌드된 바이너리)는 그대로 쓴다.
+
+| 크레이트 | 판 | 고친 곳 |
+|---|---|---|
+| webrtc-sys | 0.4.2 | `include/livekit/encoded_tap.h`, `src/encoded_tap.cpp`, `src/encoded_tap.rs` (새 파일), `include/livekit/frame_cryptor.h`와 `src/frame_cryptor.cpp`에 `FrameCryptor::set_receive_tap`, `build.rs`와 `src/lib.rs`에 새 파일 등록 |
+| libwebrtc | 0.5.2 | `src/native/encoded_tap.rs` (새 파일), `src/native/mod.rs`, `src/lib.rs`의 `native` 모듈에 등록 |
+
+## 무엇을 하나
+
+- `EncodedTap`: 받는 쪽 FrameCryptor 앞에 끼우는 변환기. 영상 프레임(코덱, 키프레임 여부, 크기, RTP 시각, 바이트)을
+  복사해 Rust로 넘기고, 프레임은 그대로 복호화와 디코딩으로 보낸다. LiveKit에 이미 있는 `ChainedFrameTransformer`로
+  복호화 변환기와 잇는다. 그래서 포워더도 화면을 그대로 본다.
+- `generate_key_frame(RtpSender)`: 보내는 쪽에 키프레임을 바로 만들라고 한다. 시청자가 키프레임을 원하면 포워더가
+  공유한 사람에게 부탁하고, 공유한 사람이 이걸 부른다.
+
+보내는 쪽(인코더 없이 받은 프레임을 그대로 보내기)은 고치지 않았다. libwebrtc 0.5.2에 이미 있다:
+`NativeVideoSource::new_encoded`, `VideoEncoderBackend::PreEncoded`.
+
+## 판 올리는 법
+
+1. 새 판을 `~/.cargo/registry/src/*/` 에서 `vendor/`로 복사하고 `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`를 지운다.
+2. 위 표의 파일을 옮기고 고친다 (새 파일 3+1개는 그대로 복사, 나머지는 몇 줄).
+3. 루트 `Cargo.toml`의 `[patch.crates-io]`와 `crates/core/Cargo.toml`의 `libwebrtc = "=..."` 판을 맞춘다.
+4. `cargo test -p jojal-core --test encoded_passthrough`로 VP8·H264 전달과 "키 없는 시청자는 0장"을 확인한다.
+
+LiveKit에 기능 제안으로 올려 받아들여지면 이 폴더는 지울 수 있다.
