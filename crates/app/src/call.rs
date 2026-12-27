@@ -274,13 +274,13 @@ async fn run(
                         }
                     }
                     UiCommand::CallFriend { name, audio, muted } => {
+                        last_audio = Some((audio.clone(), muted));
                         if call.is_none() {
                             let Some(server) = phone.server_of(&name) else {
                                 ui(&window, move |w| w.set_status_text(format!("{name} 님의 앱이 지금 꺼져 있어요").into()));
                                 continue;
                             };
                             let Ok(room) = new_room() else { continue };
-                            last_audio = Some((audio.clone(), muted));
                             call = start(&window, &identity, &profile, &server, &room, audio, muted).await;
                             if call.is_none() {
                                 continue;
@@ -440,10 +440,13 @@ async fn run(
                     }
                     LobbyEvent::JoinInstead(info) => {
                         // 서로 동시에 걸었다. 내 방을 닫고 상대 방으로 간다.
-                        let Some((audio, muted)) = last_audio.clone() else { continue };
-                        if let Some((handle, _)) = call.take() {
-                            handle.hang_up().await;
-                        }
+                        // 그 사이 내가 끊었으면 다시 들어가지 않는다.
+                        let Some((handle, _)) = call.take() else { continue };
+                        handle.hang_up().await;
+                        let Some((audio, muted)) = last_audio.clone() else {
+                            phone.ended();
+                            continue;
+                        };
                         phone.incoming.retain(|c| c.key != info.key);
                         call = start(&window, &identity, &profile, &info.server, &info.room, audio, muted).await;
                         if call.is_some() {
