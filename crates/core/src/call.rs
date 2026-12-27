@@ -30,6 +30,7 @@ use libwebrtc::audio_track::RtcAudioTrack;
 use libwebrtc::data_channel::{DataChannel, DataChannelInit, DataChannelState};
 use libwebrtc::ice_candidate::IceCandidate;
 use libwebrtc::media_stream_track::MediaStreamTrack;
+use libwebrtc::native::frame_cryptor::FrameCryptor;
 use libwebrtc::peer_connection::{
     BitrateSettings, OfferOptions, PeerConnection, PeerConnectionState,
 };
@@ -42,6 +43,7 @@ use tokio::task::JoinHandle;
 
 use crate::audio::Beeper;
 use crate::capture::{CaptureConfig, CaptureEvent, CaptureSnapshot};
+use crate::media_key::{encode_hex, MediaEncryption, MediaKeys};
 use crate::profile::Friends;
 use crate::quality::{
     codec_order, encoder_info_from, receiver_video_codecs, sort_codecs, summarize, CallStats,
@@ -322,6 +324,8 @@ impl Drop for CallHandle {
 pub struct PeerStats {
     pub name: String,
     pub stats: CallStats,
+    /// 이 친구가 보내는 소리·영상의 종단 간 암호화 풀기 상태
+    pub encryption: MediaEncryption,
 }
 
 /// 내 컴퓨터의 오디오 장치 이름들.
@@ -465,7 +469,10 @@ pub async fn start_call(
     let share = LocalShare::new();
     let encoders = encoder_info_from(&factory);
     log::info!("영상 인코더: {encoders:?}");
+    let keys = MediaKeys::new(identity.public_key().to_string())?;
     let engine = Engine {
+        keys,
+        rekey: false,
         factory,
         rtc_config,
         audio,
@@ -558,9 +565,17 @@ struct Session {
     stats_history: StatsHistory,
     started: Instant,
     connected: bool,
+    /// 내 송신 트랙의 암호화 (키를 바꿀 때 번호를 바꾼다)
+    sender_cryptors: Vec<FrameCryptor>,
+    /// 상대 트랙의 풀기 (살려 두기만 한다)
+    receiver_cryptors: Vec<FrameCryptor>,
 }
 
 struct Engine {
+    /// 미디어 종단 간 암호화 키
+    keys: MediaKeys,
+    /// 누가 들어오거나 나가서 새 키를 나눠 줘야 함
+    rekey: bool,
     factory: PeerConnectionFactory,
     rtc_config: RtcConfiguration,
     audio: EngineAudio,
@@ -611,13 +626,20 @@ impl Engine {
         }
 
         loop {
+            self.process_keys();
             let next_timeout = self
                 .sessions
                 .values()
                 .filter(|s| !s.connected)
                 .map(|s| s.started + CONNECT_TIMEOUT)
                 .min();
-            let next_retry = self.retry.values().copied().chain(next_timeout).min();
+            let next_retry = self
+                .retry
+                .values()
+                .copied()
+                .chain(next_timeout)
+                .chain(self.keys.due())
+                .min();
             let retry_sleep: Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
                 match next_retry {
                     Some(at) => Box::pin(tokio::time::sleep_until(at.into())),
@@ -754,6 +776,73 @@ impl Engine {
         // 아니면 상대의 제안을 기다린다.
     }
 
+    /// 새 키를 나눠 주고, 바꿀 때가 된 키로 바꾼다.
+    fn process_keys(&mut self) {
+        let now = Instant::now();
+        if std::mem::take(&mut self.rekey) && !self.sessions.is_empty() {
+            match self.keys.rotate(now) {
+                Ok((index, key)) => {
+                    log::debug!(
+                        "미디어 키를 {index}번으로 바꿀 준비 (참가자 {}명)",
+                        self.sessions.len()
+                    );
+                    let peers: Vec<PublicKey> = self.sessions.keys().copied().collect();
+                    for peer in peers {
+                        self.send_key(&peer, index, &key);
+                    }
+                }
+                Err(e) => log::warn!("새 미디어 키를 만들지 못함: {e:#}"),
+            }
+        }
+        if let Some(index) = self.keys.take_due(now) {
+            log::debug!("미디어 키를 {index}번으로 바꿈");
+            for s in self.sessions.values() {
+                for fc in &s.sender_cryptors {
+                    fc.set_key_index(index);
+                }
+            }
+        }
+    }
+
+    fn send_key(&self, peer: &PublicKey, index: i32, key: &[u8]) {
+        let Ok(index) = u8::try_from(index) else {
+            return;
+        };
+        self.send_control(
+            peer,
+            &ControlMessage::Key {
+                index,
+                key: encode_hex(key),
+            },
+        );
+    }
+
+    /// 협상이 끝난 연결의 모든 송수신 트랙에 프레임 암호화를 붙인다 (한 번만).
+    fn attach_cryptors(&mut self, peer: &PublicKey) {
+        let Some(s) = self.sessions.get(peer) else {
+            return;
+        };
+        if !s.sender_cryptors.is_empty() || !s.receiver_cryptors.is_empty() {
+            return;
+        }
+        let peer_id = peer.to_string();
+        let mut senders = Vec::new();
+        let mut receivers = Vec::new();
+        for t in s.pc.transceivers() {
+            if t.sender().track().is_some() {
+                senders.push(self.keys.sender_cryptor(&self.factory, t.sender()));
+            }
+            receivers.push(
+                self.keys
+                    .receiver_cryptor(&self.factory, &peer_id, t.receiver()),
+            );
+        }
+        if let Some(s) = self.sessions.get_mut(peer) {
+            s.sender_cryptors = senders;
+            s.receiver_cryptors = receivers;
+        }
+    }
+
     /// 오래 "연결하는 중"인 연결을 정리한다. 제안하는 쪽이면 다시 시도한다.
     fn expire_stuck(&mut self, now: Instant) {
         let stuck: Vec<PublicKey> = self
@@ -863,6 +952,7 @@ impl Engine {
                     .await
                     .map_err(|e| anyhow!("내 SDP 설정 실패: {e:?}"))?;
                 self.apply_video_params(&from);
+                self.attach_cryptors(&from);
                 self.signaling.send(
                     from,
                     SignalBody::Answer {
@@ -886,6 +976,7 @@ impl Engine {
                     .map_err(|e| anyhow!("원격 SDP 설정 실패: {e:?}"))?;
                 self.set_remote_session(&from, &session);
                 self.apply_video_params(&from);
+                self.attach_cryptors(&from);
                 self.flush_pending(&from).await;
             }
             SignalBody::Candidate {
@@ -1056,6 +1147,7 @@ impl Engine {
             out.push(PeerStats {
                 name: self.name(&peer),
                 stats,
+                encryption: self.keys.state_of(&peer.to_string()),
             });
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1177,6 +1269,8 @@ impl Engine {
                 stats_history: StatsHistory::default(),
                 started: Instant::now(),
                 connected: false,
+                sender_cryptors: Vec::new(),
+                receiver_cryptors: Vec::new(),
             },
         );
         Ok(pc)
@@ -1335,6 +1429,13 @@ impl Engine {
                 }
             }
             PcEvent::ControlOpen => {
+                // 지금 쓰는 내 키(와 곧 바꿀 키)를 먼저 준다. 그다음 모두의 키를 새로 바꾼다.
+                let (index, key) = self.keys.current();
+                self.send_key(&peer, index, &key);
+                if let Some((index, key)) = self.keys.upcoming() {
+                    self.send_key(&peer, index, &key);
+                }
+                self.rekey = true;
                 // 연결 전에 공유를 시작했을 수 있으니 지금 상태를 알려 준다.
                 if self.sharing {
                     self.send_control(&peer, &ControlMessage::Share { sharing: true });
@@ -1345,6 +1446,11 @@ impl Engine {
                     name: self.name(&peer),
                     sharing,
                 }),
+                Some(ControlMessage::Key { index, key }) => {
+                    if let Err(e) = self.keys.set_peer_key(&peer.to_string(), index, &key) {
+                        log::warn!("{} 의 미디어 키를 버림: {e:#}", peer.short());
+                    }
+                }
                 None => log::debug!("알 수 없는 제어 메시지 무시 ({} 바이트)", data.len()),
             },
             PcEvent::DataChannelOpen => self.emit(CallEvent::ChatReady {
@@ -1418,6 +1524,11 @@ impl Engine {
     /// 한 친구와의 연결을 닫는다. 이후 그 연결의 콜백은 세대 번호가 없어 무시된다.
     fn teardown(&mut self, peer: &PublicKey) {
         if let Some(s) = self.sessions.remove(peer) {
+            // 내 키를 받았을 수 있는 사람이 나갔으니 새 키로 바꾼다.
+            if s.connected || !s.sender_cryptors.is_empty() {
+                self.rekey = true;
+            }
+            self.keys.forget(&peer.to_string());
             if let Some(dc) = &s.data_channel {
                 dc.close();
             }

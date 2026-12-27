@@ -15,6 +15,7 @@
 pub mod audio;
 pub mod call;
 pub mod capture;
+pub mod media_key;
 pub mod profile;
 pub mod quality;
 pub mod share;

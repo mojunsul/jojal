@@ -37,6 +37,8 @@ pub(crate) const MAX_CONTROL_BYTES: usize = 4 * 1024;
 pub(crate) enum ControlMessage {
     /// 화면 공유를 켜거나 끔
     Share { sharing: bool },
+    /// 보내는 사람의 미디어 암호화 키 (16진수 64자). 키 번호는 0~15.
+    Key { index: u8, key: String },
 }
 
 impl ControlMessage {
