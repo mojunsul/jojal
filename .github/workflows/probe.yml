@@ -20,6 +20,9 @@ jobs:
       matrix:
         os: [macos-latest]
         refx: [main, feat/gpu-video-frames]
+        include:
+          - os: ubuntu-latest
+            refx: feat/gpu-video-frames
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,5 +47,6 @@ jobs:
           echo "CC=clang-21" >> "$GITHUB_ENV"
           echo "CXX=clang++-21" >> "$GITHUB_ENV"
       - name: probe
+        timeout-minutes: 14
         shell: bash
         run: bash .github/probe.sh
