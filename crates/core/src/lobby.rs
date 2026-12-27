@@ -372,46 +372,7 @@ pub fn start_lobby(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (conn_tx, conn_rx) = mpsc::unbounded_channel();
-    let me = identity.public_key();
-    let friends = profile.load_friends()?;
-    let lobby = Lobby {
-        me,
-        my_tag: Tag::of(&me),
-        identity,
-        social: profile.load_social(),
-        friends,
-        profile,
-        options,
-        tags: HashMap::new(),
-        host: None,
-        conns: BTreeMap::new(),
-        next_conn: 0,
-        retry: HashMap::new(),
-        conn_tx,
-        session: random_hex()?,
-        seq: 0,
-        guard: LobbyGuard::default(),
-        strangers: Pacer::new(STRANGER_RATE, STRANGER_BURST),
-        seen: HashMap::new(),
-        nicknames: HashMap::new(),
-        requests: vec![],
-        introductions: vec![],
-        dismissed: HashSet::new(),
-        ringing: vec![],
-        incoming: vec![],
-        answered: VecDeque::new(),
-        ring_log: HashMap::new(),
-        place: None,
-        introduced: HashSet::new(),
-        find_turn: 0,
-        next_presence: Instant::now(),
-        next_requests: Instant::now(),
-        next_discovery: Instant::now(),
-        empty_discoveries: 0,
-        host_failures: 0,
-        last_state: None,
-        events: ev_tx,
-    };
+    let lobby = Lobby::new(identity, profile, options, conn_tx, ev_tx)?;
     tokio::spawn(lobby.run(cmd_rx, conn_rx));
     Ok((LobbyHandle { commands: cmd_tx }, ev_rx))
 }
@@ -505,6 +466,55 @@ struct Lobby {
 }
 
 impl Lobby {
+    fn new(
+        identity: Arc<Identity>,
+        profile: Profile,
+        options: LobbyOptions,
+        conn_tx: mpsc::UnboundedSender<(u64, ConnEvent)>,
+        events: mpsc::UnboundedSender<LobbyEvent>,
+    ) -> Result<Self> {
+        let me = identity.public_key();
+        let friends = profile.load_friends()?;
+        Ok(Self {
+            me,
+            my_tag: Tag::of(&me),
+            identity,
+            social: profile.load_social(),
+            friends,
+            profile,
+            options,
+            tags: HashMap::new(),
+            host: None,
+            conns: BTreeMap::new(),
+            next_conn: 0,
+            retry: HashMap::new(),
+            conn_tx,
+            session: random_hex()?,
+            seq: 0,
+            guard: LobbyGuard::default(),
+            strangers: Pacer::new(STRANGER_RATE, STRANGER_BURST),
+            seen: HashMap::new(),
+            nicknames: HashMap::new(),
+            requests: vec![],
+            introductions: vec![],
+            dismissed: HashSet::new(),
+            ringing: vec![],
+            incoming: vec![],
+            answered: VecDeque::new(),
+            ring_log: HashMap::new(),
+            place: None,
+            introduced: HashSet::new(),
+            find_turn: 0,
+            next_presence: Instant::now(),
+            next_requests: Instant::now(),
+            next_discovery: Instant::now(),
+            empty_discoveries: 0,
+            host_failures: 0,
+            last_state: None,
+            events,
+        })
+    }
+
     async fn run(
         mut self,
         mut commands: mpsc::UnboundedReceiver<Command>,
@@ -1663,7 +1673,12 @@ mod tests {
         assert_eq!(ok("ws://home.example.com:1"), "ws://home.example.com:1");
         assert_eq!(ok("wss://home.example.com"), "wss://home.example.com");
         assert_eq!(ok("[::1]"), "ws://[::1]:8787");
-        for bad in ["", "http://a", "a b", "ws://"] {
+        assert_eq!(ok("[::1]:9000"), "ws://[::1]:9000");
+        // 경로가 있으면 앞에 다른 서버(프록시)가 있는 것이라 포트를 붙이지 않는다
+        assert_eq!(ok("home.example.com/jojal"), "ws://home.example.com/jojal");
+        assert!(normalize_server(&"a".repeat(200)).is_ok());
+        assert!(normalize_server(&"a".repeat(201)).is_err());
+        for bad in ["", "http://a", "a b", "ws://", "a?b"] {
             assert!(normalize_server(bad).is_err(), "{bad:?}");
         }
     }
@@ -1673,5 +1688,1553 @@ mod tests {
         let (a, b) = (new_room().unwrap(), new_room().unwrap());
         assert!(is_valid_room_name(&a));
         assert_ne!(a, b);
+    }
+
+    /// 서버도 네트워크도 없이 로비 하나를 손으로 돌린다.
+    ///
+    /// 접속은 통로만 있는 가짜다. 보낸 메시지는 `sent`로 꺼내 보고, 받은 메시지는 [`Peer::say`]로 넣는다.
+    struct Bench {
+        lobby: Lobby,
+        events: mpsc::UnboundedReceiver<LobbyEvent>,
+        lines: HashMap<u64, mpsc::UnboundedReceiver<ClientMessage>>,
+        _dir: tempfile::TempDir,
+        _conn_rx: mpsc::UnboundedReceiver<(u64, ConnEvent)>,
+    }
+
+    /// 상대방 한 명.
+    struct Peer {
+        id: Identity,
+        name: String,
+        seq: u64,
+    }
+
+    impl Peer {
+        fn new(name: &str) -> Self {
+            Self {
+                id: Identity::generate().unwrap(),
+                name: name.into(),
+                seq: 0,
+            }
+        }
+
+        fn key(&self) -> PublicKey {
+            self.id.public_key()
+        }
+
+        fn handle(&self) -> Handle {
+            Handle::of(&self.key(), &self.name).unwrap()
+        }
+
+        /// 서명한 메시지를 `conn` 접속으로 들어온 것처럼 넣는다.
+        fn say(&mut self, b: &mut Bench, conn: u64, body: LobbyBody) {
+            self.seq += 1;
+            let envelope = LobbySignal {
+                from: self.key(),
+                to: b.lobby.me,
+                session: "s".into(),
+                seq: self.seq,
+                sent_at_ms: now_ms(),
+                body,
+            }
+            .seal(&self.id);
+            let from = self.key();
+            b.lobby
+                .on_conn_event(conn, ConnEvent::Relay { from, envelope });
+        }
+
+        fn presence(&mut self, b: &mut Bench, conn: u64, online: bool, reply: bool) {
+            let nickname = self.name.clone();
+            self.say(
+                b,
+                conn,
+                LobbyBody::Presence {
+                    nickname,
+                    online,
+                    reply,
+                },
+            );
+        }
+
+        fn request(&mut self, b: &mut Bench, conn: u64) {
+            let nickname = self.name.clone();
+            self.say(b, conn, LobbyBody::FriendRequest { nickname });
+        }
+
+        fn ring(&mut self, b: &mut Bench, conn: u64, call: &str, room: &str) {
+            self.say(
+                b,
+                conn,
+                LobbyBody::Ring {
+                    call: call.into(),
+                    room: room.into(),
+                    nickname: self.name.clone(),
+                    others: 0,
+                },
+            );
+        }
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let (conn_tx, conn_rx) = mpsc::unbounded_channel();
+            let (ev_tx, events) = mpsc::unbounded_channel();
+            let profile = Profile::at(dir.path());
+            profile
+                .save_social(&Social {
+                    nickname: "나".into(),
+                    lan: false,
+                    ..Social::default()
+                })
+                .unwrap();
+            let id = Arc::new(Identity::generate().unwrap());
+            let lobby = Lobby::new(id, profile, LobbyOptions::default(), conn_tx, ev_tx).unwrap();
+            Self {
+                lobby,
+                events,
+                lines: HashMap::new(),
+                _dir: dir,
+                _conn_rx: conn_rx,
+            }
+        }
+
+        /// 로비에 붙은 접속 하나와 그 접속의 친구들.
+        fn with_friends(peers: &[&Peer]) -> Self {
+            let mut b = Self::new();
+            b.line("ws://s", true);
+            for p in peers {
+                b.befriend(p);
+            }
+            b.quiet();
+            b
+        }
+
+        fn befriend(&mut self, p: &Peer) {
+            let key = p.key();
+            self.lobby.edit_friends(|f| f.add(&p.name, key)).unwrap();
+        }
+
+        /// 아직 서버에 들어가지 못한 접속.
+        fn dial(&mut self, url: &str, manual: bool) -> u64 {
+            let id = self.lobby.next_conn;
+            self.lobby.next_conn += 1;
+            let (out, rx) = mpsc::unbounded_channel();
+            self.lines.insert(id, rx);
+            self.lobby.conns.insert(
+                id,
+                Conn {
+                    url: url.into(),
+                    manual,
+                    server: None,
+                    out,
+                    task: tokio::spawn(async {}),
+                },
+            );
+            id
+        }
+
+        fn line(&mut self, url: &str, manual: bool) -> u64 {
+            let id = self.dial(url, manual);
+            let server = format!("서버 {url}");
+            self.lobby.on_conn_event(id, ConnEvent::Up { server });
+            id
+        }
+
+        /// 지금까지 쌓인 알림과 보낸 메시지를 버린다.
+        fn quiet(&mut self) {
+            while self.events.try_recv().is_ok() {}
+            for rx in self.lines.values_mut() {
+                while rx.try_recv().is_ok() {}
+            }
+        }
+
+        fn events(&mut self) -> Vec<LobbyEvent> {
+            std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+        }
+
+        fn notices(&mut self) -> Vec<String> {
+            self.events()
+                .into_iter()
+                .filter_map(|e| match e {
+                    LobbyEvent::Notice(n) => Some(n),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// `conn`으로 나간 메시지 모두.
+        fn raw(&mut self, conn: u64) -> Vec<ClientMessage> {
+            let rx = self.lines.get_mut(&conn).unwrap();
+            std::iter::from_fn(|| rx.try_recv().ok()).collect()
+        }
+
+        /// `conn`으로 `to`에게 간 메시지의 내용 (서명을 확인하고 꺼낸다).
+        fn sent(&mut self, conn: u64, to: &Peer) -> Vec<LobbyBody> {
+            let me = self.lobby.me;
+            self.raw(conn)
+                .into_iter()
+                .filter_map(|m| match m {
+                    ClientMessage::Relay { to: k, envelope } if k == to.key() => Some(
+                        LobbySignal::open(&envelope, &me, &k, now_ms())
+                            .unwrap()
+                            .body,
+                    ),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn state(&mut self) -> LobbyState {
+            self.lobby.publish_state();
+            self.lobby.last_state.clone().unwrap()
+        }
+
+        fn in_call(&mut self, room: &str, members: &[&str]) {
+            self.lobby.on_command(Command::SetCall(Some(CallPlace {
+                server: "ws://s".into(),
+                room: room.into(),
+                members: members.iter().map(|m| m.to_string()).collect(),
+            })));
+        }
+
+        fn ring(&mut self, name: &str) {
+            self.lobby.on_command(Command::Ring { name: name.into() });
+        }
+    }
+
+    fn ring_result(p: &Peer, result: RingResult) -> LobbyEvent {
+        LobbyEvent::Ring {
+            name: p.name.clone(),
+            result,
+        }
+    }
+
+    fn reply(call: &str, answer: RingAnswer) -> LobbyBody {
+        LobbyBody::RingReply {
+            call: call.into(),
+            answer,
+        }
+    }
+
+    fn request_body() -> LobbyBody {
+        LobbyBody::FriendRequest {
+            nickname: "나".into(),
+        }
+    }
+
+    fn accept_body(nickname: &str) -> LobbyBody {
+        LobbyBody::FriendAccept {
+            nickname: nickname.into(),
+        }
+    }
+
+    fn i_am_here(online: bool, reply: bool) -> LobbyBody {
+        LobbyBody::Presence {
+            nickname: "나".into(),
+            online,
+            reply,
+        }
+    }
+
+    // ── 상태와 이름 ──
+
+    #[tokio::test]
+    async fn state_is_sent_only_when_it_changes() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        let s = b.state();
+        assert_eq!(s.me, Handle::of(&b.lobby.me, "나").unwrap());
+        assert!(s.nickname_chosen && !s.hosting && !s.lan);
+        assert_eq!(s.connected, ["ws://s"]);
+        assert_eq!(s.friends[0].tag, p.handle().tag);
+        assert_eq!(s.friends[0].server, None);
+        assert_eq!(b.events().len(), 1);
+        b.lobby.publish_state();
+        assert_eq!(b.events(), []);
+        p.presence(&mut b, 0, true, false);
+        assert_eq!(b.state().friends[0].server.as_deref(), Some("ws://s"));
+        assert!(matches!(b.events()[..], [LobbyEvent::State(_)]));
+    }
+
+    #[tokio::test]
+    async fn nickname_falls_back_until_one_is_chosen() {
+        let mut b = Bench::new();
+        b.lobby.social.nickname = String::new();
+        assert_eq!(b.lobby.nickname(), "조잘");
+        b.lobby.options.default_nickname = "맥북".into();
+        assert_eq!(b.lobby.nickname(), "맥북");
+        assert!(!b.state().nickname_chosen);
+    }
+
+    #[tokio::test]
+    async fn changing_the_nickname_joins_the_lobby_again() {
+        let mut b = Bench::with_friends(&[]);
+        b.lobby.on_command(Command::SetNickname("나".into()));
+        assert!(b.lobby.conns.contains_key(&0), "그대로면 끊지 않는다");
+        b.lobby.on_command(Command::SetNickname("새이름".into()));
+        // 서버는 접속할 때 들은 닉네임으로 찾아 준다
+        let conns: Vec<_> = b.lobby.conns.iter().collect();
+        assert_eq!(conns.len(), 1);
+        assert_ne!(*conns[0].0, 0);
+        assert_eq!(
+            (conns[0].1.url.as_str(), conns[0].1.manual),
+            ("ws://s", true)
+        );
+        assert_eq!(b.lobby.profile.load_social().nickname, "새이름");
+    }
+
+    // ── 접속 ──
+
+    #[tokio::test]
+    async fn friends_hear_from_me_when_a_server_connects() {
+        let p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        let id = b.line("ws://t", false);
+        assert_eq!(b.sent(id, &p), [i_am_here(true, true)]);
+        assert_eq!(
+            b.sent(0, &p),
+            [],
+            "이미 붙어 있던 서버로는 다시 보내지 않는다"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_connection_per_server_is_kept() {
+        let up = |b: &mut Bench, id| {
+            b.lobby.on_conn_event(
+                id,
+                ConnEvent::Up {
+                    server: "같은 서버".into(),
+                },
+            )
+        };
+        // (먼저 붙은 쪽이 직접 넣은 것인지, 나중 것이 직접 넣은 것인지) → 남는 쪽
+        for (first, second, kept) in [
+            (true, true, 0),
+            (true, false, 0),
+            (false, false, 0),
+            (false, true, 1),
+        ] {
+            let mut b = Bench::new();
+            let (a, c) = (b.dial("ws://a", first), b.dial("ws://b", second));
+            up(&mut b, a);
+            up(&mut b, c);
+            assert_eq!(
+                b.lobby.conns.keys().copied().collect::<Vec<_>>(),
+                [kept],
+                "{first} {second}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_manual_server_is_tried_again_later_and_later() {
+        let mut b = Bench::new();
+        b.lobby.social.servers = vec!["ws://127.0.0.1:1".into()];
+        let mut waits = vec![];
+        for _ in 0..7 {
+            let now = Instant::now();
+            // 기다린 시간이 지난 것으로 하면 다시 붙는다
+            b.lobby.on_tick(now + Duration::from_secs(31));
+            let id = *b.lobby.conns.keys().next().expect("다시 붙어야 함");
+            let reason = "끊김".to_owned();
+            b.lobby.on_conn_event(id, ConnEvent::Down { reason });
+            let (at, _) = b.lobby.retry["ws://127.0.0.1:1"];
+            waits.push(at.duration_since(now).as_secs());
+            b.lobby.on_tick(now);
+            assert!(b.lobby.conns.is_empty(), "그 전에는 붙지 않는다");
+        }
+        assert_eq!(waits, [2, 4, 8, 16, 30, 30, 30]);
+        let id = b.dial("ws://127.0.0.1:1", true);
+        let server = "s".to_owned();
+        b.lobby.on_conn_event(id, ConnEvent::Up { server });
+        assert!(b.lobby.retry.is_empty(), "붙으면 처음부터 다시 센다");
+    }
+
+    #[tokio::test]
+    async fn dropped_connection_stops_working_in_the_background() {
+        let mut b = Bench::new();
+        let id = b.dial("ws://t", true);
+        let conn = b.lobby.conns.get_mut(&id).unwrap();
+        conn.task = tokio::spawn(std::future::pending());
+        let task = conn.task.abort_handle();
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        b.lobby.drop_conn(id);
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn every_message_has_a_new_number() {
+        let p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        b.quiet();
+        for _ in 0..3 {
+            b.lobby.send(p.key(), i_am_here(true, false), None);
+        }
+        // 번호가 늘지 않으면 받는 쪽이 이미 본 메시지로 보고 버린다
+        let mut guard = LobbyGuard::default();
+        let me = b.lobby.me;
+        for m in b.raw(0) {
+            let ClientMessage::Relay { to, envelope } = m else {
+                panic!("{m:?}");
+            };
+            let signal = LobbySignal::open(&envelope, &me, &to, now_ms()).unwrap();
+            assert!(guard.is_new(&signal), "{}번", signal.seq);
+        }
+        assert_eq!(b.lobby.seq, 3);
+    }
+
+    #[tokio::test]
+    async fn lost_home_server_is_searched_for_again() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        let lan = b.line("ws://t", false);
+        p.presence(&mut b, lan, true, false);
+        assert!(b.state().friends[0].server.is_some());
+        b.lobby.next_discovery = Instant::now() + Duration::from_secs(60);
+        let reason = "끊김".to_owned();
+        b.lobby.on_conn_event(lan, ConnEvent::Down { reason });
+        assert!(b.lobby.retry.is_empty());
+        assert!(b.lobby.next_discovery <= Instant::now());
+        assert_eq!(b.state().friends[0].server, None);
+        // 이미 버린 접속에서 늦게 온 소식은 무시한다
+        p.presence(&mut b, lan, true, false);
+        assert_eq!(b.state().friends[0].server, None);
+    }
+
+    #[tokio::test]
+    async fn servers_can_be_changed() {
+        let mut b = Bench::new();
+        let (a, lan) = (b.line("ws://a", true), b.line("ws://b", false));
+        let home = b.line("ws://c", false);
+        b.lobby.retry.insert("ws://a".into(), (Instant::now(), 3));
+        b.lobby.next_discovery = Instant::now() + Duration::from_secs(60);
+        b.lobby
+            .on_command(Command::SetServers(vec!["ws://b".into()]));
+        assert!(!b.lobby.conns.contains_key(&a));
+        assert!(b.lobby.conns[&lan].manual, "직접 넣은 서버가 되었다");
+        assert!(!b.lobby.conns[&home].manual, "집에서 찾은 서버는 남는다");
+        assert!(b.lobby.retry.is_empty());
+        assert!(b.lobby.next_discovery <= Instant::now());
+        assert_eq!(b.lobby.profile.load_social().servers, ["ws://b"]);
+    }
+
+    #[tokio::test]
+    async fn turning_off_home_search_drops_home_servers() {
+        let mut b = Bench::new();
+        let (a, _) = (b.line("ws://a", true), b.line("ws://b", false));
+        b.lobby.host = Some(
+            HostedServer::start("127.0.0.1:0".parse().unwrap(), 0)
+                .await
+                .unwrap(),
+        );
+        assert!(b.state().hosting);
+        b.lobby.on_command(Command::SetLan(true));
+        assert!(b.lobby.host.is_some() && b.lobby.conns.len() == 2);
+        assert!(b.lobby.profile.load_social().lan);
+        b.lobby.on_command(Command::SetLan(false));
+        assert!(b.lobby.host.is_none());
+        assert_eq!(b.lobby.conns.keys().collect::<Vec<_>>(), [&a]);
+    }
+
+    fn found(id: &str) -> FoundServer {
+        FoundServer {
+            id: id.into(),
+            url: format!("ws://127.0.0.1:1/{id}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn found_servers_are_joined_up_to_a_limit() {
+        let mut b = Bench::new();
+        b.lobby.on_discovered(vec![found("a")]).await;
+        assert!(b.lobby.conns.is_empty(), "집에서 찾기를 껐으면 붙지 않는다");
+        b.lobby.social.lan = true;
+        let known = b.dial("ws://k", false);
+        let server = "a".to_owned();
+        b.lobby.on_conn_event(known, ConnEvent::Up { server });
+        b.lobby.on_discovered(vec![found("a"), found("b")]).await;
+        assert_eq!(b.lobby.conns.len(), 2, "이미 붙은 서버는 건너뛴다");
+        assert!(b.lobby.conns.values().all(|c| !c.manual));
+        let many = (0..20).map(|i| found(&format!("m{i}"))).collect();
+        b.lobby.on_discovered(many).await;
+        assert_eq!(b.lobby.conns.len(), MAX_LAN_CONNS);
+        assert!(b.lobby.host.is_none());
+        // 붙어 있으면 천천히 찾는다
+        let left = b.lobby.next_discovery - Instant::now();
+        assert!(left > DISCOVERY_RETRY && left <= DISCOVERY_EVERY);
+    }
+
+    #[tokio::test]
+    async fn this_app_becomes_the_server_when_there_is_none() {
+        let mut b = Bench::new();
+        b.lobby.social.lan = true;
+        b.lobby.options.listen = "127.0.0.1:0".parse().unwrap();
+        b.lobby.options.discovery_port = 0;
+        b.lobby.on_discovered(vec![]).await;
+        let host = b.lobby.host.as_ref().expect("서버를 켜야 함");
+        assert_eq!(b.lobby.conns.values().next().unwrap().url, host.local_url());
+        assert!(b.lobby.next_discovery - Instant::now() <= DISCOVERY_RETRY);
+        // 내가 켠 서버를 다시 찾아도 또 붙지 않는다
+        let mine = FoundServer {
+            id: host.id.clone(),
+            url: "ws://127.0.0.1:1".into(),
+        };
+        b.lobby.on_discovered(vec![mine]).await;
+        assert_eq!(b.lobby.conns.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn manual_server_gets_time_before_hosting() {
+        let mut b = Bench::new();
+        b.lobby.social.lan = true;
+        b.lobby.social.servers = vec!["ws://a".into()];
+        b.lobby.options.listen = "127.0.0.1:0".parse().unwrap();
+        b.lobby.options.discovery_port = 0;
+        b.dial("ws://a", true);
+        for _ in 0..3 {
+            b.lobby.on_discovered(vec![]).await;
+            assert!(b.lobby.host.is_none());
+        }
+        b.lobby.on_discovered(vec![]).await;
+        assert!(b.lobby.host.is_some(), "네 번째에는 켠다");
+        // 직접 넣은 서버에 붙으면 센 것을 지운다
+        let mut b = Bench::with_friends(&[]);
+        b.lobby.social.lan = true;
+        b.lobby.empty_discoveries = 3;
+        b.lobby.on_discovered(vec![]).await;
+        assert!(b.lobby.host.is_none());
+        assert_eq!(b.lobby.empty_discoveries, 0);
+    }
+
+    #[tokio::test]
+    async fn failing_to_host_is_told_once() {
+        let taken = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut b = Bench::new();
+        b.lobby.options.listen = "127.0.0.1:0".parse().unwrap();
+        b.lobby.options.discovery_port = taken.local_addr().unwrap().port();
+        let mut told = vec![];
+        for _ in 0..4 {
+            b.lobby.start_host().await;
+            told.push(b.notices().len());
+        }
+        assert_eq!(told, [0, 0, 1, 0]);
+    }
+
+    // ── 켜져 있는지 ──
+
+    #[tokio::test]
+    async fn presence_is_repeated_and_answered() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        let now = Instant::now();
+        b.lobby.next_presence = now;
+        b.lobby.on_tick(now);
+        assert_eq!(b.sent(0, &p), [i_am_here(true, true)], "모르면 답을 부탁");
+        b.lobby.on_tick(now + PRESENCE_EVERY / 2);
+        assert_eq!(b.sent(0, &p), []);
+
+        p.presence(&mut b, 0, true, true);
+        assert_eq!(b.sent(0, &p), [i_am_here(true, false)], "부탁받으면 답한다");
+        p.presence(&mut b, 0, true, false);
+        assert_eq!(b.sent(0, &p), []);
+        b.lobby.on_tick(now + PRESENCE_EVERY);
+        assert_eq!(b.sent(0, &p), [i_am_here(true, false)]);
+
+        p.presence(&mut b, 0, false, false);
+        assert_eq!(b.state().friends[0].server, None);
+        assert_eq!(b.lobby.online_friends(), []);
+    }
+
+    #[tokio::test]
+    async fn silent_friend_goes_offline_and_manual_server_is_preferred() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::new();
+        let (lan, manual) = (b.line("ws://b", false), b.line("ws://a", true));
+        b.befriend(&p);
+        p.presence(&mut b, lan, true, false);
+        assert_eq!(b.lobby.reachable(&p.key()), Some(lan));
+        p.presence(&mut b, manual, true, false);
+        assert_eq!(b.lobby.reachable(&p.key()), Some(manual));
+        let old = Instant::now() - PRESENCE_TIMEOUT;
+        b.lobby.seen.get_mut(&p.key()).unwrap().insert(manual, old);
+        assert_eq!(b.lobby.reachable(&p.key()), Some(lan));
+        b.lobby.seen.get_mut(&p.key()).unwrap().insert(lan, old);
+        assert_eq!(b.lobby.reachable(&p.key()), None);
+    }
+
+    #[tokio::test]
+    async fn friends_edited_elsewhere_are_noticed() {
+        let p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        let mut f = b.lobby.profile.load_friends().unwrap();
+        f.block("가").unwrap();
+        b.lobby.profile.save_friends(&f).unwrap();
+        b.lobby.next_presence = Instant::now();
+        b.lobby.on_tick(Instant::now());
+        assert!(b.lobby.friends.is_blocked(&p.key()));
+        assert_eq!(b.sent(0, &p), []);
+    }
+
+    // ── 친구 요청 ──
+
+    #[tokio::test]
+    async fn friend_is_found_asked_and_added() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[]);
+        let handle = p.handle();
+        b.lobby.on_command(Command::AddFriend(handle.clone()));
+        assert_eq!(
+            b.raw(0),
+            [ClientMessage::Find {
+                nickname: "가".into(),
+                tag: handle.tag
+            }]
+        );
+        assert!(!b.state().sent[0].delivered);
+        // 서버가 엉뚱한 키와 내 키를 섞어 줘도 태그가 맞는 키만 쓴다
+        let keys = vec![Peer::new("가짜").key(), b.lobby.me, p.key(), p.key()];
+        b.lobby.on_conn_event(
+            0,
+            ConnEvent::Found {
+                tag: handle.tag,
+                keys,
+            },
+        );
+        assert_eq!(b.sent(0, &p), [request_body()]);
+        assert!(b.state().sent[0].delivered);
+        assert_eq!(b.lobby.profile.load_social().sent[0].key, Some(p.key()));
+
+        b.quiet();
+        p.say(&mut b, 0, accept_body("가"));
+        assert_eq!(
+            b.events(),
+            [LobbyEvent::FriendAdded {
+                name: "가".into(),
+                key: p.key()
+            }]
+        );
+        assert_eq!(b.sent(0, &p), [i_am_here(true, true)]);
+        assert!(b.lobby.profile.load_friends().unwrap().contains(&p.key()));
+        assert!(b.lobby.profile.load_social().sent.is_empty());
+    }
+
+    #[tokio::test]
+    async fn found_people_who_cannot_be_added() {
+        let (friend, foe) = (Peer::new("가"), Peer::new("나쁜이"));
+        let mut b = Bench::with_friends(&[&friend]);
+        b.lobby
+            .edit_friends(|f| {
+                f.block_key("나쁜이", foe.key());
+                Ok(())
+            })
+            .unwrap();
+        for (p, word) in [(&friend, "이미 친구"), (&foe, "차단한 사람")] {
+            b.lobby.social.sent = vec![SentRequest {
+                handle: p.handle(),
+                key: None,
+            }];
+            b.lobby.on_found(p.handle().tag, vec![p.key()]);
+            let notices = b.notices();
+            assert!(notices[0].contains(word), "{notices:?}");
+            assert!(b.lobby.social.sent.is_empty());
+        }
+        // 아무도 못 찾았으면 켜질 때까지 기다린다
+        let p = Peer::new("다");
+        b.lobby.social.sent = vec![SentRequest {
+            handle: p.handle(),
+            key: None,
+        }];
+        b.lobby.on_found(p.handle().tag, vec![]);
+        b.lobby.on_found(friend.handle().tag, vec![friend.key()]);
+        assert_eq!(b.lobby.social.sent.len(), 1);
+        assert_eq!(b.events(), []);
+    }
+
+    #[tokio::test]
+    async fn requests_are_retried_a_few_at_a_time() {
+        let mut b = Bench::with_friends(&[]);
+        let known = Peer::new("아는이");
+        let people: Vec<_> = (0..5).map(|i| Peer::new(&format!("p{i}"))).collect();
+        b.lobby.social.sent = people
+            .iter()
+            .map(|p| SentRequest {
+                handle: p.handle(),
+                key: None,
+            })
+            .collect();
+        b.lobby.social.sent.push(SentRequest {
+            handle: known.handle(),
+            key: Some(known.key()),
+        });
+        let mut asked = vec![];
+        let now = Instant::now();
+        for round in 0..3u32 {
+            b.lobby.on_tick(now + REQUEST_EVERY * round);
+            // 같은 시각에 또 불려도 다시 보내지 않는다
+            b.lobby.on_tick(now + REQUEST_EVERY * round);
+            let mut requests = 0;
+            for m in b.raw(0) {
+                match m {
+                    ClientMessage::Find { nickname, .. } => asked.push(nickname),
+                    ClientMessage::Relay { to, .. } if to == known.key() => requests += 1,
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(requests, 1);
+        }
+        assert_eq!(
+            asked,
+            ["p0", "p1", "p2", "p3", "p4", "p0", "p1", "p2", "p3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn incoming_request_is_shown_once_and_can_be_accepted() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[]);
+        p.request(&mut b, 0);
+        p.request(&mut b, 0);
+        let person = Person {
+            key: p.key(),
+            handle: p.handle(),
+            introduced_by: None,
+        };
+        assert_eq!(b.events(), [LobbyEvent::Request(person.clone())]);
+        assert_eq!(b.state().requests, [person]);
+        b.quiet();
+        b.lobby.on_command(Command::AnswerRequest(p.key(), true));
+        assert!(b.lobby.friends.contains(&p.key()));
+        assert!(b.lobby.requests.is_empty());
+        assert_eq!(b.sent(0, &p), [i_am_here(true, true), accept_body("나")]);
+        // 친구가 답을 못 받아 다시 물으면 다시 답한다
+        p.request(&mut b, 0);
+        assert_eq!(b.sent(0, &p), [accept_body("나")]);
+        // 없는 요청에 답해도 아무 일 없다
+        b.lobby
+            .on_command(Command::AnswerRequest(Peer::new("x").key(), true));
+        assert_eq!(b.lobby.friends.friends.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn declined_person_is_not_asked_about_again() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[]);
+        p.request(&mut b, 0);
+        b.quiet();
+        b.lobby.on_command(Command::AnswerRequest(p.key(), false));
+        assert_eq!(b.sent(0, &p), [], "거절했다고 알리지 않는다");
+        p.request(&mut b, 0);
+        assert_eq!(b.events(), []);
+        assert_eq!(b.lobby.profile.load_social().declined, [p.key()]);
+        // 목록은 끝없이 늘지 않고 오래된 것부터 버린다
+        for _ in 0..MAX_DECLINED {
+            b.lobby.social.declined.push(b.lobby.me);
+        }
+        b.lobby.social.declined.truncate(MAX_DECLINED);
+        b.lobby.decline(Peer::new("x").key());
+        assert_eq!(b.lobby.social.declined.len(), MAX_DECLINED);
+        assert!(!b.lobby.social.declined.contains(&p.key()));
+    }
+
+    #[tokio::test]
+    async fn asking_each_other_makes_friends_at_once() {
+        // 내가 태그로 찾는 중이거나 이미 키를 아는 사람이 나에게 요청하면 묻지 않는다
+        for key_known in [false, true] {
+            let mut p = Peer::new("가");
+            let mut b = Bench::with_friends(&[]);
+            b.lobby.social.sent = vec![SentRequest {
+                handle: p.handle(),
+                key: key_known.then(|| p.key()),
+            }];
+            p.request(&mut b, 0);
+            assert!(b.lobby.friends.contains(&p.key()));
+            assert!(b.lobby.social.sent.is_empty());
+            assert!(b.sent(0, &p).contains(&accept_body("나")));
+        }
+        // 요청이 먼저 와 있을 때 같은 사람을 추가해도 마찬가지
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[]);
+        p.request(&mut b, 0);
+        b.lobby.on_command(Command::AddFriend(p.handle()));
+        assert!(b.lobby.friends.contains(&p.key()));
+    }
+
+    #[tokio::test]
+    async fn becoming_friends_leaves_other_people_alone() {
+        let mut p = Peer::new("가");
+        let (mut q, r, found) = (Peer::new("나"), Peer::new("다"), Peer::new("라"));
+        let mut b = Bench::with_friends(&[]);
+        let sent = |who: &Peer, key| SentRequest {
+            handle: who.handle(),
+            key,
+        };
+        b.lobby.social.sent = vec![
+            sent(&p, None),
+            sent(&p, Some(p.key())),
+            sent(&r, None),
+            sent(&found, Some(found.key())),
+        ];
+        b.lobby.social.declined = vec![p.key(), r.key()];
+        for who in [&p, &r] {
+            b.lobby.introductions.push(Person {
+                key: who.key(),
+                handle: who.handle(),
+                introduced_by: Some("마".into()),
+            });
+        }
+        q.request(&mut b, 0);
+        assert_eq!(
+            b.lobby.requests.len(),
+            1,
+            "내가 요청한 사람이 아니면 묻는다"
+        );
+        b.lobby.become_friends(p.key(), &p.handle());
+        assert!(b.lobby.friends.contains(&p.key()));
+        assert_eq!(b.lobby.requests[0].key, q.key());
+        assert_eq!(b.lobby.introductions.len(), 1);
+        assert_eq!(b.lobby.introductions[0].key, r.key());
+        assert_eq!(
+            b.lobby.social.sent,
+            [sent(&r, None), sent(&found, Some(found.key()))]
+        );
+        assert_eq!(b.lobby.social.declined, [r.key()]);
+        // 이미 요청해 둔 사람이 먼저 요청하면 묻지 않고 친구가 된다
+        p = r;
+        b.lobby.social.declined.clear();
+        p.request(&mut b, 0);
+        assert!(b.lobby.friends.contains(&p.key()));
+    }
+
+    #[tokio::test]
+    async fn adding_who_asked_me_first_needs_the_same_nickname() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[]);
+        p.request(&mut b, 0);
+        // 태그만 같고 닉네임이 다르면 다른 사람을 찾는 것일 수 있다
+        let other = Handle::of(&p.key(), "나").unwrap();
+        b.lobby.on_command(Command::AddFriend(other));
+        assert!(b.lobby.friends.friends.is_empty());
+        assert_eq!(b.lobby.requests.len(), 1);
+        b.lobby.on_command(Command::AddFriend(p.handle()));
+        assert!(b.lobby.friends.contains(&p.key()));
+    }
+
+    #[tokio::test]
+    async fn requests_do_not_pile_up() {
+        let mut b = Bench::with_friends(&[]);
+        for i in 0..MAX_REQUESTS + 1 {
+            // 모르는 사람의 메시지 속도 제한에 걸리지 않게 통을 채워 준다
+            b.lobby.strangers = Pacer::new(STRANGER_RATE, STRANGER_BURST);
+            Peer::new(&format!("p{i}")).request(&mut b, 0);
+        }
+        assert_eq!(b.lobby.requests.len(), MAX_REQUESTS);
+        assert_eq!(b.events().len(), MAX_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn strangers_are_slowed_down_but_friends_are_not() {
+        let mut friend = Peer::new("가");
+        let mut b = Bench::with_friends(&[&friend]);
+        for i in 0..STRANGER_BURST as usize + 9 {
+            Peer::new(&format!("p{i}")).request(&mut b, 0);
+        }
+        // 시험이 몇 초 걸리면 그만큼(1초에 하나)만 더 들어온다
+        let got = b.lobby.requests.len();
+        assert!((10..19).contains(&got), "{got}");
+        for _ in 0..30 {
+            friend.presence(&mut b, 0, true, true);
+        }
+        assert_eq!(b.sent(0, &friend).len(), 30);
+    }
+
+    #[tokio::test]
+    async fn adding_a_friend_can_be_refused() {
+        let friend = Peer::new("가");
+        let mut b = Bench::with_friends(&[&friend]);
+        let say = |b: &mut Bench, handle: Handle| {
+            b.lobby.on_command(Command::AddFriend(handle));
+            b.notices()
+        };
+        let mine = Handle::of(&b.lobby.me, "나").unwrap();
+        assert!(say(&mut b, mine)[0].contains("내 닉네임"));
+        assert!(say(&mut b, friend.handle())[0].contains("이미 친구"));
+        let p = Peer::new("다");
+        assert!(say(&mut b, p.handle()).is_empty());
+        assert!(say(&mut b, p.handle())[0].contains("이미 요청"));
+        while b.lobby.social.sent.len() < MAX_SENT {
+            b.lobby.social.sent.push(SentRequest {
+                handle: Peer::new("x").handle(),
+                key: None,
+            });
+        }
+        assert!(say(&mut b, Peer::new("라").handle())[0].contains("너무 많아요"));
+        assert_eq!(b.lobby.social.sent.len(), MAX_SENT);
+        b.lobby.on_command(Command::CancelRequest(p.handle()));
+        assert_eq!(b.lobby.social.sent.len(), MAX_SENT - 1);
+        assert_eq!(b.lobby.profile.load_social().sent.len(), MAX_SENT - 1);
+        // 자리가 나면 새로 넣은 사람부터 찾는다
+        b.quiet();
+        let new = Peer::new("새사람");
+        assert!(say(&mut b, new.handle()).is_empty());
+        // 소개받은 사람을 추가할 때도 같은 상한을 지킨다
+        assert_eq!(b.lobby.social.sent.len(), MAX_SENT);
+        let person = Peer::new("소개");
+        b.lobby.introductions.push(Person {
+            key: person.key(),
+            handle: person.handle(),
+            introduced_by: None,
+        });
+        b.lobby
+            .on_command(Command::AnswerIntroduction(person.key(), true));
+        assert_eq!(b.lobby.social.sent.len(), MAX_SENT);
+        let ClientMessage::Find { nickname, .. } = &b.raw(0)[0] else {
+            panic!("찾기여야 함");
+        };
+        assert_eq!(nickname, "새사람");
+    }
+
+    #[tokio::test]
+    async fn accept_from_someone_i_did_not_ask_is_ignored() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[]);
+        p.say(&mut b, 0, accept_body("가"));
+        assert!(!b.lobby.friends.contains(&p.key()));
+        // 친구가 아닌 사람의 전화와 접속 알림도 무시한다
+        p.presence(&mut b, 0, true, true);
+        p.ring(&mut b, 0, "c", "방");
+        assert_eq!(b.events(), []);
+        assert_eq!(b.raw(0), []);
+        assert!(b.lobby.seen.is_empty());
+    }
+
+    #[tokio::test]
+    async fn friend_by_public_key() {
+        let p = Peer::new("가");
+        let mut b = Bench::with_friends(&[]);
+        let add = |key| Command::AddFriendKey("가".into(), key);
+        let me = b.lobby.me;
+        b.lobby.on_command(add(me));
+        assert!(b.notices()[0].contains("내 공개키"));
+        b.lobby.on_command(add(p.key()));
+        assert_eq!(
+            b.events(),
+            [LobbyEvent::FriendAdded {
+                name: "가".into(),
+                key: p.key()
+            }]
+        );
+        assert_eq!(b.sent(0, &p), [i_am_here(true, true)]);
+        b.lobby.on_command(add(p.key()));
+        assert!(b.notices()[0].contains("추가하지 못했어요"));
+        b.lobby.on_command(Command::RemoveFriend("가".into()));
+        assert!(b.lobby.friends.friends.is_empty());
+        assert!(b.lobby.profile.load_friends().unwrap().friends.is_empty());
+    }
+
+    // ── 차단 ──
+
+    #[tokio::test]
+    async fn blocked_person_disappears_and_sees_me_offline() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        p.presence(&mut b, 0, true, false);
+        p.ring(&mut b, 0, "c", "방");
+        b.quiet();
+        b.lobby.on_command(Command::BlockKey(p.key()));
+        assert_eq!(b.sent(0, &p), [i_am_here(false, false)]);
+        assert!(b.notices()[0].contains("가 님을 차단"));
+        assert!(b.lobby.incoming.is_empty() && b.lobby.seen.is_empty());
+        assert_eq!(b.state().blocked, ["가"]);
+        p.request(&mut b, 0);
+        p.ring(&mut b, 0, "c2", "방");
+        assert!(b.lobby.requests.is_empty() && b.lobby.incoming.is_empty());
+        b.lobby.on_command(Command::Unblock("가".into()));
+        assert!(b.state().blocked.is_empty());
+        p.request(&mut b, 0);
+        assert_eq!(b.lobby.requests.len(), 1, "풀면 다시 요청할 수 있다");
+    }
+
+    #[tokio::test]
+    async fn stranger_is_blocked_under_the_name_i_saw() {
+        let (mut a, by, c, d) = (
+            Peer::new("가"),
+            Peer::new("나"),
+            Peer::new("다"),
+            Peer::new("라"),
+        );
+        let mut b = Bench::with_friends(&[&by]);
+        a.request(&mut b, 0);
+        b.in_call("방", &["나"]);
+        b.lobby.on_introduce(by.key(), c.key(), "다");
+        b.lobby.social.sent = vec![SentRequest {
+            handle: c.handle(),
+            key: Some(c.key()),
+        }];
+        let mut waiting = Peer::new("마");
+        waiting.request(&mut b, 0);
+        for k in [a.key(), c.key(), d.key()] {
+            b.lobby.on_command(Command::BlockKey(k));
+        }
+        assert_eq!(b.state().requests.len(), 1);
+        assert_eq!(b.lobby.requests.remove(0).key, waiting.key());
+        assert_eq!(
+            b.state().blocked,
+            [
+                a.handle().to_string(),
+                c.handle().to_string(),
+                format!("모르는 키 {}", d.key().short())
+            ]
+        );
+        assert!(b.lobby.requests.is_empty() && b.lobby.introductions.is_empty());
+        assert!(b.lobby.social.sent.is_empty());
+    }
+
+    // ── 받은 메시지 확인 ──
+
+    #[tokio::test]
+    async fn repeated_and_forged_messages_are_dropped() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        let other = b.line("ws://t", false);
+        b.quiet();
+        p.ring(&mut b, 0, "c", "방");
+        // 같은 메시지가 다른 서버로 겹쳐 오면 닿는 길로만 적고 두 번 처리하지 않는다
+        p.seq -= 1;
+        p.presence(&mut b, other, true, true);
+        assert_eq!(b.events().len(), 1);
+        assert_eq!(b.sent(other, &p), []);
+        assert_eq!(b.lobby.seen[&p.key()].len(), 2);
+        // 남의 이름으로 보낸 것
+        let envelope = Envelope {
+            payload: "{}".into(),
+            signature: String::new(),
+        };
+        let from = p.key();
+        b.lobby
+            .on_conn_event(0, ConnEvent::Relay { from, envelope });
+        assert_eq!(b.events(), []);
+    }
+
+    // ── 전화 ──
+
+    #[tokio::test]
+    async fn incoming_call_rings_once_and_is_answered_the_same_way() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        p.ring(&mut b, 0, "c", "방");
+        p.ring(&mut b, 0, "c", "방");
+        let info = IncomingCall {
+            call: "c".into(),
+            name: "가".into(),
+            key: p.key(),
+            others: 0,
+            server: "ws://s".into(),
+            room: "방".into(),
+        };
+        assert_eq!(b.events(), [LobbyEvent::IncomingCall(info)]);
+        let answer = |accept| Command::AnswerCall {
+            call: "c".into(),
+            accept,
+        };
+        b.lobby.on_command(answer(false));
+        assert_eq!(b.sent(0, &p), [reply("c", RingAnswer::Declined)]);
+        // 답이 사라져 다시 울리면 같은 답. 이미 답한 전화는 다시 바꿀 수 없다
+        b.lobby.on_command(answer(true));
+        p.ring(&mut b, 0, "c", "방");
+        assert_eq!(b.sent(0, &p), [reply("c", RingAnswer::Declined)]);
+        assert_eq!(b.events(), []);
+        p.ring(&mut b, 0, "d", "방");
+        b.lobby.on_command(Command::AnswerCall {
+            call: "d".into(),
+            accept: true,
+        });
+        assert_eq!(b.sent(0, &p), [reply("d", RingAnswer::Accepted)]);
+        // 답은 32개까지만 기억한다
+        for i in 0..40 {
+            b.lobby
+                .reply_ring(0, p.key(), format!("x{i}"), RingAnswer::Busy);
+        }
+        assert_eq!(b.lobby.answered.len(), 32);
+        assert_eq!(b.lobby.answered[0].0, "x8");
+    }
+
+    #[tokio::test]
+    async fn call_is_missed_when_cancelled_or_silent() {
+        let (mut p, mut q) = (Peer::new("가"), Peer::new("나"));
+        let mut b = Bench::with_friends(&[&p, &q]);
+        let missed = |call: &str, name: &str| LobbyEvent::CallMissed {
+            call: call.into(),
+            name: name.into(),
+        };
+        p.ring(&mut b, 0, "c", "방");
+        b.quiet();
+        let cancel = |call: &str| LobbyBody::RingCancel { call: call.into() };
+        q.say(&mut b, 0, cancel("c"));
+        p.say(&mut b, 0, cancel("d"));
+        assert_eq!(b.events(), [], "건 사람만, 그 전화만 거둘 수 있다");
+        p.say(&mut b, 0, cancel("c"));
+        assert_eq!(b.events(), [missed("c", "가")]);
+
+        p.ring(&mut b, 0, "e", "방");
+        b.quiet();
+        let heard = b.lobby.incoming[0].heard;
+        b.lobby.on_tick(heard + INCOMING_TIMEOUT);
+        assert_eq!(b.events(), []);
+        b.lobby
+            .on_tick(heard + INCOMING_TIMEOUT + Duration::from_millis(1));
+        assert_eq!(b.events(), [missed("e", "가")]);
+    }
+
+    #[tokio::test]
+    async fn strange_calls_are_ignored() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        p.ring(&mut b, 0, &"c".repeat(65), "방");
+        p.ring(&mut b, 0, "c", "빈 칸");
+        assert_eq!(b.events(), []);
+        p.say(
+            &mut b,
+            0,
+            LobbyBody::Ring {
+                call: "c".repeat(64),
+                room: "방".into(),
+                nickname: "가".into(),
+                others: 1000,
+            },
+        );
+        assert!(matches!(
+            &b.events()[..],
+            [LobbyEvent::IncomingCall(i)] if i.others == MAX_ROOM_PEERS as u32
+        ));
+    }
+
+    #[tokio::test]
+    async fn calling_too_often_stops_ringing() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        for i in 0..RINGS_PER_MINUTE + 1 {
+            p.ring(&mut b, 0, &format!("c{i}"), "방");
+        }
+        assert_eq!(b.events().len(), RINGS_PER_MINUTE);
+        assert_eq!(b.sent(0, &p), [reply("c5", RingAnswer::Declined)]);
+        // 1분이 지나면 다시 울린다
+        let log = b.lobby.ring_log.get_mut(&p.key()).unwrap();
+        for t in log.iter_mut() {
+            *t -= Duration::from_secs(60);
+        }
+        p.ring(&mut b, 0, "c6", "방");
+        assert_eq!(b.events().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn busy_while_in_another_call() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        b.in_call("여기", &["나"]);
+        p.ring(&mut b, 0, "c", "저기");
+        assert_eq!(b.sent(0, &p), [reply("c", RingAnswer::Busy)]);
+        assert_eq!(
+            b.events(),
+            [LobbyEvent::MissedWhileBusy { name: "가".into() }]
+        );
+        // 같은 방으로 부르는 것이면 이미 온 것이다
+        p.ring(&mut b, 0, "d", "여기");
+        assert_eq!(b.sent(0, &p), [reply("d", RingAnswer::Accepted)]);
+        assert_eq!(b.events(), []);
+        for i in 0..RINGS_PER_MINUTE {
+            p.ring(&mut b, 0, &format!("e{i}"), "저기");
+        }
+        assert_eq!(
+            b.events().len(),
+            RINGS_PER_MINUTE - 1,
+            "알림도 너무 자주는 안 한다"
+        );
+    }
+
+    #[tokio::test]
+    async fn my_call_rings_until_answered() {
+        for (answer, result) in [
+            (RingAnswer::Accepted, RingResult::Accepted),
+            (RingAnswer::Declined, RingResult::Declined),
+            (RingAnswer::Busy, RingResult::Busy),
+        ] {
+            let (mut p, mut q) = (Peer::new("가"), Peer::new("나"));
+            let mut b = Bench::with_friends(&[&p, &q]);
+            b.ring("가");
+            assert_eq!(b.events(), [], "통화 중이 아니면 부를 방이 없다");
+            b.in_call("방", &["다"]);
+            b.ring("가");
+            assert_eq!(b.events(), [ring_result(&p, RingResult::Offline)]);
+            p.presence(&mut b, 0, true, false);
+            b.ring("모르는 사람");
+            b.ring("가");
+            b.ring("가");
+            let sent = b.sent(0, &p);
+            let [LobbyBody::Ring {
+                call,
+                room,
+                nickname,
+                others,
+            }] = &sent[..]
+            else {
+                panic!("한 번만 울려야 함: {sent:?}");
+            };
+            assert_eq!((room.as_str(), nickname.as_str(), *others), ("방", "나", 1));
+            let started = b.lobby.ringing[0].started;
+            b.lobby.next_presence = started + Duration::from_secs(1000);
+            b.lobby
+                .on_tick(started + RING_EVERY - Duration::from_millis(1));
+            assert_eq!(b.sent(0, &p), []);
+            b.lobby.on_tick(started + RING_EVERY);
+            assert_eq!(b.sent(0, &p).len(), 1);
+            let call = call.clone();
+            q.say(&mut b, 0, reply(&call, answer));
+            p.say(&mut b, 0, reply("다른 전화", answer));
+            assert_eq!(b.events(), [], "부른 사람의 답만 받는다");
+            p.say(&mut b, 0, reply(&call, answer));
+            assert_eq!(b.events(), [ring_result(&p, result)]);
+            assert!(b.lobby.ringing.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn unanswered_call_gives_up() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        p.presence(&mut b, 0, true, false);
+        b.in_call("방", &[]);
+        b.ring("가");
+        b.quiet();
+        let (started, call) = (b.lobby.ringing[0].started, b.lobby.ringing[0].call.clone());
+        b.lobby.keep_ringing(started + RING_TIMEOUT);
+        assert_eq!(b.sent(0, &p).len(), 1);
+        b.lobby
+            .keep_ringing(started + RING_TIMEOUT + Duration::from_millis(1));
+        assert_eq!(b.sent(0, &p), [LobbyBody::RingCancel { call }]);
+        assert_eq!(b.events(), [ring_result(&p, RingResult::NoAnswer)]);
+    }
+
+    #[tokio::test]
+    async fn friend_who_rings_while_i_am_busy_is_told_so() {
+        // (이미 연결된 사람, 내가 부르는 사람)
+        for (members, ringing) in [(&[][..], "나"), (&["다"][..], "가")] {
+            let (mut p, mut q) = (Peer::new("가"), Peer::new("나"));
+            let mut b = Bench::with_friends(&[&p, &q]);
+            p.presence(&mut b, 0, true, false);
+            q.presence(&mut b, 0, true, false);
+            b.in_call("방", members);
+            b.ring(ringing);
+            b.quiet();
+            p.ring(&mut b, 0, "c", "딴방");
+            assert_eq!(
+                b.sent(0, &p),
+                [LobbyBody::RingReply {
+                    call: "c".into(),
+                    answer: RingAnswer::Busy
+                }]
+            );
+            let name = "가".to_owned();
+            assert_eq!(b.events(), [LobbyEvent::MissedWhileBusy { name }]);
+        }
+    }
+
+    #[tokio::test]
+    async fn hanging_up_cancels_the_ringing() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        p.presence(&mut b, 0, true, false);
+        b.in_call("방", &[]);
+        b.ring("가");
+        let call = b.lobby.ringing[0].call.clone();
+        b.quiet();
+        b.in_call("방", &["나"]);
+        assert_eq!(b.sent(0, &p), [], "같은 통화면 계속 울린다");
+        assert_eq!(b.lobby.ringing.len(), 1);
+        b.lobby.on_command(Command::SetCall(None));
+        assert_eq!(b.sent(0, &p), [LobbyBody::RingCancel { call }]);
+        assert!(b.lobby.ringing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn friend_on_another_server_is_unreachable() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        let other = b.line("ws://t", true);
+        p.presence(&mut b, other, true, false);
+        b.in_call("방", &[]);
+        b.quiet();
+        b.ring("가");
+        assert_eq!(b.events(), [ring_result(&p, RingResult::Unreachable)]);
+        assert!(b.lobby.ringing.is_empty());
+        // 이미 통화에 있는 사람은 부르지 않는다
+        b.in_call("방", &["가"]);
+        b.ring("가");
+        assert_eq!(b.events(), []);
+    }
+
+    /// 나보다 키가 작은(또는 큰) 사람을 뽑는다.
+    fn peer_with_key(me: PublicKey, smaller: bool) -> Peer {
+        loop {
+            let p = Peer::new("가");
+            if (p.key() < me) == smaller {
+                return p;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn calling_each_other_meets_in_one_room() {
+        // 내가 먼저 걸었는데 상대 전화가 늦게 오거나, 걸려는 순간 상대 전화가 이미 와 있거나
+        for mine_first in [true, false] {
+            for peer_smaller in [true, false] {
+                let mut b = Bench::with_friends(&[]);
+                let mut p = peer_with_key(b.lobby.me, peer_smaller);
+                b.befriend(&p);
+                p.presence(&mut b, 0, true, false);
+                if mine_first {
+                    b.in_call("내방", &[]);
+                    b.ring("가");
+                    b.quiet();
+                    p.ring(&mut b, 0, "c", "저방");
+                } else {
+                    p.ring(&mut b, 0, "c", "저방");
+                    b.in_call("내방", &[]);
+                    b.quiet();
+                    b.ring("가");
+                }
+                let events = b.events();
+                let sent = b.sent(0, &p);
+                let case = format!("{mine_first} {peer_smaller}");
+                if peer_smaller {
+                    // 키가 작은 쪽의 방으로 내가 간다
+                    assert!(
+                        matches!(&events[..], [LobbyEvent::JoinInstead(i)] if i.room == "저방"),
+                        "{case}: {events:?}"
+                    );
+                    assert_eq!(sent, [reply("c", RingAnswer::Accepted)], "{case}");
+                } else {
+                    // 내 방에서 기다리고, 내 전화는 계속 울린다
+                    assert_eq!(events, [], "{case}");
+                    assert_eq!(b.lobby.ringing.len(), 1, "{case}");
+                    assert!(!sent
+                        .iter()
+                        .any(|m| matches!(m, LobbyBody::RingReply { .. })));
+                }
+                assert!(b.lobby.incoming.is_empty(), "{case}");
+            }
+        }
+    }
+
+    // ── 소개 ──
+
+    #[tokio::test]
+    async fn friends_in_a_call_are_introduced_once() {
+        let (mut p, q) = (Peer::new("가"), Peer::new("나나"));
+        let mut b = Bench::with_friends(&[&p, &q]);
+        p.name = "가짜이름".into();
+        p.presence(&mut b, 0, true, false);
+        b.in_call("방", &["가"]);
+        assert_eq!(b.raw(0), []);
+        b.in_call("방", &["가", "나나"]);
+        let intro = |who: &Peer, nickname: &str| LobbyBody::Introduce {
+            key: who.key(),
+            nickname: nickname.into(),
+        };
+        let me = b.lobby.me;
+        let got: Vec<_> = b
+            .raw(0)
+            .into_iter()
+            .map(|m| match m {
+                ClientMessage::Relay { to, envelope } => {
+                    let s = LobbySignal::open(&envelope, &me, &to, now_ms()).unwrap();
+                    (to, s.body)
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        // 내가 붙인 이름이 아니라 그 사람이 스스로 알린 닉네임으로 소개한다
+        assert_eq!(
+            got,
+            [
+                (p.key(), intro(&q, "나나")),
+                (q.key(), intro(&p, "가짜이름"))
+            ]
+        );
+        b.in_call("방", &["가", "나나"]);
+        assert_eq!(b.raw(0), []);
+        b.in_call("새방", &["가", "나나"]);
+        assert_eq!(b.raw(0).len(), 2, "새 통화면 다시 소개한다");
+    }
+
+    #[tokio::test]
+    async fn tag_in_my_name_for_a_friend_is_not_a_nickname() {
+        let p = Peer::new("가");
+        let mut b = Bench::with_friends(&[]);
+        b.lobby
+            .edit_friends(|f| f.add("민수#abc", p.key()))
+            .unwrap();
+        assert_eq!(b.lobby.friend_nickname(&p.key()).as_deref(), Some("민수"));
+        assert_eq!(b.lobby.friend_nickname(&Peer::new("x").key()), None);
+    }
+
+    #[tokio::test]
+    async fn introduced_person_can_be_added_or_ignored() {
+        let (mut by, mut c, d) = (Peer::new("가"), Peer::new("다"), Peer::new("라"));
+        let mut b = Bench::with_friends(&[&by]);
+        let intro = |who: &Peer| LobbyBody::Introduce {
+            key: who.key(),
+            nickname: who.name.clone(),
+        };
+        by.say(&mut b, 0, intro(&c));
+        assert_eq!(b.events(), [], "통화 중이 아니면 소개를 받지 않는다");
+        b.in_call("방", &["가"]);
+        by.say(&mut b, 0, intro(&c));
+        by.say(&mut b, 0, intro(&c));
+        let me = b.lobby.me;
+        for key in [me, by.key()] {
+            by.say(
+                &mut b,
+                0,
+                LobbyBody::Introduce {
+                    key,
+                    nickname: "가".into(),
+                },
+            );
+        }
+        let person = Person {
+            key: c.key(),
+            handle: c.handle(),
+            introduced_by: Some("가".into()),
+        };
+        assert_eq!(b.events(), [LobbyEvent::Introduced(person)]);
+
+        // 무시하면 이번 통화에서는 다시 묻지 않는다
+        b.lobby
+            .on_command(Command::AnswerIntroduction(c.key(), false));
+        by.say(&mut b, 0, intro(&c));
+        assert_eq!(b.events(), []);
+        // 더하면 바로 요청을 보낸다 (전에 거절했더라도)
+        by.say(&mut b, 0, intro(&d));
+        b.lobby.social.declined = vec![d.key()];
+        b.quiet();
+        b.lobby
+            .on_command(Command::AnswerIntroduction(d.key(), true));
+        assert_eq!(b.sent(0, &d), [request_body()]);
+        assert!(b.lobby.social.declined.is_empty());
+        assert!(b.lobby.introductions.is_empty());
+        // 통화가 바뀌면 무시한 것도 잊는다
+        b.in_call("새방", &["가"]);
+        by.say(&mut b, 0, intro(&c));
+        assert_eq!(b.lobby.introductions.len(), 1);
+        // 소개받은 사람이 먼저 요청하면 요청 하나로 합친다
+        c.request(&mut b, 0);
+        assert!(b.lobby.introductions.is_empty());
+        assert_eq!(b.lobby.requests.len(), 1);
+        // 소개와 요청이 겹쳐 있을 때 소개를 받아들이면 친구가 된다
+        by.say(&mut b, 0, intro(&c));
+        b.lobby
+            .on_command(Command::AnswerIntroduction(c.key(), true));
+        assert!(b.lobby.friends.contains(&c.key()));
+        assert!(b.lobby.requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn introductions_do_not_pile_up() {
+        let by = Peer::new("가");
+        let mut b = Bench::with_friends(&[&by]);
+        b.in_call("방", &["가"]);
+        for _ in 0..MAX_INTRODUCTIONS + 1 {
+            b.lobby.on_introduce(by.key(), Peer::new("x").key(), "x");
+        }
+        assert_eq!(b.lobby.introductions.len(), MAX_INTRODUCTIONS);
+    }
+
+    // ── 손잡이 ──
+
+    #[tokio::test]
+    async fn handle_checks_input_before_sending() {
+        let (commands, mut rx) = mpsc::unbounded_channel();
+        let h = LobbyHandle { commands };
+        let p = Peer::new("가");
+        assert!(h.set_nickname("a/b").is_err());
+        assert!(h.add_friend("태그없음").is_err());
+        assert!(h.add_friend_key("가", "짧은키").is_err());
+        assert!(h.set_servers(&["a b".into()]).is_err());
+        assert!(rx.try_recv().is_err());
+
+        h.set_nickname(" 가 ").unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Command::SetNickname(n)) if n == "가"));
+        h.set_servers(&["192.168.0.10".into(), " ".into()]).unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::SetServers(s)) if s == ["ws://192.168.0.10:8787"]
+        ));
+        h.add_friend(&p.handle().to_string()).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Command::AddFriend(x)) if x == p.handle()));
+        h.add_friend_key(" 가 ", &p.key().to_string()).unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::AddFriendKey(n, k)) if n == "가" && k == p.key()
+        ));
+        h.set_lan(true);
+        assert!(matches!(rx.try_recv(), Ok(Command::SetLan(true))));
+        h.cancel_request(&p.handle());
+        assert!(matches!(rx.try_recv(), Ok(Command::CancelRequest(x)) if x == p.handle()));
+        h.answer_request(p.key(), true);
+        assert!(matches!(rx.try_recv(), Ok(Command::AnswerRequest(_, true))));
+        h.answer_introduction(p.key(), false);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::AnswerIntroduction(_, false))
+        ));
+        h.remove_friend("가");
+        assert!(matches!(rx.try_recv(), Ok(Command::RemoveFriend(n)) if n == "가"));
+        h.block(p.key());
+        assert!(matches!(rx.try_recv(), Ok(Command::BlockKey(k)) if k == p.key()));
+        h.unblock("가");
+        assert!(matches!(rx.try_recv(), Ok(Command::Unblock(n)) if n == "가"));
+        h.ring("가");
+        assert!(matches!(rx.try_recv(), Ok(Command::Ring { name }) if name == "가"));
+        h.answer_call("c", true);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::AnswerCall { call, accept: true }) if call == "c"
+        ));
+        h.set_call(None);
+        assert!(matches!(rx.try_recv(), Ok(Command::SetCall(None))));
+    }
+
+    #[tokio::test]
+    async fn closing_the_app_tells_online_friends() {
+        let (mut p, q) = (Peer::new("가"), Peer::new("나"));
+        let mut b = Bench::with_friends(&[&p, &q]);
+        p.presence(&mut b, 0, true, false);
+        b.in_call("방", &[]);
+        b.ring("가");
+        let call = b.lobby.ringing[0].call.clone();
+        b.quiet();
+        let me = b.lobby.me;
+        let (commands, cmd_rx) = mpsc::unbounded_channel();
+        let mut line = b.lines.remove(&0).unwrap();
+        let running = tokio::spawn(b.lobby.run(cmd_rx, b._conn_rx));
+        LobbyHandle { commands }.shutdown().await;
+        running.await.unwrap();
+        let mut bodies = vec![];
+        while let Ok(ClientMessage::Relay { to, envelope }) = line.try_recv() {
+            assert_eq!(to, p.key(), "꺼져 있는 친구에게는 보내지 않는다");
+            bodies.push(
+                LobbySignal::open(&envelope, &me, &to, now_ms())
+                    .unwrap()
+                    .body,
+            );
+        }
+        assert_eq!(
+            bodies,
+            [LobbyBody::RingCancel { call }, i_am_here(false, false)]
+        );
     }
 }

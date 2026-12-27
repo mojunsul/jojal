@@ -1,0 +1,1661 @@
+//! 통화 엔진의 판단을 하나씩 확인한다.
+//!
+//! 서버도 네트워크도 없다. 엔진을 돌리는 고리([`Engine::run`]) 대신 시험이 함수를 직접 부르고,
+//! 알림(`events`), 서명해 보낸 시그널(`signals`), 보내려 한 제어 메시지(`control`)를 꺼내 본다.
+//! 두 엔진이 실제로 소리와 화면을 주고받는 것은 `crates/core/tests`가 확인한다.
+
+use super::*;
+use crate::relay::UplinkBasis;
+use jojal_protocol::wire::ClientMessage;
+use jojal_protocol::SignedSignal;
+
+struct Side {
+    e: Engine,
+    events: mpsc::UnboundedReceiver<CallEvent>,
+    sent: mpsc::UnboundedReceiver<ClientMessage>,
+    /// libwebrtc가 알려 온 일. 읽지 않고, 통로만 살려 둔다.
+    _pc: mpsc::UnboundedReceiver<(u64, PcEvent)>,
+}
+
+fn config() -> CallConfig {
+    CallConfig {
+        server_url: String::new(),
+        room: "방".into(),
+        ice_servers: vec![],
+        audio: AudioMode::Synthetic,
+        share: ShareSettings::default(),
+        hide_ip: false,
+    }
+}
+
+fn key() -> PublicKey {
+    Identity::generate().unwrap().public_key()
+}
+
+impl Side {
+    fn new() -> Self {
+        Self::with(Identity::generate().unwrap(), config())
+    }
+
+    fn with(id: Identity, config: CallConfig) -> Self {
+        let id = Arc::new(id);
+        let (signaling, sent) = SignalingClient::detached(id.clone(), "방");
+        let (pc_tx, pc) = mpsc::unbounded_channel();
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let factory = PeerConnectionFactory::default();
+        let encoders = encoder_info_from(&factory);
+        let options = AudioSourceOptions {
+            echo_cancellation: false,
+            noise_suppression: false,
+            auto_gain_control: false,
+        };
+        let source = NativeAudioSource::new(options, AUDIO_SAMPLE_RATE, AUDIO_CHANNELS, 100);
+        let mut e = Engine::new(
+            &id,
+            Friends::default(),
+            &config,
+            EngineParts {
+                factory,
+                audio: EngineAudio::Synthetic(source),
+                signaling,
+                share: LocalShare::new(),
+                encoders,
+                tone_task: None,
+                pc_tx,
+                events: events_tx,
+            },
+        )
+        .unwrap();
+        e.order.push(e.me);
+        e.announced_host = Some(e.me);
+        Self {
+            e,
+            events,
+            sent,
+            _pc: pc,
+        }
+    }
+
+    /// 방에 있는 새 친구.
+    fn friend(&mut self, name: &str) -> PublicKey {
+        self.friend_with(name, key())
+    }
+
+    fn friend_with(&mut self, name: &str, k: PublicKey) -> PublicKey {
+        self.e.friends.add(name, k).unwrap();
+        self.e.present.insert(k);
+        self.e.order.push(k);
+        k
+    }
+
+    /// 이어진 친구 (연결은 있지만 협상은 하지 않았다).
+    fn connected(&mut self, name: &str) -> PublicKey {
+        let k = self.friend(name);
+        self.session(k, true);
+        k
+    }
+
+    fn session(&mut self, k: PublicKey, connected: bool) {
+        self.e.new_session(k, false).unwrap();
+        self.s(&k).connected = connected;
+    }
+
+    fn s(&mut self, k: &PublicKey) -> &mut Session {
+        self.e.sessions.get_mut(k).unwrap()
+    }
+
+    fn events(&mut self) -> Vec<CallEvent> {
+        std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+    }
+
+    /// 알림을 비교하기 쉬운 글로.
+    fn log(&mut self) -> Vec<String> {
+        self.events().iter().map(|e| format!("{e:?}")).collect()
+    }
+
+    /// 보내려 한 제어 메시지.
+    fn control(&mut self) -> Vec<(PublicKey, ControlMessage)> {
+        std::mem::take(&mut *self.e.control_log.lock().unwrap())
+    }
+
+    fn signals(&mut self) -> Vec<SignedSignal> {
+        std::iter::from_fn(|| self.sent.try_recv().ok())
+            .map(|m| match m {
+                ClientMessage::Relay { envelope, .. } => {
+                    serde_json::from_str(&envelope.payload).unwrap()
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// 상대 엔진이 보낸 시그널을 모두 받는다.
+    async fn take_from(&mut self, other: &mut Side) {
+        for s in other.signals() {
+            self.e
+                .on_signaling(SignalingEvent::Signal {
+                    from: s.from,
+                    session: s.session,
+                    body: s.body,
+                })
+                .await;
+        }
+    }
+
+    async fn hear(&mut self, from: PublicKey, m: ControlMessage) {
+        self.e
+            .on_pc_event(from, PcEvent::ControlMessage(m.encode()))
+            .await;
+    }
+
+    fn encoding(&mut self, k: &PublicKey) -> libwebrtc::rtp_parameters::RtpEncodingParameters {
+        let sender = self.s(k).video_sender.as_ref().unwrap();
+        sender.parameters().encodings[0].clone()
+    }
+}
+
+/// 공개키가 작은 사람부터 `N`명.
+fn identities<const N: usize>() -> [Identity; N] {
+    let mut ids: Vec<_> = (0..N).map(|_| Identity::generate().unwrap()).collect();
+    ids.sort_by_key(|i| i.public_key());
+    ids.try_into().ok().unwrap()
+}
+
+/// 제안과 응답까지 주고받는다. `a`의 키가 더 작아야 한다.
+async fn negotiate(a: &mut Side, b: &mut Side, names: (&str, &str)) {
+    let (ka, kb) = (a.e.me, b.e.me);
+    b.friend_with(names.0, ka);
+    a.e.friends.add(names.1, kb).unwrap();
+    a.e.on_signaling(SignalingEvent::PeerJoined(kb)).await;
+    b.take_from(a).await;
+    a.take_from(b).await;
+    a.s(&kb).connected = true;
+    b.s(&ka).connected = true;
+}
+
+/// 협상을 마친 두 사람. `가`의 키가 작다.
+async fn pair_with(a: CallConfig, b: CallConfig) -> (Side, Side) {
+    let [ia, ib] = identities();
+    let (mut a, mut b) = (Side::with(ia, a), Side::with(ib, b));
+    negotiate(&mut a, &mut b, ("가", "나")).await;
+    (a, b)
+}
+
+fn control_share(sharing: bool) -> ControlMessage {
+    ControlMessage::Share { sharing }
+}
+
+fn uplink(mbps: u64, basis: UplinkBasis) -> ControlMessage {
+    ControlMessage::Uplink {
+        bps: mbps * 1_000_000,
+        basis,
+        relayed: false,
+        turn: vec![],
+    }
+}
+
+// ── 도우미 ──
+
+#[test]
+fn relay_candidates_are_recognized() {
+    let relay = "candidate:1 1 udp 41885439 203.0.113.5 50000 typ relay raddr 0.0.0.0 rport 0";
+    let host = "candidate:2 1 udp 2122260223 192.168.0.10 54321 typ host generation 0";
+    let srflx =
+        "candidate:3 1 udp 1686052607 198.51.100.7 6000 typ srflx raddr 192.168.0.10 rport 54321";
+    assert!(is_relay_candidate(relay));
+    assert!(!is_relay_candidate(host));
+    assert!(!is_relay_candidate(srflx));
+    assert!(!is_relay_candidate("garbage"));
+}
+
+#[test]
+fn turn_server_is_required_to_hide_ip() {
+    let server = |url: &str| IceServerConfig {
+        urls: vec![url.into()],
+        ..Default::default()
+    };
+    let (stun, turn) = (
+        server("stun:example.com:3478"),
+        server("turn:example.com:3478?transport=udp"),
+    );
+    assert!(!has_turn_server(&[]));
+    assert!(!has_turn_server(std::slice::from_ref(&stun)));
+    assert!(has_turn_server(&[stun, turn]));
+    assert!(has_turn_server(&[server("turns:example.com:5349")]));
+}
+
+#[tokio::test]
+async fn hiding_ip_without_turn_never_starts() {
+    let mut c = config();
+    c.hide_ip = true;
+    let id = Arc::new(Identity::generate().unwrap());
+    let e = match start_call(id, Friends::default(), c).await {
+        Ok(_) => panic!("시작하면 안 됨"),
+        Err(e) => e,
+    };
+    assert!(e.to_string().contains("TURN"), "{e}");
+}
+
+#[test]
+fn hiding_ip_collects_only_relay_candidates() {
+    let mut c = config();
+    c.ice_servers = vec![IceServerConfig {
+        urls: vec!["turn:a:1".into()],
+        username: "u".into(),
+        password: "p".into(),
+    }];
+    let open = rtc_config(&c);
+    assert!(!matches!(open.ice_transport_type, IceTransportsType::Relay));
+    let server = &open.ice_servers[0];
+    assert_eq!(server.urls, ["turn:a:1"]);
+    assert_eq!((&server.username[..], &server.password[..]), ("u", "p"));
+    c.hide_ip = true;
+    let hidden = rtc_config(&c).ice_transport_type;
+    assert!(matches!(hidden, IceTransportsType::Relay));
+}
+
+#[test]
+fn inbox_allows_a_burst_then_twenty_per_second() {
+    let mut inbox = Inbox::new();
+    let t0 = inbox.last;
+    assert_eq!((0..50).filter(|_| inbox.allow(t0)).count(), 40);
+    assert_eq!(inbox.dropped, 10);
+    let count = |inbox: &mut Inbox, at| (0..50).filter(|_| inbox.allow(at)).count();
+    assert_eq!(count(&mut inbox, t0 + Duration::from_secs(1)), 20);
+    assert_eq!(count(&mut inbox, t0 + Duration::from_secs(100)), 40);
+}
+
+// ── 손잡이 ──
+
+fn handle() -> (CallHandle, mpsc::UnboundedReceiver<Command>) {
+    let (commands, rx) = mpsc::unbounded_channel();
+    let handle = CallHandle {
+        commands,
+        local_audio: None,
+        share: LocalShare::new(),
+        encoders: EncoderInfo {
+            software: vec!["VP8".into()],
+            ..Default::default()
+        },
+        task: None,
+    };
+    (handle, rx)
+}
+
+#[tokio::test]
+async fn handle_passes_orders_to_the_engine() {
+    let (h, mut rx) = handle();
+    let k = key();
+    h.send_text("안녕").unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Command::SendText(t)) if t == "안녕"));
+    h.set_muted(true).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Command::SetMuted(true))));
+    h.kick(k).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Command::Kick(x)) if x == k));
+    h.block(k).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Command::Block(x)) if x == k));
+    h.add_friend("가", k).unwrap();
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::AddFriend(f)) if f.name == "가" && f.key == k
+    ));
+    assert!(h.video_encoders().has("VP8"));
+    assert!(h.local_audio().is_none());
+
+    // 물어보는 것은 엔진이 답할 때까지 기다린다
+    let (stats, ()) = tokio::join!(h.stats(), async {
+        let Some(Command::Stats(reply)) = rx.recv().await else {
+            panic!("통계 요청이어야 함");
+        };
+        reply.send(vec![PeerStats::default()]).unwrap();
+    });
+    assert_eq!(stats.unwrap().len(), 1);
+    let (uplinks, ()) = tokio::join!(h.uplinks(), async {
+        let Some(Command::Uplinks(reply)) = rx.recv().await else {
+            panic!("업로드 요청이어야 함");
+        };
+        drop(reply);
+    });
+    assert!(uplinks.is_err());
+
+    drop(rx);
+    assert!(h.send_text("x").is_err() && h.set_muted(false).is_err());
+    assert!(h.kick(k).is_err() && h.block(k).is_err());
+    assert!(h.add_friend("가", k).is_err());
+    assert!(h.stats().await.is_err() && h.uplinks().await.is_err());
+}
+
+#[tokio::test]
+async fn handle_starts_and_stops_sharing() {
+    let (h, mut rx) = handle();
+    h.stop_share();
+    assert!(rx.try_recv().is_err(), "공유 중이 아니면 알릴 것도 없다");
+    let pattern = |fps| CaptureConfig {
+        target: crate::capture::CaptureTarget::TestPattern {
+            width: 64,
+            height: 64,
+        },
+        fps,
+        ..CaptureConfig::default()
+    };
+    assert!(h.start_share(pattern(0)).is_err());
+    assert!(!h.is_sharing() && h.share_counters().is_none());
+    h.start_share(pattern(5)).unwrap();
+    assert!(h.is_sharing() && h.share_counters().is_some());
+    // 첫 화면을 찍은 일도 엔진에 넘긴다. 그때까지 기다렸다가 멈춘다
+    let mut changes = vec![];
+    let mut captured = false;
+    while changes.len() < 2 {
+        match rx.recv().await {
+            Some(Command::ShareChanged {
+                sharing,
+                fps,
+                reason,
+            }) => changes.push((sharing, fps, reason)),
+            Some(Command::Capture(CaptureEvent::Started { width: 64, .. })) => {
+                captured = true;
+                h.stop_share();
+            }
+            _ => panic!("다른 명령은 없어야 함"),
+        }
+    }
+    assert_eq!(changes, [(true, Some(5), None), (false, None, None)]);
+    assert!(captured && !h.is_sharing());
+    h.start_share(pattern(5)).unwrap();
+    let share = h.share.clone();
+    h.hang_up().await;
+    assert!(!share.is_sharing(), "끊으면 캡처도 멈춘다");
+}
+
+#[tokio::test]
+async fn dropping_the_handle_stops_the_capture() {
+    let (h, _rx) = handle();
+    let config = CaptureConfig {
+        target: crate::capture::CaptureTarget::TestPattern {
+            width: 64,
+            height: 64,
+        },
+        fps: 5,
+        ..CaptureConfig::default()
+    };
+    h.start_share(config).unwrap();
+    let share = h.share.clone();
+    assert!(share.is_sharing());
+    drop(h);
+    assert!(!share.is_sharing());
+}
+
+// ── 방 ──
+
+#[tokio::test]
+async fn first_person_in_the_room_is_the_host() {
+    let mut s = Side::new();
+    s.e.announced_host = None;
+    s.e.announce_host();
+    let a = s.friend("가");
+    s.e.on_signaling(SignalingEvent::PeerJoined(a)).await;
+    let log = s.log();
+    assert_eq!(log[0], r#"Host { name: "나", me: true }"#);
+    assert_eq!(log.iter().filter(|l| l.starts_with("Host")).count(), 1);
+    // 두 번 들어왔다고 와도 순서에는 한 번만
+    assert_eq!(s.e.order, [s.e.me, a]);
+    // 내가 가장 먼저가 아니게 되면
+    s.e.order = vec![a, s.e.me];
+    s.e.announce_host();
+    assert_eq!(s.log(), [r#"Host { name: "가", me: false }"#]);
+    s.e.on_signaling(SignalingEvent::PeerLeft(a)).await;
+    assert!(s.log().contains(&r#"Host { name: "나", me: true }"#.into()));
+    assert!(!s.e.present.contains(&a));
+}
+
+#[tokio::test]
+async fn only_friends_are_connected() {
+    let [small, me, big] = identities();
+    let mut s = Side::with(me, config());
+    let (small, big) = (small.public_key(), big.public_key());
+    let (stranger, blocked) = (key(), key());
+    s.e.friends.add("작은", small).unwrap();
+    s.e.friends.add("큰", big).unwrap();
+    s.e.friends.block_key("차단", blocked);
+    let me = s.e.me;
+    s.e.on_peer_present(me).await;
+    assert!(!s.e.present.contains(&me));
+    s.e.on_peer_present(blocked).await;
+    assert_eq!(s.log(), Vec::<String>::new());
+    s.e.on_peer_present(stranger).await;
+    assert!(matches!(&s.events()[..], [CallEvent::StrangerIgnored { key }] if *key == stranger));
+    // 키가 작은 쪽이 제안을 보낸다. 큰 쪽은 기다린다
+    s.e.on_peer_present(small).await;
+    assert_eq!(s.log(), [r#"Connecting { name: "작은" }"#]);
+    assert!(s.signals().is_empty() && s.e.sessions.is_empty());
+    s.e.on_peer_present(big).await;
+    assert_eq!(s.log(), [r#"Connecting { name: "큰" }"#]);
+    let sent = s.signals();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to, big);
+    assert!(matches!(
+        &sent[0].body,
+        SignalBody::Offer { prefer: None, .. }
+    ));
+    // 이미 잇는 중이면 다시 하지 않는다
+    s.e.on_peer_present(big).await;
+    assert!(s.log().is_empty() && s.signals().is_empty());
+    assert_eq!(s.e.present.len(), 4);
+}
+
+#[tokio::test]
+async fn ninth_person_is_not_connected() {
+    let mut s = Side::new();
+    for i in 0..6 {
+        s.connected(&format!("친구{i}"));
+    }
+    let seventh = s.friend("일곱째");
+    s.e.on_peer_present(seventh).await;
+    assert_eq!(s.log(), [r#"Connecting { name: "일곱째" }"#]);
+    if !s.e.sessions.contains_key(&seventh) {
+        s.session(seventh, true);
+    }
+    let late = s.friend("늦은");
+    s.e.on_peer_present(late).await;
+    let log = s.log();
+    assert!(log[0].contains("최대 8명"), "{log:?}");
+    assert!(!s.e.sessions.contains_key(&late));
+}
+
+#[tokio::test]
+async fn waiting_is_announced_when_everyone_left() {
+    let mut s = Side::new();
+    let (a, b) = (s.connected("가"), s.connected("나나"));
+    s.e.on_signaling(SignalingEvent::PeerLeft(a)).await;
+    assert_eq!(s.log(), [r#"PeerLeft { name: "가" }"#]);
+    s.e.on_signaling(SignalingEvent::PeerLeft(b)).await;
+    assert_eq!(
+        s.log(),
+        [r#"PeerLeft { name: "나나" }"#, "WaitingForFriend"]
+    );
+    s.e.on_signaling(SignalingEvent::PeerLeft(b)).await;
+    assert!(s.log().is_empty(), "이미 나간 사람은 다시 알리지 않는다");
+}
+
+// ── 내보내기와 차단 ──
+
+#[tokio::test]
+async fn only_the_host_can_kick() {
+    let mut s = Side::new();
+    let (a, b) = (s.connected("가"), s.connected("나나"));
+    s.e.order = vec![a, s.e.me, b];
+    s.e.kick(b).await;
+    let log = s.log();
+    assert!(
+        log[0].contains("방장만") && log[0].contains("가"),
+        "{log:?}"
+    );
+    assert!(s.e.sessions.contains_key(&b) && s.control().is_empty());
+
+    s.e.order = vec![s.e.me, a, b];
+    let me = s.e.me;
+    s.e.kick(me).await;
+    assert!(s.log().is_empty());
+    s.e.kick(b).await;
+    assert_eq!(s.log(), [r#"PeerKicked { name: "나나", by: "나" }"#]);
+    let msg = ControlMessage::Kick { key: b.to_string() };
+    let told = s.control();
+    assert!(told.contains(&(a, msg.clone())) && told.contains(&(b, msg)));
+    assert!(!s.e.sessions.contains_key(&b));
+    // 다시 들어와도 잇지 않는다
+    s.e.on_signaling(SignalingEvent::PeerJoined(b)).await;
+    s.e.connect_to(b).await;
+    assert!(!s.e.sessions.contains_key(&b));
+    assert!(s.log().is_empty());
+}
+
+#[tokio::test]
+async fn kick_is_followed_only_from_the_host() {
+    let mut s = Side::new();
+    let (a, b) = (s.connected("가"), s.connected("나나"));
+    s.e.order = vec![a, s.e.me, b];
+    let kick = |k: String| ControlMessage::Kick { key: k };
+    s.hear(b, kick(a.to_string())).await;
+    s.hear(a, kick("깨진 키".into())).await;
+    assert!(s.log().is_empty() && s.e.sessions.len() == 2);
+    s.hear(a, kick(b.to_string())).await;
+    assert_eq!(s.log(), [r#"PeerKicked { name: "나나", by: "가" }"#]);
+    assert!(s.e.banned.contains(&b) && !s.e.sessions.contains_key(&b));
+    s.hear(a, kick(b.to_string())).await;
+    assert!(s.log().is_empty(), "한 번만 알린다");
+    let me = s.e.me.to_string();
+    s.hear(a, kick(me)).await;
+    assert!(s.e.quit.as_ref().unwrap().contains("가 님"));
+}
+
+#[tokio::test]
+async fn blocking_ends_the_connection() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    let me = s.e.me;
+    s.e.block(me);
+    assert!(s.log().is_empty());
+    s.e.retry.insert(a, Instant::now());
+    s.e.block(a);
+    assert_eq!(
+        s.log(),
+        ["WaitingForFriend", r#"PeerBlocked { name: "가" }"#]
+    );
+    assert!(s.e.retry.is_empty());
+    // 차단한 사람의 시그널은 버린다
+    s.e.on_signaling(SignalingEvent::Signal {
+        from: a,
+        session: "s".into(),
+        body: SignalBody::Candidate {
+            mid: "0".into(),
+            mline_index: 0,
+            candidate: String::new(),
+        },
+    })
+    .await;
+    assert!(s.e.pending.is_empty() && s.e.held.is_empty());
+}
+
+// ── 통화 중에 친구 되기 ──
+
+#[tokio::test]
+async fn offer_from_a_stranger_is_used_once_we_are_friends() {
+    let [ia, ib] = identities();
+    let (mut a, mut b) = (Side::with(ia, config()), Side::with(ib, config()));
+    let (ka, kb) = (a.e.me, b.e.me);
+    a.friend_with("나", kb);
+    b.e.on_signaling(SignalingEvent::PeerJoined(ka)).await;
+    a.e.connect_to(kb).await;
+    b.take_from(&mut a).await;
+    assert!(b.signals().is_empty() && b.e.sessions.is_empty());
+    assert_eq!(b.e.held[&ka].signals.len(), 1);
+    let friend = |key| Friend {
+        name: "가".into(),
+        key,
+    };
+    let me = b.e.me;
+    b.e.add_friend(friend(me)).await;
+    let blocked = key();
+    b.e.friends.block_key("나쁜이", blocked);
+    b.e.add_friend(friend(blocked)).await;
+    assert!(b.e.friends.friends.is_empty());
+    b.e.add_friend(friend(ka)).await;
+    assert!(b.e.friends.contains(&ka) && b.e.held.is_empty());
+    let sent = b.signals();
+    assert!(matches!(&sent[..], [s] if matches!(s.body, SignalBody::Answer { .. })));
+    // 방에 없는 사람은 친구가 되어도 잇지 않는다
+    let away = key();
+    b.e.add_friend(friend(away)).await;
+    assert!(b.e.friends.contains(&away) && !b.e.sessions.contains_key(&away));
+    assert!(b.e.retry.is_empty() && !b.e.present.contains(&away));
+    let friends = b.e.friends.friends.len();
+    // 다시 알려 줘도 새로 잇지 않는다
+    let generation = b.e.generation;
+    b.e.add_friend(friend(ka)).await;
+    assert_eq!(b.e.generation, generation);
+    assert_eq!(b.e.friends.friends.len(), friends);
+}
+
+#[tokio::test]
+async fn signals_of_strangers_are_held_within_limits() {
+    let mut s = Side::new();
+    let (a, away) = (key(), key());
+    s.e.present.insert(a);
+    let offer = |n: usize| SignalBody::Offer {
+        sdp: "x".repeat(n),
+        prefer: None,
+    };
+    let candidate = |n: usize| SignalBody::Candidate {
+        mid: "0".into(),
+        mline_index: 0,
+        candidate: "x".repeat(n),
+    };
+    let held = |s: &Side| s.e.held.get(&a).map(|h| (h.signals.len(), h.bytes));
+    s.e.hold_signal(away, "s".into(), offer(1));
+    s.e.hold_signal(a, "s".into(), candidate(1));
+    assert!(s.e.held.is_empty(), "방에 없거나 제안 없이 온 것은 버린다");
+    s.e.hold_signal(a, "s".into(), offer(10));
+    s.e.hold_signal(a, "s".into(), candidate(5));
+    assert_eq!(held(&s), Some((2, 15)));
+    s.e.hold_signal(a, "s".into(), offer(7));
+    assert_eq!(held(&s), Some((1, 7)), "새 제안이 오면 앞의 것은 버린다");
+    for _ in 0..100 {
+        s.e.hold_signal(a, "s".into(), candidate(1));
+    }
+    assert_eq!(held(&s), Some((MAX_HELD_SIGNALS, 7 + 63)));
+    s.e.hold_signal(a, "s".into(), offer(MAX_HELD_BYTES));
+    s.e.hold_signal(a, "s".into(), candidate(1));
+    assert_eq!(held(&s), Some((1, MAX_HELD_BYTES)));
+    s.e.hold_signal(a, "s".into(), offer(MAX_HELD_BYTES + 1));
+    assert_eq!(held(&s), Some((0, 0)));
+    s.e.hold_signal(a, "s".into(), SignalBody::Bye);
+    assert_eq!(held(&s), None);
+}
+
+// ── 협상 ──
+
+#[tokio::test]
+async fn offer_and_answer_set_up_everything() {
+    let (mut a, mut b) = pair_with(config(), config()).await;
+    let (ka, kb) = (a.e.me, b.e.me);
+    assert_eq!(a.log(), [r#"Connecting { name: "나" }"#]);
+    assert!(b.log().is_empty());
+    for (s, other) in [(&mut a, kb), (&mut b, ka)] {
+        let encoding = s.encoding(&other);
+        assert_eq!(encoding.max_bitrate, Some(3_000_000));
+        assert_eq!(encoding.max_framerate, Some(30.0));
+        let session = s.s(&other);
+        assert!(session.remote_session.is_some());
+        // 소리와 화면 모두 암호화한다
+        assert_eq!(session.sender_cryptors.len(), 2);
+        assert_eq!(session.receiver_cryptors.len(), 2);
+        assert!(session.video_sender_cryptor.is_some());
+        assert!(session.local_track.is_some());
+        assert!(session.control_channel.is_some() && session.probe_channel.is_some());
+        s.e.attach_cryptors(&other);
+        assert_eq!(s.s(&other).sender_cryptors.len(), 2, "한 번만 붙인다");
+    }
+    assert!(a.s(&kb).offerer && !b.s(&ka).offerer);
+    // 이미 응답을 받은 뒤에 온 응답은 무시한다
+    let session = a.s(&kb).remote_session.clone();
+    a.e.on_signal(
+        kb,
+        "다른 세션".into(),
+        SignalBody::Answer {
+            sdp: "깨짐".into()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(a.s(&kb).remote_session, session);
+}
+
+#[tokio::test]
+async fn codec_picked_by_one_side_is_used_by_both() {
+    let codec = |s: &mut Side, k| {
+        let sender = s.s(&k).video_sender.clone().unwrap();
+        sender.parameters().codecs[0].mime_type.clone()
+    };
+    let vp8 = || {
+        let mut c = config();
+        c.share.codec = crate::quality::ShareCodec::Vp8;
+        c
+    };
+    for (ca, cb) in [(vp8(), config()), (config(), vp8())] {
+        let (mut a, mut b) = pair_with(ca, cb).await;
+        let (ka, kb) = (a.e.me, b.e.me);
+        assert_eq!(codec(&mut a, kb), "video/VP8");
+        assert_eq!(codec(&mut b, ka), "video/VP8");
+    }
+}
+
+#[tokio::test]
+async fn wrong_offers_are_refused() {
+    let [small, me, big] = identities();
+    let mut s = Side::with(me, config());
+    let (small, big) = (small.public_key(), big.public_key());
+    s.friend_with("작은", small);
+    s.friend_with("큰", big);
+    let offer = || SignalBody::Offer {
+        sdp: "깨짐".into(),
+        prefer: None,
+    };
+    s.e.on_friend_signal(big, "s".into(), offer()).await;
+    assert!(s.log()[0].contains("내가 제안하는 쪽"));
+    assert!(s.e.sessions.is_empty());
+    s.e.on_friend_signal(small, "s".into(), offer()).await;
+    assert!(s.log()[0].contains("해석 실패"));
+    for i in 0..7 - s.e.sessions.len() {
+        s.connected(&format!("친구{i}"));
+    }
+    let [ia, _] = identities();
+    let extra = ia.public_key();
+    if extra < s.e.me {
+        s.friend_with("더", extra);
+        s.e.on_friend_signal(extra, "s".into(), offer()).await;
+        assert!(s.log()[0].contains("이미 최대"));
+    }
+}
+
+#[tokio::test]
+async fn new_offer_replaces_the_old_connection() {
+    let (mut a, mut b) = pair_with(config(), config()).await;
+    let (ka, kb) = (a.e.me, b.e.me);
+    let old = b.s(&ka).generation;
+    b.events();
+    a.e.teardown(&kb);
+    a.e.connect_to(kb).await;
+    b.take_from(&mut a).await;
+    assert_ne!(b.s(&ka).generation, old);
+    assert_eq!(b.log(), [r#"Connecting { name: "가" }"#]);
+}
+
+#[tokio::test]
+async fn early_candidates_wait_for_the_answer() {
+    let mut s = Side::new();
+    let a = s.friend("가");
+    let candidate = |session: &str, i: usize| SignalingEvent::Signal {
+        from: a,
+        session: session.into(),
+        body: SignalBody::Candidate {
+            mid: i.to_string(),
+            mline_index: 0,
+            candidate: String::new(),
+        },
+    };
+    for i in 0..MAX_PENDING_CANDIDATES + 5 {
+        s.e.on_signaling(candidate("s", i)).await;
+    }
+    let queue = &s.e.pending[&a];
+    assert_eq!(queue.len(), MAX_PENDING_CANDIDATES);
+    assert_eq!(queue[0].mid, "5", "오래된 것부터 버린다");
+    s.session(a, false);
+    s.e.flush_pending(&a).await;
+    assert_eq!(s.e.pending.len(), 1, "원격 SDP를 받기 전에는 그대로 둔다");
+    s.e.set_remote_session(&a, "s");
+    s.e.flush_pending(&a).await;
+    assert!(s.e.pending.is_empty());
+    // 같은 세션이면 바로 쓰고, 다른 세션이면 들고 있는다
+    s.e.on_signaling(candidate("s", 1)).await;
+    assert!(s.e.pending.is_empty());
+    s.e.on_signaling(candidate("t", 1)).await;
+    assert_eq!(s.e.pending[&a].len(), 1);
+}
+
+// ── 끊김과 다시 잇기 ──
+
+#[tokio::test]
+async fn stuck_connections_start_over() {
+    let [small, me, big] = identities();
+    let mut s = Side::with(me, config());
+    let (small, big) = (small.public_key(), big.public_key());
+    s.friend_with("작은", small);
+    s.friend_with("큰", big);
+    let done = s.connected("이어짐");
+    s.session(small, false);
+    s.session(big, false);
+    let started = s.s(&small).started;
+    s.s(&big).started = started;
+    s.e.expire_stuck(started + CONNECT_TIMEOUT - Duration::from_millis(1));
+    assert_eq!(s.e.sessions.len(), 3);
+    let at = started + CONNECT_TIMEOUT;
+    s.e.expire_stuck(at);
+    assert_eq!(s.e.sessions.keys().collect::<Vec<_>>(), [&done]);
+    // 내가 제안하는 쪽인 사람에게만 다시 건다
+    assert_eq!(s.e.retry, HashMap::from([(big, at)]));
+}
+
+#[tokio::test]
+async fn failed_connection_is_retried_by_the_offering_side() {
+    for offering in [true, false] {
+        let [small, big] = identities();
+        let (me, other) = if offering { (small, big) } else { (big, small) };
+        let mut s = Side::with(me, config());
+        let a = s.friend_with("가", other.public_key());
+        s.session(a, false);
+        let before = Instant::now();
+        s.e.on_pc_event(a, PcEvent::State(PeerConnectionState::Failed))
+            .await;
+        if let Some(at) = s.e.retry.get(&a) {
+            assert!(*at >= before + RETRY_DELAY, "잠시 쉬었다가 다시 건다");
+        }
+        let log = s.log();
+        assert!(log[0].contains("직접 연결 실패"), "{log:?}");
+        assert_eq!(s.e.retry.contains_key(&a), offering);
+        assert_eq!(log.len(), if offering { 1 } else { 2 });
+
+        s.session(a, false);
+        s.e.on_pc_event(a, PcEvent::State(PeerConnectionState::Connected))
+            .await;
+        assert!(s.log()[0].contains("Connected { name: \"가\""));
+        assert!(s.s(&a).connected);
+        s.e.on_pc_event(a, PcEvent::State(PeerConnectionState::Failed))
+            .await;
+        assert!(s.log()[0].contains("연결이 끊김"));
+        assert!(s.e.sessions.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn call_goes_on_without_the_server() {
+    let mut s = Side::new();
+    let (a, b) = (s.connected("가"), s.friend("나나"));
+    s.session(b, false);
+    s.e.order = vec![b, a, s.e.me];
+    s.e.announced_host = Some(b);
+    s.e.retry.insert(b, Instant::now());
+    s.e.on_server_lost("꺼짐".into());
+    assert_eq!(s.log(), [r#"PeerLeft { name: "나나" }"#, "ServerLost"]);
+    assert!(s.e.quit.is_none() && s.e.retry.is_empty());
+    // 서버가 알려 주지 못하므로 나간 사람은 직접 뺀다
+    s.hear(a, ControlMessage::Bye).await;
+    let log = s.log();
+    assert!(
+        log.contains(&r#"PeerLeft { name: "가" }"#.into()),
+        "{log:?}"
+    );
+    assert_eq!(s.e.order, [b, s.e.me]);
+    assert!(!s.e.present.contains(&a));
+
+    let mut s = Side::new();
+    let a = s.connected("가");
+    s.e.server_lost = true;
+    s.e.on_pc_event(a, PcEvent::State(PeerConnectionState::Failed))
+        .await;
+    assert!(s.e.retry.is_empty() && !s.e.present.contains(&a));
+
+    let mut s = Side::new();
+    s.e.on_server_lost("꺼짐".into());
+    assert_eq!(s.e.quit.as_deref(), Some("꺼짐"));
+}
+
+#[tokio::test]
+async fn bye_removes_the_friend_only_from_the_call() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    let bye = SignalingEvent::Signal {
+        from: a,
+        session: "s".into(),
+        body: SignalBody::Bye,
+    };
+    s.e.on_signaling(bye).await;
+    assert_eq!(s.log(), [r#"PeerLeft { name: "가" }"#, "WaitingForFriend"]);
+    assert!(
+        s.e.present.contains(&a),
+        "방에서 나갔는지는 서버가 알려 준다"
+    );
+}
+
+#[tokio::test]
+async fn hiding_ip_never_sends_other_candidates() {
+    for hide_ip in [false, true] {
+        let mut c = config();
+        c.hide_ip = hide_ip;
+        let mut s = Side::with(Identity::generate().unwrap(), c);
+        let a = s.connected("가");
+        for kind in ["host", "relay"] {
+            let candidate = format!("candidate:1 1 udp 1 192.168.0.10 1 typ {kind}");
+            s.e.on_pc_event(
+                a,
+                PcEvent::Candidate {
+                    mid: "0".into(),
+                    mline_index: 0,
+                    candidate,
+                },
+            )
+            .await;
+        }
+        let sent = s.signals();
+        assert_eq!(sent.len(), if hide_ip { 1 } else { 2 });
+        assert!(matches!(
+            &sent.last().unwrap().body,
+            SignalBody::Candidate { candidate, .. } if candidate.ends_with("relay")
+        ));
+    }
+}
+
+// ── 키 ──
+
+#[tokio::test]
+async fn keys_change_when_someone_comes_or_goes() {
+    let mut s = Side::new();
+    let (a, b) = (s.connected("가"), s.connected("나나"));
+    s.e.on_pc_event(a, PcEvent::ControlOpen).await;
+    let (index, key) = s.e.keys.current();
+    let as_message = |index: i32, key: &[u8]| ControlMessage::Key {
+        index: index as u8,
+        key: encode_hex(key),
+    };
+    assert_eq!(s.control(), [(a, as_message(index, &key))]);
+    assert!(s.e.rekey);
+    s.e.process_keys();
+    let (next, next_key) = s.e.keys.upcoming().unwrap();
+    let told = s.control();
+    assert_eq!(told.len(), 2);
+    for k in [a, b] {
+        assert!(told.contains(&(k, as_message(next, &next_key))));
+    }
+    s.e.process_keys();
+    assert_eq!(s.control(), [], "오간 사람이 없으면 바꾸지 않는다");
+    // 새 키를 나눠 준 뒤에 이어진 사람에게는 두 키를 모두 준다
+    s.e.on_pc_event(b, PcEvent::ControlOpen).await;
+    assert_eq!(s.control().len(), 2);
+    s.e.rekey = false;
+    s.e.teardown(&a);
+    assert!(s.e.rekey, "나간 사람은 새 키를 모른다");
+    // 잇지 못한 사람은 키를 받은 적이 없다
+    s.e.rekey = false;
+    let c = s.friend("다");
+    s.session(c, false);
+    s.e.teardown(&c);
+    assert!(!s.e.rekey);
+}
+
+#[tokio::test]
+async fn friends_learn_my_state_when_they_connect() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    s.e.sharing = true;
+    let up = Uplink {
+        bps: 5,
+        basis: UplinkBasis::Set,
+        relayed: true,
+    };
+    let turn = key();
+    s.e.announced_uplink = Some((up, Instant::now()));
+    s.e.announced_turn = vec![turn];
+    s.e.on_pc_event(a, PcEvent::ControlOpen).await;
+    let told: Vec<_> = s.control().into_iter().map(|(_, m)| m).collect();
+    assert_eq!(told[1], control_share(true));
+    assert_eq!(
+        told[2],
+        ControlMessage::Uplink {
+            bps: 5,
+            basis: UplinkBasis::Set,
+            relayed: true,
+            turn: vec![turn.to_string()],
+        }
+    );
+}
+
+#[tokio::test]
+async fn broken_keys_are_ignored() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    for (index, key) in [(0, "ab".to_owned()), (99, "00".repeat(32))] {
+        s.hear(a, ControlMessage::Key { index, key }).await;
+    }
+    s.hear(
+        a,
+        ControlMessage::Key {
+            index: 1,
+            key: "00".repeat(32),
+        },
+    )
+    .await;
+    assert!(s.log().is_empty());
+}
+
+// ── 채팅 ──
+
+#[tokio::test]
+async fn chat_is_checked_both_ways() {
+    let mut s = Side::new();
+    s.e.send_text(&"x".repeat(4097));
+    s.e.send_text(&"x".repeat(4096));
+    let log = s.log();
+    assert!(log[0].contains("너무 김") && log[1].contains("연결되지 않아"));
+    let a = s.connected("가");
+    s.e.on_pc_event(a, PcEvent::Message("안녕".into())).await;
+    s.e.on_pc_event(a, PcEvent::Message(vec![b'x'; MAX_CHAT_BYTES + 1]))
+        .await;
+    s.e.on_pc_event(a, PcEvent::Message(vec![0xff])).await;
+    assert!(matches!(
+        &s.events()[..],
+        [CallEvent::Chat { name, text }, CallEvent::Chat { .. }] if name == "가" && text == "안녕"
+    ));
+    s.e.on_pc_event(a, PcEvent::Message(vec![b'x'; MAX_CHAT_BYTES]))
+        .await;
+    s.e.on_pc_event(a, PcEvent::DataChannelOpen).await;
+    let log = s.log();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[1], r#"ChatReady { name: "가" }"#);
+}
+
+#[tokio::test]
+async fn flood_is_dropped_with_one_warning() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    // 시간이 흘러 통이 차지 않게 시각을 앞으로 당겨 둔다
+    s.s(&a).inbox.last = Instant::now() + Duration::from_secs(3600);
+    let allowed = (0..100).filter(|_| s.e.allow_message(&a)).count();
+    // 첫 호출에서 시각이 지금으로 돌아오므로 그 뒤 흐른 시간만큼은 더 들어올 수 있다
+    assert!((40..=75).contains(&allowed), "{allowed}");
+    let log = s.log();
+    assert_eq!(log.len(), 1);
+    assert!(log[0].contains("너무 많이"), "{log:?}");
+    assert!(!s.e.allow_message(&key()));
+    // 채팅과 제어 메시지가 모두 막힌다
+    s.s(&a).inbox.tokens = 0.0;
+    s.s(&a).inbox.last = Instant::now() + Duration::from_secs(3600);
+    s.e.on_pc_event(a, PcEvent::Message(b"x".to_vec())).await;
+    s.s(&a).inbox.tokens = 0.0;
+    s.s(&a).inbox.last = Instant::now() + Duration::from_secs(3600);
+    s.hear(a, control_share(true)).await;
+    assert!(s.log().is_empty() && s.e.remote_sharing.is_empty());
+}
+
+#[tokio::test]
+async fn mute_is_kept_for_later_connections() {
+    let (mut a, b) = pair_with(config(), config()).await;
+    let kb = b.e.me;
+    let on = |a: &mut Side| a.s(&kb).local_track.as_ref().unwrap().enabled();
+    assert!(on(&mut a));
+    a.e.set_muted(true);
+    assert!(!on(&mut a));
+    a.e.teardown(&kb);
+    a.e.connect_to(kb).await;
+    assert!(!on(&mut a));
+    a.e.set_muted(false);
+    assert!(on(&mut a));
+}
+
+// ── 화면 공유 ──
+
+#[tokio::test]
+async fn sharing_is_announced_and_cleaned_up() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    s.e.on_share_changed(false, None);
+    assert!(s.control().is_empty() && s.log().is_empty());
+    s.e.on_share_changed(true, None);
+    assert_eq!(s.control(), [(a, control_share(true))]);
+    assert!(s.e.share_started.is_some());
+    s.e.probed.insert(a);
+    s.e.probing = Some((a, Instant::now()));
+    s.e.capacity_forward = true;
+    s.e.limited_since = Some(Instant::now());
+    s.e.on_capture_event(CaptureEvent::Failed("창이 닫힘".into()));
+    assert_eq!(s.control(), [(a, control_share(false))]);
+    assert_eq!(s.log(), [r#"ShareStopped { reason: Some("창이 닫힘") }"#]);
+    assert!(s.e.share_started.is_none() && s.e.probed.is_empty() && s.e.probing.is_none());
+    assert!(!s.e.capacity_forward && s.e.limited_since.is_none());
+    assert!(s.e.planner.current().is_none());
+}
+
+#[tokio::test]
+async fn turn_viewers_get_a_smaller_picture() {
+    let mut c = config();
+    c.share.max_bitrate_bps = 2_000_000;
+    let (mut a, b) = pair_with(c, config()).await;
+    let kb = b.e.me;
+    a.events();
+    a.e.share_fps = 12;
+    a.e.apply_video_params_all();
+    let e = a.encoding(&kb);
+    assert_eq!(
+        (e.max_bitrate, e.max_framerate),
+        (Some(2_000_000), Some(12.0))
+    );
+    a.e.on_capture_event(CaptureEvent::Started {
+        width: 1920,
+        height: 1080,
+    });
+    assert_eq!(a.log(), ["ShareStarted { width: 1920, height: 1080 }"]);
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.0));
+    a.s(&kb).relayed = true;
+    a.e.on_capture_event(CaptureEvent::Resized {
+        width: 1920,
+        height: 1080,
+    });
+    assert_eq!(a.log(), ["ShareResized { width: 1920, height: 1080 }"]);
+    let e = a.encoding(&kb);
+    assert_eq!(e.max_bitrate, Some(1_500_000));
+    assert_eq!(e.scale_resolution_down_by, Some(1.5));
+    // 이미 720p보다 작으면 키우지 않는다
+    a.e.on_capture_event(CaptureEvent::Resized {
+        width: 640,
+        height: 360,
+    });
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.0));
+}
+
+#[tokio::test]
+async fn friends_share_state_is_shown() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    s.hear(a, control_share(true)).await;
+    assert_eq!(s.log(), [r#"RemoteShare { name: "가", sharing: true }"#]);
+    assert!(s.e.remote_sharing.contains(&a));
+    s.e.remote_plans.insert(a, 3);
+    s.hear(a, control_share(false)).await;
+    assert_eq!(s.log(), [r#"RemoteShare { name: "가", sharing: false }"#]);
+    assert!(s.e.remote_sharing.is_empty() && s.e.remote_plans.is_empty());
+}
+
+#[tokio::test]
+async fn leaving_friend_is_forgotten_everywhere() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    s.hear(a, control_share(true)).await;
+    s.hear(a, uplink(5, UplinkBasis::Rough)).await;
+    s.e.remote_plans.insert(a, 1);
+    s.e.probing = Some((a, Instant::now()));
+    s.e.teardown(&a);
+    assert!(s.e.remote_sharing.is_empty() && s.e.remote_plans.is_empty());
+    assert!(s.e.peer_uplinks.is_empty() && s.e.peer_turn.is_empty());
+    assert!(s.e.probing.is_none());
+    let b = s.connected("나나");
+    s.e.probing = Some((a, Instant::now()));
+    s.e.teardown(&b);
+    assert!(s.e.probing.is_some(), "다른 사람을 재는 중이면 그대로");
+    s.connected("다");
+    s.e.teardown_all();
+    assert!(s.e.closing && s.e.sessions.is_empty());
+}
+
+#[tokio::test]
+async fn stats_and_uplinks_are_sorted_by_name() {
+    let mut s = Side::new();
+    let (b, a) = (s.connected("나나"), s.connected("가"));
+    s.hear(b, uplink(5, UplinkBasis::Measured)).await;
+    let me = s.e.me;
+    let turn = [a.to_string(), "깨짐".into()];
+    s.hear(
+        a,
+        ControlMessage::Uplink {
+            bps: 7,
+            basis: UplinkBasis::Rough,
+            relayed: true,
+            turn: turn.to_vec(),
+        },
+    )
+    .await;
+    assert_eq!(s.e.peer_turn[&a], [a], "읽을 수 없는 키는 뺀다");
+    let ups = s.e.uplinks();
+    let names: Vec<_> = ups.iter().map(|u| (u.name.as_str(), u.me)).collect();
+    assert_eq!(names, [("나", true), ("가", false), ("나나", false)]);
+    assert_eq!(ups[0].uplink, None);
+    assert_eq!(ups[1].uplink.map(|u| (u.bps, u.relayed)), Some((7, true)));
+    assert_eq!(ups[2].uplink.map(|u| u.bps), Some(5_000_000));
+    let stats = s.e.read_stats().await;
+    let names: Vec<_> = stats.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["가", "나나"]);
+    assert_eq!(s.e.who(&me), "나");
+    assert_eq!(s.e.who(&a), "가");
+}
+
+// ── 포워딩 계획 ──
+
+/// 업로드를 직접 정한 사람이 두 명에게 공유하는 중.
+async fn sharer(my_mbps: Option<u64>) -> (Side, PublicKey, PublicKey) {
+    let mut c = config();
+    c.share.upload_bps = my_mbps.map(|m| m * 1_000_000);
+    let mut s = Side::with(Identity::generate().unwrap(), c);
+    let (a, b) = (s.connected("가"), s.connected("나나"));
+    s.e.on_share_changed(true, None);
+    s.control();
+    (s, a, b)
+}
+
+#[tokio::test]
+async fn plan_is_told_to_everyone() {
+    let (mut s, a, b) = sharer(Some(4)).await;
+    s.hear(a, uplink(10, UplinkBasis::Measured)).await;
+    let log = s.log();
+    assert!(
+        log[0].contains(r#"forwarder: Some("가"), via: ["나나"]"#)
+            && log[0].contains("me_sharing: true"),
+        "{log:?}"
+    );
+    let plan = ControlMessage::Relay {
+        epoch: 1,
+        forwarder: Some(a.to_string()),
+        via: vec![b.to_string()],
+        short: false,
+    };
+    let told = s.control();
+    assert!(told.contains(&(a, plan.clone())) && told.contains(&(b, plan)));
+    assert!(s.e.capacity_forward);
+    s.e.replan();
+    assert!(s.control().is_empty(), "그대로면 다시 알리지 않는다");
+    // 포워더가 자기 화면을 공유하기 시작하면 맡기지 않는다
+    s.hear(a, control_share(true)).await;
+    s.hear(b, uplink(20, UplinkBasis::Measured)).await;
+    assert!(s
+        .log()
+        .iter()
+        .any(|l| l.contains(r#"forwarder: Some("나나")"#)));
+}
+
+#[tokio::test]
+async fn upload_is_enough_until_shown_otherwise() {
+    // 재서 안 값만 있으면, 실제로 화질을 낮추는 것이 이어질 때만 포워딩한다
+    let (mut s, a, _) = sharer(None).await;
+    s.hear(a, uplink(50, UplinkBasis::Measured)).await;
+    assert!(
+        s.e.planner.current().is_none(),
+        "내 업로드를 모르면 정하지 않는다"
+    );
+    s.e.uplink.probed(Instant::now(), 4e6);
+    s.e.replan();
+    assert!(s.log()[0].contains("forwarder: None"));
+    let now = Instant::now();
+    s.e.limited_since = Some(now);
+    s.e.replan();
+    assert!(s.log().is_empty());
+    s.e.limited_since = Some(now - LIMITED_FOR);
+    s.e.replan();
+    assert!(s.log()[0].contains(r#"forwarder: Some("가")"#));
+    // 한 번 포워딩을 쓰면 나아져도 이번 공유 동안 이어 간다
+    s.e.limited_since = None;
+    s.e.replan();
+    assert!(s.log().is_empty());
+}
+
+#[tokio::test]
+async fn rough_value_is_not_trusted_at_first() {
+    let (mut s, a, _) = sharer(None).await;
+    s.hear(a, uplink(50, UplinkBasis::Measured)).await;
+    let link = crate::relay::LinkSample {
+        available_bps: 4e6,
+        ..Default::default()
+    };
+    s.e.uplink.update(Instant::now(), &[link]);
+    s.e.replan();
+    assert!(s.e.planner.current().is_none());
+    s.e.share_started = Some(Instant::now() - PLAN_WARMUP);
+    s.e.replan();
+    assert!(s.e.planner.current().is_some());
+}
+
+#[test]
+fn shortage_is_timed_from_its_start() {
+    let t0 = Instant::now();
+    let later = t0 + Duration::from_secs(5);
+    assert_eq!(limited_since(false, None, t0), None);
+    assert_eq!(limited_since(true, None, t0), Some(t0));
+    assert_eq!(limited_since(true, Some(t0), later), Some(t0));
+    assert_eq!(limited_since(false, Some(t0), later), None);
+}
+
+#[tokio::test]
+async fn my_upload_is_announced_when_it_changes() {
+    let mut c = config();
+    c.share.upload_bps = Some(9_000_000);
+    let mut s = Side::with(Identity::generate().unwrap(), c);
+    s.e.measure_uplink().await;
+    assert!(
+        s.e.announced_uplink.is_none(),
+        "들을 사람이 없으면 알리지 않는다"
+    );
+    let a = s.connected("가");
+    s.e.measure_uplink().await;
+    assert_eq!(s.control(), [(a, uplink(9, UplinkBasis::Set))]);
+    s.e.measure_uplink().await;
+    assert!(s.control().is_empty());
+    // 20초마다, 또는 TURN으로 이어진 사람이 바뀌면 다시 알린다
+    let (up, at) = s.e.announced_uplink.unwrap();
+    s.e.announced_uplink = Some((up, at - UPLINK_REFRESH));
+    s.e.measure_uplink().await;
+    assert_eq!(s.control().len(), 1);
+    s.s(&a).relayed = true;
+    s.e.measure_uplink().await;
+    assert!(matches!(
+        &s.control()[..],
+        [(_, ControlMessage::Uplink { turn, .. })] if *turn == [a.to_string()]
+    ));
+    assert!(s.e.limited_since.is_none());
+    s.e.sharing = true;
+    s.e.measure_uplink().await;
+    assert!(s.e.limited_since.is_none(), "공유만으로 모자란 것은 아니다");
+}
+
+#[tokio::test]
+async fn remote_plan_is_followed_only_while_sharing_and_newer() {
+    let mut s = Side::new();
+    let (a, b) = (s.connected("가"), s.connected("나나"));
+    let me = s.e.me;
+    let plan = |epoch, forwarder: Option<String>, via: &[PublicKey]| ControlMessage::Relay {
+        epoch,
+        forwarder,
+        via: via.iter().map(|v| v.to_string()).collect(),
+        short: true,
+    };
+    s.hear(a, plan(1, Some(b.to_string()), &[me])).await;
+    assert!(s.log().is_empty(), "공유 중이 아닌 사람의 계획");
+    s.hear(a, control_share(true)).await;
+    s.log();
+    s.hear(a, plan(1, Some("깨짐".into()), &[me])).await;
+    assert!(s.log().is_empty() && s.e.remote_plans.is_empty());
+    s.hear(a, plan(2, Some(b.to_string()), &[me])).await;
+    assert_eq!(
+        s.log(),
+        [
+            r#"RelayPlan { sharer: "가", me_sharing: false, forwarder: Some("나나"), via: ["나"], me_forwarding: false, short: true }"#
+        ]
+    );
+    s.hear(a, plan(2, None, &[])).await;
+    s.hear(a, plan(1, None, &[])).await;
+    assert!(s.log().is_empty(), "같거나 옛 번호");
+    s.hear(a, plan(3, Some(me.to_string()), &[b])).await;
+    assert!(s.log()[0].contains("me_forwarding: true"));
+    s.hear(a, plan(4, None, &[])).await;
+    assert!(s.log()[0].contains("forwarder: None"));
+}
+
+#[tokio::test]
+async fn direct_video_pauses_once_the_forwarder_started() {
+    let (mut a, mut b) = {
+        let mut c = config();
+        c.share.upload_bps = Some(4_000_000);
+        pair_with(c, config()).await
+    };
+    let (viewer, forwarder) = (b.e.me, a.connected("포워더"));
+    a.e.on_share_changed(true, None);
+    a.hear(forwarder, uplink(50, UplinkBasis::Measured)).await;
+    let (epoch, _) = a.e.planner.current().unwrap();
+    let ack = |epoch, refused: &[PublicKey]| ControlMessage::Forwarding {
+        epoch,
+        refused: refused.iter().map(|r| r.to_string()).collect(),
+    };
+    let active = |a: &mut Side| a.encoding(&viewer).active;
+    assert!(active(&mut a));
+    a.hear(forwarder, ack(epoch + 1, &[])).await;
+    a.hear(viewer, ack(epoch, &[])).await;
+    a.hear(forwarder, ack(epoch, &[viewer])).await;
+    assert!(active(&mut a), "옛 계획, 포워더 아닌 사람, 거절한 시청자");
+    a.hear(forwarder, ack(epoch, &[])).await;
+    assert!(!active(&mut a) && a.s(&viewer).direct_paused);
+    // 포워더가 나가면 바로 다시 직접 보낸다
+    a.e.teardown(&forwarder);
+    assert!(active(&mut a) && !a.s(&viewer).direct_paused);
+    // 공유를 멈춰도 다음 공유는 직접부터
+    a.e.set_direct_video(&viewer, false);
+    a.e.on_share_changed(false, None);
+    assert!(active(&mut a));
+    b.events();
+}
+
+#[tokio::test]
+async fn plan_change_resumes_only_who_is_left_out() {
+    let (mut a, b) = pair_with(config(), config()).await;
+    let (viewer, f, g) = (b.e.me, key(), key());
+    let plan = |forwarder, via: &[PublicKey]| RelayPlan::Forward {
+        forwarder,
+        via: via.to_vec(),
+        short: false,
+    };
+    for (previous, next, resumed) in [
+        (Some(f), plan(f, &[viewer]), false),
+        (Some(f), plan(f, &[g]), true),
+        (Some(g), plan(f, &[viewer]), true),
+        (Some(f), RelayPlan::Direct, true),
+    ] {
+        a.e.set_direct_video(&viewer, false);
+        a.e.on_plan_adopted(previous, &next);
+        assert_eq!(a.encoding(&viewer).active, resumed, "{next:?}");
+    }
+}
+
+#[tokio::test]
+async fn keyframes_are_made_only_for_the_forwarder() {
+    let (mut a, b) = {
+        let mut c = config();
+        c.share.upload_bps = Some(4_000_000);
+        pair_with(c, config()).await
+    };
+    let (forwarder, other) = (b.e.me, a.connected("다"));
+    a.e.on_share_changed(true, None);
+    a.hear(forwarder, uplink(50, UplinkBasis::Measured)).await;
+    a.hear(other, ControlMessage::KeyFrame).await;
+    assert!(a.e.last_keyframe.is_none());
+    a.hear(forwarder, ControlMessage::KeyFrame).await;
+    let first = a.e.last_keyframe.expect("포워더의 부탁은 들어준다");
+    a.e.on_keyframe_request(forwarder);
+    let again = a.e.last_keyframe.unwrap();
+    assert!(again == first || again - first >= Duration::from_millis(300));
+    a.e.last_keyframe = Some(first - Duration::from_millis(300));
+    a.e.on_keyframe_request(forwarder);
+    assert!(a.e.last_keyframe.unwrap() >= first);
+    a.e.last_keyframe = None;
+    a.e.sharing = false;
+    a.e.on_keyframe_request(forwarder);
+    assert!(a.e.last_keyframe.is_none(), "공유를 멈춘 뒤에 온 부탁");
+}
+
+// ── 업로드 재기 ──
+
+#[tokio::test]
+async fn best_rough_candidate_is_probed_one_at_a_time() {
+    let (mut s, a, b) = sharer(Some(4)).await;
+    let c = s.connected("다");
+    let d = s.connected("라");
+    s.hear(d, control_share(true)).await;
+    // 한 줄(3.75Mbps)도 못 되는 대략 값들: 포워딩 계획은 아직 없다
+    for (k, mbps) in [(d, 3), (a, 1), (b, 2), (c, 1)] {
+        s.e.peer_uplinks.insert(
+            k,
+            Uplink {
+                bps: mbps * 1_000_000,
+                basis: UplinkBasis::Rough,
+                relayed: false,
+            },
+        );
+    }
+    let asked = |s: &mut Side| -> Vec<PublicKey> {
+        s.control()
+            .into_iter()
+            .filter(|(_, m)| *m == ControlMessage::ProbeRequest)
+            .map(|(k, _)| k)
+            .collect()
+    };
+    s.e.replan();
+    assert_eq!(asked(&mut s), [b], "공유 중인 사람 말고 가장 큰 값");
+    s.e.replan();
+    assert_eq!(asked(&mut s), [], "끝날 때까지 기다린다");
+    let (_, at) = s.e.probing.unwrap();
+    s.hear(b, ControlMessage::ProbeStart { bytes: 100 }).await;
+    assert!(s.s(&b).probe_rx.is_some());
+    s.e.probing = Some((b, at - Duration::from_secs(15)));
+    s.e.replan();
+    let next = asked(&mut s);
+    assert_eq!(next, [a.min(c)], "값이 같으면 키가 앞선 사람");
+    assert!(s.s(&b).probe_rx.is_none(), "늦은 재기는 버린다");
+    // 이번 공유에서 잰 사람은 다시 재지 않는다
+    s.e.probing = None;
+    s.e.replan();
+    assert_eq!(asked(&mut s), [a.max(c)]);
+    s.e.probing = None;
+    s.e.replan();
+    assert_eq!(asked(&mut s), []);
+}
+
+#[tokio::test]
+async fn probe_is_timed_after_the_warm_up() {
+    let (mut s, a, b) = sharer(Some(4)).await;
+    s.hear(a, ControlMessage::ProbeStart { bytes: 4000 }).await;
+    assert!(
+        s.s(&a).probe_rx.is_none(),
+        "부탁하지 않은 재기는 받지 않는다"
+    );
+    s.e.on_probe_data(a, 10);
+    s.e.probing = Some((a, Instant::now()));
+    s.hear(b, ControlMessage::ProbeStart { bytes: 4000 }).await;
+    assert!(s.s(&b).probe_rx.is_none());
+    s.hear(a, ControlMessage::ProbeStart { bytes: 4000 }).await;
+    s.control();
+    s.e.on_pc_event(a, PcEvent::ProbeData(999)).await;
+    s.e.on_pc_event(a, PcEvent::ProbeData(1)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    s.e.on_pc_event(a, PcEvent::ProbeData(2999)).await;
+    assert!(s.control().is_empty(), "다 받아야 끝난다");
+    s.e.on_pc_event(a, PcEvent::ProbeData(1)).await;
+    let told = s.control();
+    let Some((to, ControlMessage::ProbeResult { bps })) = told.first() else {
+        panic!("{told:?}");
+    };
+    // 몸풀기 1000바이트 뒤의 3000바이트를 20ms 넘게 받았다: 1.2Mbps 이하
+    assert_eq!(*to, a);
+    assert!((1..=1_200_000).contains(bps), "{bps}");
+    let up = s.e.peer_uplinks[&a];
+    assert_eq!((up.bps, up.basis), (*bps, UplinkBasis::Measured));
+    assert!(s.e.probing.is_none() && s.s(&a).probe_rx.is_none());
+    // 상대가 말한 크기를 그대로 믿지 않는다
+    s.e.probing = Some((a, Instant::now()));
+    s.hear(a, ControlMessage::ProbeStart { bytes: u64::MAX })
+        .await;
+    s.e.on_probe_data(a, 2 * 1024 * 1024);
+    assert!(s.s(&a).probe_rx.is_none());
+}
+
+#[tokio::test]
+async fn probe_result_is_used_only_if_i_was_measured() {
+    let mut s = Side::new();
+    let (a, b) = (s.connected("가"), s.connected("나나"));
+    let result = ControlMessage::ProbeResult { bps: 8_000_000 };
+    s.hear(a, result.clone()).await;
+    assert!(s.e.uplink.current(Instant::now()).is_none());
+    let now = Instant::now();
+    s.e.last_probe = Some((a, now));
+    s.hear(b, result.clone()).await;
+    assert!(s.e.uplink.current(Instant::now()).is_none());
+    s.e.last_probe = Some((a, now - Duration::from_secs(20)));
+    s.hear(a, result.clone()).await;
+    assert!(s.e.uplink.current(Instant::now()).is_none(), "너무 늦은 답");
+    s.e.last_probe = Some((a, now));
+    let up = Uplink::default();
+    s.e.announced_uplink = Some((up, now));
+    s.hear(a, result).await;
+    let mine = s.e.uplink.current(now).unwrap();
+    assert_eq!((mine.bps, mine.basis), (8_000_000, UplinkBasis::Measured));
+    assert!(s.e.announced_uplink.is_none(), "바로 다시 알린다");
+    // 공유 중이 아닌 사람의 부탁으로는 업로드를 쓰지 않는다
+    s.e.last_probe = None;
+    s.hear(a, ControlMessage::ProbeRequest).await;
+    assert!(s.e.last_probe.is_none());
+}
+
+// ── 포워더와 시청자 ──
+
+/// 세 사람: 공유하는 사람, 포워더, 시청자. 포워더는 두 사람과 협상을 마쳤다.
+async fn three() -> (Side, Side, Side) {
+    let [i1, i2, i3] = identities();
+    let (mut sharer, mut forwarder, mut viewer) = (
+        Side::with(i1, config()),
+        Side::with(i2, config()),
+        Side::with(i3, config()),
+    );
+    negotiate(&mut sharer, &mut forwarder, ("공유", "포워더")).await;
+    negotiate(&mut forwarder, &mut viewer, ("포워더", "시청자")).await;
+    for s in [&mut sharer, &mut forwarder, &mut viewer] {
+        s.events();
+        s.control();
+    }
+    (sharer, forwarder, viewer)
+}
+
+fn forward_plan(epoch: u64, forwarder: Option<PublicKey>, via: &[PublicKey]) -> ControlMessage {
+    ControlMessage::Relay {
+        epoch,
+        forwarder: forwarder.map(|f| f.to_string()),
+        via: via.iter().map(|v| v.to_string()).collect(),
+        short: false,
+    }
+}
+
+#[tokio::test]
+async fn forwarder_passes_the_picture_on() {
+    use libwebrtc::video_frame::EncodedVideoCodec as Codec;
+    let (sharer, mut f, viewer) = three().await;
+    let (ks, kf, kv) = (sharer.e.me, f.e.me, viewer.e.me);
+    let gone = key();
+    f.hear(ks, control_share(true)).await;
+    f.hear(ks, forward_plan(1, Some(kf), &[kv, gone])).await;
+    // 첫 키프레임이 오기 전에는 시청자 자리를 바꾸지 않는다
+    assert_eq!(f.control(), [(ks, ControlMessage::KeyFrame)]);
+    assert!(f.e.forward.is_some() && f.s(&ks).tap.is_some());
+    assert!(!f.s(&kv).forwarding_to);
+    f.e.on_forward_started(kv, Codec::VP8);
+    assert!(f.control().is_empty(), "공유하는 사람의 화면만 넘긴다");
+
+    // 시청자와 협상한 코덱과 다르면 넘기지 못한다고 알린다
+    let mime = f.s(&kv).video_sender.as_ref().unwrap().parameters().codecs[0]
+        .mime_type
+        .clone();
+    let (same, other) = if mime.eq_ignore_ascii_case("video/VP8") {
+        (Codec::VP8, Codec::H264)
+    } else {
+        (Codec::H264, Codec::VP8)
+    };
+    let ack = |refused: &[PublicKey]| ControlMessage::Forwarding {
+        epoch: 1,
+        refused: refused.iter().map(|r| r.to_string()).collect(),
+    };
+    f.e.on_forward_started(ks, other);
+    assert_eq!(
+        f.control(),
+        [(ks, ControlMessage::KeyFrame), (ks, ack(&[kv]))]
+    );
+    assert!(!f.s(&kv).forwarding_to);
+    f.e.on_forward_started(ks, same);
+    assert_eq!(
+        f.control(),
+        [(ks, ControlMessage::KeyFrame), (ks, ack(&[]))]
+    );
+    assert!(f.s(&kv).forwarding_to);
+    assert!(f.s(&ks).video_sender.is_some() && !f.s(&ks).forwarding_to);
+
+    // 시청자가 빠지면 되돌린다
+    f.hear(ks, forward_plan(2, Some(kf), &[])).await;
+    assert!(!f.s(&kv).forwarding_to && f.e.forward.is_some());
+    f.hear(ks, forward_plan(3, Some(kf), &[kv])).await;
+    assert!(f.s(&kv).forwarding_to);
+    f.hear(ks, control_share(false)).await;
+    assert!(f.e.forward.is_none() && !f.s(&kv).forwarding_to);
+    // 넘기던 트랙과 소스는 통화가 끝날 때까지 살려 둔다
+    assert_eq!(f.e.retired.len(), 2);
+    f.e.teardown_all();
+    assert!(f.e.retired.is_empty());
+}
+
+#[tokio::test]
+async fn busy_forwarder_says_no() {
+    let (sharer, mut f, viewer) = three().await;
+    let (ks, kf, kv) = (sharer.e.me, f.e.me, viewer.e.me);
+    f.hear(ks, control_share(true)).await;
+    f.e.sharing = true;
+    f.hear(ks, forward_plan(1, Some(kf), &[kv])).await;
+    let no = |epoch| ControlMessage::Forwarding {
+        epoch,
+        refused: vec![kv.to_string()],
+    };
+    assert_eq!(f.control(), [(ks, no(1))]);
+    assert!(f.e.forward.is_none());
+    // 다른 사람 화면을 넘기는 중일 때도 마찬가지
+    f.e.sharing = false;
+    f.hear(ks, forward_plan(2, Some(kf), &[kv])).await;
+    f.control();
+    f.hear(kv, control_share(true)).await;
+    f.hear(kv, forward_plan(1, Some(kf), &[kv])).await;
+    assert_eq!(f.control(), [(kv, no(1))]);
+    assert_eq!(f.e.forward.as_ref().map(|x| x.sharer), Some(ks));
+    // 다른 사람이 포워더가 되면 멈춘다
+    f.hear(ks, forward_plan(3, Some(kv), &[])).await;
+    assert!(f.e.forward.is_none());
+}
+
+#[tokio::test]
+async fn viewer_gets_the_picture_through_the_forwarder() {
+    let (_, forwarder, mut v) = three().await;
+    let kf = forwarder.e.me;
+    let me = v.e.me;
+    let ks = v.connected("공유");
+    v.hear(ks, control_share(true)).await;
+    v.events();
+    v.hear(ks, forward_plan(1, Some(kf), &[me])).await;
+    let log = v.log();
+    assert_eq!(
+        log[0],
+        r#"RemoteVideo { name: "공유", video: RemoteVideo }"#
+    );
+    assert!(log[1].contains("RelayPlan"));
+    assert_eq!(v.s(&kf).receiving_via, Some(ks));
+    assert_eq!(v.s(&kf).retired_cryptors.len(), 1);
+    v.hear(ks, forward_plan(2, Some(kf), &[me])).await;
+    assert_eq!(
+        v.log().len(),
+        1,
+        "이미 그렇게 받는 중이면 화면을 또 만들지 않는다"
+    );
+    v.hear(ks, forward_plan(3, Some(kf), &[])).await;
+    assert_eq!(v.s(&kf).receiving_via, None);
+    assert_eq!(v.s(&kf).retired_cryptors.len(), 2);
+    v.hear(ks, forward_plan(4, Some(kf), &[me])).await;
+    v.e.teardown(&ks);
+    assert_eq!(
+        v.s(&kf).receiving_via,
+        None,
+        "공유하던 사람이 나가면 되돌린다"
+    );
+}
