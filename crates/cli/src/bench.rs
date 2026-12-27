@@ -1,0 +1,283 @@
+//! `jojal share-bench`: 컴퓨터 한 대에서 화면 공유 전체 길(캡처 → 압축 → 전송 → 풀기)을 재 본다.
+//!
+//! 이 프로세스 안에 시그널링 서버와 통화 두 개(보내는 쪽, 받는 쪽)를 띄우고, 보내는 쪽이 화면을
+//! 공유한다. 네트워크는 이 컴퓨터 안(127.0.0.1)이라 대역폭 걱정 없이 인코더가 얼마나 쓰는지,
+//! 비트레이트 상한을 지키는지, 하드웨어 인코더를 쓰는지 볼 수 있다.
+//! CPU 사용률은 보내는 쪽과 받는 쪽을 합친 값이다 (실제 통화에서 공유자는 보내는 쪽 몫만 쓴다).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use jojal_core::call::{start_call, AudioMode, CallConfig, CallEvent, CallHandle};
+use jojal_core::capture::CaptureTarget;
+use jojal_core::profile::Friends;
+use jojal_core::quality::CallStats;
+use jojal_core::Identity;
+use serde::Serialize;
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::probe::ProcessProbe;
+use crate::share::{QualityArgs, ShareArgs};
+
+#[derive(clap::Args, Debug)]
+pub struct ShareBenchArgs {
+    #[command(flatten)]
+    pub share: ShareArgs,
+
+    #[command(flatten)]
+    pub quality: QualityArgs,
+
+    /// 몇 초 동안 잴지 (처음 몇 초는 대역폭 추정이 올라가는 시간이라 빼고 잰다)
+    #[arg(long, default_value_t = 20)]
+    pub seconds: u64,
+
+    /// 결과를 JSON 파일로도 남긴다
+    #[arg(long)]
+    pub report: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Serialize)]
+struct Report {
+    source: String,
+    seconds: f64,
+    width: u32,
+    height: u32,
+    send_fps: f64,
+    send_mbps: f64,
+    max_mbps: f64,
+    codec: String,
+    encoder: String,
+    hardware_encoder: bool,
+    decoder: String,
+    received_fps: f64,
+    limited_by: Vec<String>,
+    cpu_percent: f32,
+    memory_mb: f32,
+}
+
+/// 처음 이 시간 동안은 재지 않는다 (대역폭 추정이 올라가는 시간).
+const WARMUP: Duration = Duration::from_secs(4);
+
+pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
+    if args.seconds < 5 {
+        bail!("5초 이상 재 주세요");
+    }
+    let capture = args.share.to_config();
+    let settings = args.quality.to_settings();
+    println!(
+        "컴퓨터 안에서 {}을(를) {}fps, 최대 {}kbps로 공유해 {}초 재요",
+        capture.target.label(),
+        capture.fps,
+        args.quality.max_kbps,
+        args.seconds
+    );
+    if capture.target == CaptureTarget::Picker {
+        println!("macOS 고르기 화면이 뜨면 공유할 창을 골라 주세요.");
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", listener.local_addr()?);
+    tokio::spawn(jojal_signaling::serve(
+        listener,
+        jojal_signaling::ServerConfig::default(),
+    ));
+    let a_id = Arc::new(Identity::generate()?);
+    let b_id = Arc::new(Identity::generate()?);
+    let config = |share| CallConfig {
+        server_url: url.clone(),
+        room: "share-bench".into(),
+        ice_servers: vec![],
+        audio: AudioMode::Synthetic,
+        share,
+    };
+    let friends = |name: &str, id: &Identity| -> Result<Friends> {
+        let mut f = Friends::default();
+        f.add(name, id.public_key())?;
+        Ok(f)
+    };
+    let (sender, sender_events) = start_call(
+        a_id.clone(),
+        friends("받는쪽", &b_id)?,
+        config(settings.clone()),
+    )
+    .await?;
+    let (receiver, receiver_events) =
+        start_call(b_id.clone(), friends("보내는쪽", &a_id)?, config(settings)).await?;
+    println!("영상 인코더: {:?}", sender.video_encoders());
+
+    let mut sender_events = sender_events;
+    let (received_tx, mut received_rx) = tokio::sync::watch::channel(0u64);
+    wait_connected(&mut sender_events).await?;
+    let receiver_task = tokio::spawn(receive(receiver_events, received_tx));
+
+    tokio::task::block_in_place(|| sender.start_share(capture.clone()))
+        .context("화면 공유를 시작하지 못했어요")?;
+    let sender_log = tokio::spawn(async move {
+        while let Some(ev) = sender_events.recv().await {
+            match ev {
+                CallEvent::ShareStarted { width, height } => {
+                    println!("공유 시작: {width}x{height}")
+                }
+                CallEvent::ShareResized { width, height } => {
+                    println!("크기 바뀜: {width}x{height}")
+                }
+                CallEvent::ShareStopped { reason: Some(r) } => println!("공유 멈춤: {r}"),
+                _ => {}
+            }
+        }
+    });
+
+    let mut probe = ProcessProbe::new();
+    let started = Instant::now();
+    let mut measuring_since: Option<(Instant, u64)> = None;
+    let mut cpu = Vec::new();
+    let mut mem = 0f32;
+    let mut sends: Vec<CallStats> = Vec::new();
+    let mut limited = Vec::new();
+    let mut last_recv = CallStats::default();
+    let total = Duration::from_secs(args.seconds);
+    while started.elapsed() < total {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let s = sender.stats().await.unwrap_or_default();
+        let r = receiver.stats().await.unwrap_or_default();
+        let sample = probe.sample();
+        if started.elapsed() < WARMUP {
+            continue;
+        }
+        if measuring_since.is_none() {
+            measuring_since = Some((Instant::now(), *received_rx.borrow_and_update()));
+            continue;
+        }
+        if let Some((c, m)) = sample {
+            cpu.push(c);
+            mem = mem.max(m);
+        }
+        if let Some(line) = s.send_line() {
+            println!("[보내기] {line}");
+        }
+        if let Some(line) = r.recv_line() {
+            println!("[받기]   {line}");
+        }
+        if let Some(v) = &s.video_send {
+            if !v.limited_by.is_empty() && !limited.contains(&v.limited_by) {
+                limited.push(v.limited_by.clone());
+            }
+        }
+        sends.push(s);
+        last_recv = r;
+    }
+    let (since, frames_at_start) = measuring_since.ok_or_else(|| anyhow!("잰 값이 없어요"))?;
+    let measured = since.elapsed().as_secs_f64();
+    let received_frames = *received_rx.borrow() - frames_at_start;
+    sender.stop_share();
+
+    let sends: Vec<_> = sends.iter().filter_map(|s| s.video_send.clone()).collect();
+    if sends.is_empty() {
+        bail!("보내는 통계가 없어요 (화면이 찍히지 않았을 수 있어요)");
+    }
+    let avg = |f: &dyn Fn(&jojal_core::quality::VideoSendStats) -> f64| {
+        sends.iter().map(f).sum::<f64>() / sends.len() as f64
+    };
+    let last = sends.last().cloned().unwrap_or_default();
+    let recv = last_recv.video_recv.unwrap_or_default();
+    let report = Report {
+        source: capture.target.label(),
+        seconds: measured,
+        width: last.width,
+        height: last.height,
+        send_fps: avg(&|s| s.fps),
+        send_mbps: avg(&|s| s.bitrate_bps) / 1e6,
+        max_mbps: args.quality.max_kbps as f64 / 1000.0,
+        codec: last.codec.clone(),
+        encoder: last.encoder.clone(),
+        hardware_encoder: last.hardware,
+        decoder: recv.decoder,
+        received_fps: received_frames as f64 / measured,
+        limited_by: limited,
+        cpu_percent: if cpu.is_empty() {
+            f32::NAN
+        } else {
+            cpu.iter().sum::<f32>() / cpu.len() as f32
+        },
+        memory_mb: mem,
+    };
+    println!();
+    println!("== 결과 ({:.0}초) ==", report.seconds);
+    println!("크기: {}x{}", report.width, report.height);
+    println!(
+        "보낸 fps: {:.1}, 받아서 푼 fps: {:.1}",
+        report.send_fps, report.received_fps
+    );
+    println!(
+        "평균 비트레이트: {:.2}Mbps (상한 {:.1}Mbps)",
+        report.send_mbps, report.max_mbps
+    );
+    println!(
+        "코덱: {}, 인코더: {}{}, 디코더: {}",
+        report.codec,
+        report.encoder,
+        if report.hardware_encoder {
+            " (하드웨어)"
+        } else {
+            " (소프트웨어)"
+        },
+        report.decoder
+    );
+    if !report.limited_by.is_empty() {
+        println!("화질을 낮춘 까닭: {}", report.limited_by.join(", "));
+    }
+    println!(
+        "CPU: {:.0}% (보내기+받기 합, 코어 하나 = 100%), 메모리 최대 {:.0}MB",
+        report.cpu_percent, report.memory_mb
+    );
+    if let Some(path) = &args.report {
+        std::fs::write(path, serde_json::to_string_pretty(&report)?)
+            .with_context(|| format!("{} 저장 실패", path.display()))?;
+        println!("결과 파일: {}", path.display());
+    }
+
+    sender_log.abort();
+    receiver_task.abort();
+    close(sender).await;
+    close(receiver).await;
+    Ok(())
+}
+
+async fn close(handle: CallHandle) {
+    let _ = tokio::time::timeout(Duration::from_secs(3), handle.hang_up()).await;
+}
+
+async fn wait_connected(events: &mut UnboundedReceiver<CallEvent>) -> Result<()> {
+    let wait = async {
+        while let Some(ev) = events.recv().await {
+            match ev {
+                CallEvent::Connected { elapsed, .. } => {
+                    println!("연결됨 ({}ms)", elapsed.as_millis());
+                    return Ok(());
+                }
+                CallEvent::Stopped { reason } => bail!("통화가 멈춤: {reason}"),
+                _ => {}
+            }
+        }
+        bail!("통화가 끝남")
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .map_err(|_| anyhow!("20초 안에 연결되지 않았어요"))?
+}
+
+/// 받는 쪽: 화면 프레임을 받아 세기만 한다.
+async fn receive(mut events: UnboundedReceiver<CallEvent>, count: tokio::sync::watch::Sender<u64>) {
+    while let Some(ev) = events.recv().await {
+        if let CallEvent::RemoteVideo(mut video) = ev {
+            let count = count.clone();
+            tokio::spawn(async move {
+                while video.next_frame().await.is_some() {
+                    count.send_modify(|n| *n += 1);
+                }
+            });
+        }
+    }
+}

@@ -13,10 +13,14 @@ path = "src/main.rs"
 
 [dependencies]
 jojal-core = { path = "../core" }
+# share-bench가 이 프로세스 안에 시그널링 서버를 띄울 때 쓴다 (작은 크레이트, libwebrtc 없음).
+jojal-signaling = { path = "../signaling" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # 이 프로세스의 CPU 사용률과 메모리만 읽는다 (캡처·화면 공유 측정용).
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal", "sync", "time"] }

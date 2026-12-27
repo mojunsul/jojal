@@ -104,8 +104,10 @@ jobs:
         run: cargo clippy --workspace $SKIP_APP --all-targets -- -D warnings
       # 따로 cargo build를 돌리지 않는다. clippy가 모든 대상을 검사하고, cargo test가 시험과 실행 파일을 빌드한다.
       - name: 테스트 (두 피어가 로컬 시그널링 서버를 거쳐 통화하는 테스트 포함)
+        # 통화 시험은 한 프로세스에서 libwebrtc 연결을 여럿 띄운다. 느린 CI 기기(특히 Mac)에서
+        # 여러 시험이 한꺼번에 돌면 CPU가 모자라 영상이 멎으므로 하나씩 돌린다.
         shell: bash
-        run: cargo test --workspace $SKIP_APP
+        run: cargo test --workspace $SKIP_APP -- --test-threads=1
       - name: 실제 화면 캡처 시험 (Linux, 가상 화면 Xvfb)
         if: runner.os == 'Linux'
         env:
@@ -164,12 +166,26 @@ jobs:
           out=$( { run $cli sources; run $cli capture-test --share-source screen --seconds 3; } 2>&1 ) || true
           echo "$out"
           { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      # M3: 컴퓨터 한 대 안에서 화면 공유 전체 길(시험 영상 → 압축 → 전송 → 풀기)을 잰다.
+      # 어떤 인코더(하드웨어 여부)를 쓰는지, 비트레이트 상한을 지키는지 본다. 숫자는 참고용.
+      - name: 화면 공유 1080p 측정 (참고용)
+        if: env.HEAVY == 'true'
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          cli=target/release/jojal
+          out=$( { $cli codecs; $cli share-bench --share-source test --seconds 15 --report "share-${RUNNER_OS}.json"; } 2>&1 | grep -v '^\[OpenH264\]' ) || true
+          echo "$out"
+          { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: 측정 결과 올리기
         if: always() && env.HEAVY == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: bench-${{ runner.os }}
-          path: bench-*.json
+          path: |
+            bench-*.json
+            share-*.json
           if-no-files-found: ignore
 
   audit:
