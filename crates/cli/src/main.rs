@@ -28,6 +28,7 @@ use jojal_core::Revocation;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod bench;
+mod group_bench;
 mod probe;
 mod share;
 
@@ -86,6 +87,9 @@ enum Command {
 
     /// 컴퓨터 한 대에서 화면 공유 전체(캡처, 압축, 전송, 풀기)를 돌려 비트레이트와 CPU를 잰다
     ShareBench(bench::ShareBenchArgs),
+
+    /// 컴퓨터 한 대에서 그룹 통화(여러 명 음성 + 한 명 화면 공유)를 오래 돌려 업로드, 끊김, CPU, 메모리를 본다
+    GroupBench(group_bench::GroupBenchArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -207,6 +211,7 @@ async fn run(cli: Cli) -> Result<()> {
         // 캡처는 자기 스레드에서 돌고, 여기서는 1초마다 숫자만 읽으므로 막아도 괜찮다.
         Command::CaptureTest(args) => tokio::task::block_in_place(|| share::capture_test(args)),
         Command::ShareBench(args) => bench::share_bench(args).await,
+        Command::GroupBench(args) => group_bench::group_bench(args).await,
     }
 }
 
