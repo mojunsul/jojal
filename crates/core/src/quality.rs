@@ -80,6 +80,9 @@ pub struct ShareSettings {
     pub max_bitrate_bps: u64,
     /// 연결 직후 대역폭 추정을 시작할 값 (bps). 너무 낮으면 처음 몇 초가 흐리다.
     pub start_bitrate_bps: u64,
+    /// 내 업로드 속도 (bps)를 직접 정함. 비워 두면 통화 중에 잰 값을 쓴다.
+    /// 화면 공유 포워딩(M5)에서 누가 대신 보낼지 정할 때 쓴다.
+    pub upload_bps: Option<u64>,
 }
 
 /// 화면 공유 기본 최대 비트레이트.
@@ -92,6 +95,7 @@ impl Default for ShareSettings {
             quality: ShareQuality::Balanced,
             max_bitrate_bps: DEFAULT_MAX_BITRATE_BPS,
             start_bitrate_bps: 1_000_000,
+            upload_bps: None,
         }
     }
 }
@@ -390,6 +394,32 @@ pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallS
         });
     }
     out
+}
+
+/// 업로드 재기용: 지금 쓰는 연결의 혼잡 제어 추정값과 실제로 보낸 양, TURN 여부.
+/// 연결이 아직 정해지지 않았으면 `None`.
+pub(crate) fn link_sample(
+    stats: &[RtcStats],
+    history: &mut Option<(i64, u64)>,
+) -> Option<crate::relay::LinkSample> {
+    let pair = stats.iter().find_map(|s| match s {
+        RtcStats::CandidatePair(c) if c.candidate_pair.nominated => Some(c),
+        _ => None,
+    })?;
+    let p = &pair.candidate_pair;
+    let relayed = stats.iter().any(|s| match s {
+        RtcStats::LocalCandidate(c) if c.rtc.id == p.local_candidate_id => c
+            .local_candidate
+            .candidate_type
+            .map(|t| format!("{t:?}").eq_ignore_ascii_case("relay"))
+            .unwrap_or(false),
+        _ => false,
+    });
+    Some(crate::relay::LinkSample {
+        available_bps: p.available_outgoing_bitrate.max(0.0),
+        sent_bps: rate(history, pair.rtc.timestamp, p.bytes_sent),
+        relayed,
+    })
 }
 
 #[cfg(test)]

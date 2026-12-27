@@ -18,6 +18,7 @@ pub mod capture;
 pub mod media_key;
 pub mod profile;
 pub mod quality;
+pub mod relay;
 pub mod share;
 pub mod signaling;
 pub mod video;
