@@ -13,6 +13,8 @@ A=20260101-aaaaaaa B=20260102-bbbbbbb C=20260103-ccccccc
 
 step() { echo "::group::$*"; }
 ok() { echo "::endgroup::"; echo "통과: $*"; }
+# grep -q는 찾자마자 끝나서, 아직 쓰는 중인 앞 명령을 죽인다(pipefail이면 실패로 보인다). 그래서 다 받은 뒤에 찾는다.
+has() { grep -q -- "$1" <<<"$2"; }
 fail() { echo "::endgroup::"; echo "::error::실패: $*"; sudo journalctl -u jojal-signaling -n 40 --no-pager || true; exit 1; }
 publish() { rm -f "$www"/*; "$here/package.sh" "$1" "$2" "$www"; }
 server() { sudo --preserve-env=JOJAL_RELEASE_URL jojal-server "$@"; }
@@ -39,7 +41,7 @@ systemd-analyze security jojal-signaling --no-pager | tail -n 1
 ok "처음 설치"
 
 step "같은 네트워크에서 저절로 찾기 (UDP)"
-if "$bin" --help | grep -q -- --no-discovery; then
+if has --no-discovery "$("$bin" --help)"; then
   python3 -I - "$sport" <<'PY' || fail "systemd 제한 안에서 UDP 답이 오지 않음"
 import json, socket, subprocess, sys
 port = int(sys.argv[1])
@@ -74,20 +76,21 @@ ok "자동 재시작"
 step "정상 종료"
 sudo systemctl stop jojal-signaling
 [ "$(systemctl show -P Result jojal-signaling)" = success ] || fail "종료 결과"
-sudo journalctl -u jojal-signaling -n 5 --no-pager -o cat | grep -q '종료' || fail "종료 로그가 없음"
+sudo journalctl --sync
+has '종료' "$(sudo journalctl -u jojal-signaling -n 5 --no-pager -o cat)" || fail "종료 로그가 없음"
 sudo systemctl start jojal-signaling
 ok "정상 종료"
 
 step "업데이트해도 데이터와 설정이 남음"
 echo keep | sudo -u jojal tee /var/lib/jojal/test-data >/dev/null
 echo '# keep' | sudo tee -a /etc/jojal/signaling.env >/dev/null
-server update | grep -q "이미 최신" || fail "같은 판이면 그대로여야 함"
+has "이미 최신" "$(server update)" || fail "같은 판이면 그대로여야 함"
 publish "$bin" "$B"
 server update || fail "업데이트"
 expect_version "$B"
 [ "$(sudo cat /var/lib/jojal/test-data)" = keep ] || fail "데이터가 없어짐"
 grep -q '^# keep' /etc/jojal/signaling.env || fail "설정이 바뀜"
-sudo ls /var/backups/jojal | grep -q "before-$B" || fail "데이터 백업이 없음"
+has "before-$B" "$(sudo ls /var/backups/jojal)" || fail "데이터 백업이 없음"
 ok "업데이트"
 
 step "체크섬이 다르면 설치하지 않음"
