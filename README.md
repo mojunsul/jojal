@@ -67,13 +67,13 @@ Windows는 `cargo build --release -p jojal-app` 뒤에 `target\release\jojal-app
 ## 저장소 구조
 
 ```
+packaging/                 더블클릭으로 여는 앱(Jojal.app, Jojal.exe) 묶기와 아이콘
 crates/
   protocol/    jojal-protocol: 신원 키(ed25519)와 시그널링 메시지 형식. 서버와 클라이언트가 함께 씀
   core/        jojal-core: 통화 엔진(libwebrtc), 시그널링 클라이언트, 신원·친구 목록 저장
   cli/         jojal-cli: 터미널에서 1:1 음성 통화와 화면 공유, 캡처·화면 공유 측정 (실행 파일 이름 `jojal`)
   app/         jojal-app: Slint 데스크톱 앱. 통화 화면, 화면 공유, 1080p 영상 표시 측정
   signaling/   jojal-signaling: 서버 PC에서 돌릴 시그널링 서버 (libwebrtc 없이 가볍게 빌드됨)
-packaging/                 더블클릭으로 여는 앱(Jojal.app, Jojal.exe) 묶기와 아이콘
 spikes/libwebrtc-p2p/      1단계 첫 확인: LiveKit 서버 없이 libwebrtc P2P가 되는지 본 실험
 .github/workflows/ci.yml   macOS, Windows, Linux 빌드·테스트와 의존성 취약점 검사
 ```
