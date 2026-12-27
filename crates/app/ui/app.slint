@@ -58,6 +58,10 @@ component PeerTile inherits Rectangle {
     in property <bool> connected;
     in property <bool> sharing;
     in property <bool> secure;
+    // 내가 방장이면 내보내기 단추를 보여 준다
+    in property <bool> can-kick;
+    callback kick();
+    callback block();
     background: Palette.panel;
     border-radius: 12px;
 
@@ -96,6 +100,18 @@ component PeerTile inherits Rectangle {
             color: Palette.muted-text;
             horizontal-alignment: center;
             font-size: 12px;
+        }
+        HorizontalLayout {
+            alignment: center;
+            spacing: 8px;
+            if root.can-kick: Button {
+                text: "내보내기";
+                clicked => { root.kick(); }
+            }
+            Button {
+                text: "차단";
+                clicked => { root.block(); }
+            }
         }
     }
 }
@@ -205,6 +221,11 @@ export component AppWindow inherits Window {
     callback set-video(bool);
     callback toggle-share();
     callback refresh-share-sources();
+    // 친구 칸의 단추 (이름으로)
+    callback kick-peer(string);
+    callback block-peer(string);
+    // 내가 방장인지 (방에 가장 먼저 들어온 사람)
+    in property <bool> is-host;
 
     about-popup := PopupWindow {
         x: (root.width - 420px) / 2;
@@ -448,6 +469,9 @@ export component AppWindow inherits Window {
                         connected: p.connected;
                         sharing: p.sharing;
                         secure: p.secure;
+                        can-kick: root.is-host;
+                        kick => { root.kick-peer(p.name); }
+                        block => { root.block-peer(p.name); }
                     }
                 }
                 if root.video-on && !root.remote-sharing: Image {

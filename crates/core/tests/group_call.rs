@@ -47,6 +47,7 @@ fn config(url: &str, room: &str) -> CallConfig {
 }
 
 struct Member {
+    key: jojal_core::PublicKey,
     name: String,
     handle: CallHandle,
     events: UnboundedReceiver<CallEvent>,
@@ -137,6 +138,7 @@ async fn group(room: &str, n: usize, friends: impl Fn(usize, usize) -> bool) -> 
             .await
             .expect("통화 시작");
         members.push(Member {
+            key: ids[i].public_key(),
             name: NAMES[i].to_owned(),
             handle,
             events,
@@ -442,6 +444,168 @@ async fn media_is_encrypted_and_survives_rekey() {
     for p in pumps {
         p.abort();
     }
+    for member in m {
+        member.handle.hang_up().await;
+    }
+}
+
+/// 방장은 가장 먼저 들어온 사람이고, 방장만 내보낼 수 있다. 방장이 나가면 다음 사람이 방장.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_kicks_and_host_passes_on() {
+    let n = 4;
+    let mut m = group("host-room", n, |_, _| true).await;
+    for member in m.iter_mut() {
+        member.wait_connected(n - 1, 30).await;
+    }
+    // 가가 가장 먼저 들어왔으므로 모두에게 가가 방장이다.
+    if !m[0]
+        .log
+        .iter()
+        .any(|l| l.contains("Host") && l.contains("me: true"))
+    {
+        m[0].wait("방장 알림", 5, |e| {
+            matches!(e, CallEvent::Host { me: true, .. })
+        })
+        .await;
+    }
+    for member in m.iter_mut().skip(1) {
+        let seen = member
+            .log
+            .iter()
+            .any(|l| l.contains("Host") && l.contains("\"가\""));
+        if !seen {
+            member
+                .wait(
+                    "방장 알림",
+                    5,
+                    |e| matches!(e, CallEvent::Host { name, me: false } if name == "가"),
+                )
+                .await;
+        }
+    }
+
+    // 방장이 아닌 나는 내보낼 수 없다.
+    let da = m[2].key;
+    m[1].handle.kick(da).unwrap();
+    m[1].wait(
+        "방장 아님 경고",
+        5,
+        |e| matches!(e, CallEvent::Warning(w) if w.contains("방장만")),
+    )
+    .await;
+
+    // 방장 가가 라를 내보낸다. 라는 통화가 끝나고, 나와 다는 라와 끊는다.
+    let ra = m[3].key;
+    m[0].handle.kick(ra).unwrap();
+    m[3].wait(
+        "내보내짐",
+        10,
+        |e| matches!(e, CallEvent::Stopped { reason } if reason.contains("내보냈어요")),
+    )
+    .await;
+    for member in m.iter_mut().take(3) {
+        member
+            .wait(
+                "라 내보냄",
+                10,
+                |e| matches!(e, CallEvent::PeerKicked { name, .. } if name == "라"),
+            )
+            .await;
+    }
+    let kicked = m.remove(3);
+    drop(kicked);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for member in m.iter_mut() {
+        member.connected.remove("라");
+        assert_eq!(
+            member.connected.len(),
+            2,
+            "{}: {:?}",
+            member.name,
+            member.connected
+        );
+    }
+
+    // 방장 가가 나가면 다음으로 들어온 나가 방장이 된다.
+    let leaving = m.remove(0);
+    leaving.handle.hang_up().await;
+    m[0].wait("새 방장", 10, |e| {
+        matches!(e, CallEvent::Host { me: true, .. })
+    })
+    .await;
+    m[1].wait(
+        "새 방장 알림",
+        10,
+        |e| matches!(e, CallEvent::Host { name, me: false } if name == "나"),
+    )
+    .await;
+    for member in m {
+        member.handle.hang_up().await;
+    }
+}
+
+/// 차단하면 그 친구와 끊고, 그 친구가 다시 제안해도 잇지 않는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn block_cuts_and_keeps_out() {
+    let n = 3;
+    let mut m = group("block-room", n, |_, _| true).await;
+    for member in m.iter_mut() {
+        member.wait_connected(n - 1, 30).await;
+    }
+    let da = m[2].key;
+    m[1].handle.block(da).unwrap();
+    m[1].wait(
+        "차단",
+        5,
+        |e| matches!(e, CallEvent::PeerBlocked { name } if name == "다"),
+    )
+    .await;
+    // 다가 다시 이으려 해도(끊김 감지 후 재시도) 나는 받지 않는다. 가와는 그대로.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let stats = m[1].handle.stats().await.unwrap();
+    let names: Vec<&str> = stats.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["가"], "나에게 남은 연결: {names:?}");
+    let stats = m[0].handle.stats().await.unwrap();
+    assert_eq!(stats.len(), 2, "가는 둘 다와 이어져 있음");
+    for member in m {
+        member.handle.hang_up().await;
+    }
+}
+
+/// 채팅을 너무 빨리 보내면 받는 쪽이 일부를 버리고 경고한다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chat_flood_is_limited() {
+    let mut m = group("flood-room", 2, |_, _| true).await;
+    for member in m.iter_mut() {
+        member.wait_connected(1, 30).await;
+        while member.chat_ready.is_empty() {
+            member
+                .wait("채팅 준비", 10, |e| {
+                    matches!(e, CallEvent::ChatReady { .. })
+                })
+                .await;
+        }
+    }
+    for i in 0..300 {
+        m[0].handle.send_text(format!("도배 {i}")).unwrap();
+    }
+    m[1].wait(
+        "도배 경고",
+        10,
+        |e| matches!(e, CallEvent::Warning(w) if w.contains("너무 많이")),
+    )
+    .await;
+    // 남은 이벤트를 비우며 받은 채팅 수를 센다.
+    let _ = timeout(Duration::from_secs(2), async {
+        while let Some(ev) = m[1].events.recv().await {
+            m[1].log.push(format!("{ev:?}"));
+        }
+    })
+    .await;
+    let got = m[1].log.iter().filter(|l| l.contains("Chat {")).count();
+    println!("300개 중 받은 채팅 {got}개");
+    assert!(got < 120, "속도 제한이 걸려야 함 ({got}개)");
+    assert!(got >= 30, "처음 몰린 메시지는 받아야 함 ({got}개)");
     for member in m {
         member.handle.hang_up().await;
     }

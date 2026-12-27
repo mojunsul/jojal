@@ -45,6 +45,16 @@ pub fn wire(
     let handle = rt.clone();
     window.on_refresh_share_sources(move || refresh(weak.clone(), &handle));
 
+    // 무대의 친구 칸 단추도 여기서 잇는다 (화면 공유와 같은 무대에 있다).
+    let tx = commands.clone();
+    window.on_kick_peer(move |name| {
+        let _ = tx.send(UiCommand::Kick(name.to_string()));
+    });
+    let tx = commands.clone();
+    window.on_block_peer(move |name| {
+        let _ = tx.send(UiCommand::Block(name.to_string()));
+    });
+
     let weak = window.as_weak();
     let tx = commands.clone();
     window.on_toggle_share(move || {

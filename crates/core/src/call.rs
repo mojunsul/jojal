@@ -152,9 +152,15 @@ pub enum CallEvent {
     PeerLeft { name: String },
     /// 연결이 끊김 (다시 시도함)
     ConnectionLost { name: String, reason: String },
+    /// 방장이 정해지거나 바뀜. 방장은 방에 가장 먼저 들어온 사람이고 친구를 내보낼 수 있다.
+    Host { name: String, me: bool },
+    /// 방장이 친구를 내보냄 (그 친구와 연결을 끊고 이번 통화에서는 다시 잇지 않음)
+    PeerKicked { name: String, by: String },
+    /// 친구를 차단함 (연결을 끊고 다시 잇지 않음)
+    PeerBlocked { name: String },
     /// 참고할 만한 문제
     Warning(String),
-    /// 시그널링 서버 연결이 끊겨 통화 엔진이 멈춤
+    /// 통화 엔진이 멈춤 (시그널링 서버 연결이 끊기거나 방장이 나를 내보냄)
     Stopped { reason: String },
 }
 
@@ -221,6 +227,10 @@ enum Command {
     Stats(oneshot::Sender<Vec<PeerStats>>),
     /// 캡처 스레드가 알린 일
     Capture(CaptureEvent),
+    /// 방장이 친구를 내보냄
+    Kick(PublicKey),
+    /// 친구를 차단함
+    Block(PublicKey),
     HangUp,
 }
 
@@ -238,6 +248,22 @@ impl CallHandle {
     pub fn set_muted(&self, muted: bool) -> Result<()> {
         self.commands
             .send(Command::SetMuted(muted))
+            .map_err(|_| anyhow!("통화가 이미 끝남"))
+    }
+
+    /// 친구를 방에서 내보낸다. 내가 방장일 때만 된다 (아니면 [`CallEvent::Warning`]).
+    /// 모두가 그 친구와 연결을 끊고, 이번 통화에서는 다시 잇지 않는다.
+    pub fn kick(&self, key: PublicKey) -> Result<()> {
+        self.commands
+            .send(Command::Kick(key))
+            .map_err(|_| anyhow!("통화가 이미 끝남"))
+    }
+
+    /// 친구를 차단한다: 연결을 끊고 이번 통화에서 다시 잇지 않는다.
+    /// 다음 통화에도 차단하려면 [`crate::profile::Friends::block`]으로 저장한다.
+    pub fn block(&self, key: PublicKey) -> Result<()> {
+        self.commands
+            .send(Command::Block(key))
             .map_err(|_| anyhow!("통화가 이미 끝남"))
     }
 
@@ -480,6 +506,10 @@ pub async fn start_call(
         signaling: joined.client,
         friends,
         present: HashSet::new(),
+        order: Vec::new(),
+        announced_host: None,
+        banned: HashSet::new(),
+        quit: None,
         sessions: HashMap::new(),
         pending: HashMap::new(),
         generation: 0,
@@ -569,6 +599,8 @@ struct Session {
     sender_cryptors: Vec<FrameCryptor>,
     /// 상대 트랙의 풀기 (살려 두기만 한다)
     receiver_cryptors: Vec<FrameCryptor>,
+    /// 상대가 보내는 채팅·제어 메시지 속도 제한
+    inbox: Inbox,
 }
 
 struct Engine {
@@ -584,6 +616,14 @@ struct Engine {
     friends: Friends,
     /// 지금 방에 있는 피어들
     present: HashSet<PublicKey>,
+    /// 방에 들어온 순서 (나 포함). 맨 앞이 방장.
+    order: Vec<PublicKey>,
+    /// 마지막으로 알린 방장
+    announced_host: Option<PublicKey>,
+    /// 이번 통화에서 다시 잇지 않을 키 (내보냈거나 차단함)
+    banned: HashSet<PublicKey>,
+    /// 엔진을 멈출 이유 (방장이 나를 내보냄)
+    quit: Option<String>,
     /// 친구별 연결 (최대 7개)
     sessions: HashMap<PublicKey, Session>,
     /// 원격 SDP보다 먼저 온 ICE 후보 (친구별)
@@ -618,6 +658,10 @@ impl Engine {
         self.emit(CallEvent::Joined {
             others_in_room: peers.len(),
         });
+        // 서버는 먼저 들어온 사람부터 알려 준다. 나는 맨 뒤.
+        self.order = peers.clone();
+        self.order.push(self.me);
+        self.announce_host();
         for peer in peers {
             self.on_peer_present(peer).await;
         }
@@ -626,6 +670,11 @@ impl Engine {
         }
 
         loop {
+            if let Some(reason) = self.quit.take() {
+                self.teardown_all();
+                self.emit(CallEvent::Stopped { reason });
+                break;
+            }
             self.process_keys();
             let next_timeout = self
                 .sessions
@@ -677,6 +726,8 @@ impl Engine {
                             let _ = reply.send(stats);
                         }
                         Some(Command::Capture(ev)) => self.on_capture_event(ev),
+                        Some(Command::Kick(peer)) => self.kick(peer).await,
+                        Some(Command::Block(peer)) => self.block(peer),
                         Some(Command::HangUp) | None => {
                             let peers: Vec<PublicKey> = self.sessions.keys().copied().collect();
                             for peer in &peers {
@@ -752,6 +803,10 @@ impl Engine {
             return;
         }
         self.present.insert(peer);
+        if self.banned.contains(&peer) || self.friends.is_blocked(&peer) {
+            log::debug!("내보냈거나 차단한 {} 는 잇지 않음", peer.short());
+            return;
+        }
         if !self.friends.contains(&peer) {
             self.emit(CallEvent::StrangerIgnored { key: peer });
             return;
@@ -774,6 +829,121 @@ impl Engine {
             self.connect_to(peer).await;
         }
         // 아니면 상대의 제안을 기다린다.
+    }
+
+    /// 지금 방장 (방에 가장 먼저 들어온 사람).
+    fn host(&self) -> Option<PublicKey> {
+        self.order.first().copied()
+    }
+
+    /// 방장이 바뀌었으면 알린다.
+    fn announce_host(&mut self) {
+        let host = self.host();
+        if host == self.announced_host {
+            return;
+        }
+        self.announced_host = host;
+        if let Some(h) = host {
+            let me = h == self.me;
+            self.emit(CallEvent::Host {
+                name: if me { "나".to_owned() } else { self.name(&h) },
+                me,
+            });
+        }
+    }
+
+    /// 내가 방장이면 친구를 내보낸다.
+    async fn kick(&mut self, peer: PublicKey) {
+        if self.host() != Some(self.me) {
+            let host = self.host().map(|h| self.name(&h)).unwrap_or_default();
+            self.emit(CallEvent::Warning(format!(
+                "방장만 내보낼 수 있어요 (지금 방장: {host})"
+            )));
+            return;
+        }
+        if peer == self.me {
+            return;
+        }
+        let msg = ControlMessage::Kick {
+            key: peer.to_string(),
+        };
+        let others: Vec<PublicKey> = self.sessions.keys().copied().collect();
+        for p in &others {
+            self.send_control(p, &msg);
+        }
+        // 내보내는 친구에게도 알림이 나갈 시간을 잠깐 준다.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.remove_banned(peer);
+        self.emit(CallEvent::PeerKicked {
+            name: self.name(&peer),
+            by: "나".to_owned(),
+        });
+    }
+
+    /// 친구를 차단한다 (이번 통화).
+    fn block(&mut self, peer: PublicKey) {
+        if peer == self.me {
+            return;
+        }
+        self.remove_banned(peer);
+        self.emit(CallEvent::PeerBlocked {
+            name: self.name(&peer),
+        });
+    }
+
+    /// 다시 잇지 않을 키로 정하고 연결을 끊는다.
+    fn remove_banned(&mut self, peer: PublicKey) {
+        self.banned.insert(peer);
+        self.retry.remove(&peer);
+        self.pending.remove(&peer);
+        if self.sessions.contains_key(&peer) {
+            self.teardown(&peer);
+            self.maybe_waiting();
+        }
+    }
+
+    /// 친구가 보낸 내보내기. 방장이 보낸 것만 따른다.
+    fn on_kick(&mut self, from: PublicKey, key: &str) {
+        if self.host() != Some(from) {
+            log::warn!("방장이 아닌 {} 의 내보내기를 무시함", from.short());
+            return;
+        }
+        let by = self.name(&from);
+        if key == self.me.to_string() {
+            self.quit = Some(format!("방장({by} 님)이 나를 방에서 내보냈어요"));
+            return;
+        }
+        // 내보내진 사람이 먼저 끊겨 서버의 "나감" 알림이 먼저 왔을 수 있다.
+        // 그래도 내보냄을 알리고, 이번 통화에서는 다시 잇지 않는다.
+        let Ok(target) = key.parse::<PublicKey>() else {
+            log::warn!("내보내기 키 형식이 틀림");
+            return;
+        };
+        if target == self.me || self.banned.contains(&target) {
+            return;
+        }
+        self.remove_banned(target);
+        self.emit(CallEvent::PeerKicked {
+            name: self.name(&target),
+            by,
+        });
+    }
+
+    /// 친구가 보낸 채팅·제어 메시지를 받아도 되는지 (너무 잦으면 버린다).
+    fn allow_message(&mut self, peer: &PublicKey) -> bool {
+        let Some(s) = self.sessions.get_mut(peer) else {
+            return false;
+        };
+        if s.inbox.allow(Instant::now()) {
+            return true;
+        }
+        if s.inbox.dropped == Inbox::WARN_AFTER {
+            let name = self.name(peer);
+            self.emit(CallEvent::Warning(format!(
+                "{name} 님이 메시지를 너무 많이 보내 일부를 버리고 있어요"
+            )));
+        }
+        false
     }
 
     /// 새 키를 나눠 주고, 바꿀 때가 된 키로 바꾼다.
@@ -865,6 +1035,9 @@ impl Engine {
     }
 
     async fn connect_to(&mut self, peer: PublicKey) {
+        if self.banned.contains(&peer) {
+            return;
+        }
         if let Err(e) = self.start_offer(peer).await {
             self.teardown(&peer);
             self.emit(CallEvent::Warning(format!(
@@ -877,8 +1050,16 @@ impl Engine {
 
     async fn on_signaling(&mut self, ev: SignalingEvent) {
         match ev {
-            SignalingEvent::PeerJoined(peer) => self.on_peer_present(peer).await,
+            SignalingEvent::PeerJoined(peer) => {
+                if !self.order.contains(&peer) {
+                    self.order.push(peer);
+                }
+                self.announce_host();
+                self.on_peer_present(peer).await
+            }
             SignalingEvent::PeerLeft(peer) => {
+                self.order.retain(|p| *p != peer);
+                self.announce_host();
                 self.present.remove(&peer);
                 self.retry.remove(&peer);
                 self.pending.remove(&peer);
@@ -895,8 +1076,8 @@ impl Engine {
                 session,
                 body,
             } => {
-                if !self.friends.contains(&from) {
-                    log::warn!("친구가 아닌 {} 의 시그널을 무시함", from.short());
+                if !self.friends.contains(&from) || self.banned.contains(&from) {
+                    log::warn!("친구가 아니거나 내보낸 {} 의 시그널을 무시함", from.short());
                     return;
                 }
                 if let Err(e) = self.on_signal(from, session, body).await {
@@ -1271,6 +1452,7 @@ impl Engine {
                 connected: false,
                 sender_cryptors: Vec::new(),
                 receiver_cryptors: Vec::new(),
+                inbox: Inbox::new(),
             },
         );
         Ok(pc)
@@ -1372,6 +1554,8 @@ impl Engine {
             return;
         };
         let offerer = s.offerer;
+        let remote_video_sent = s.remote_video_sent;
+        let was_connected = s.connected;
         match ev {
             PcEvent::Candidate {
                 mid,
@@ -1401,7 +1585,6 @@ impl Engine {
                         });
                     }
                     PeerConnectionState::Failed => {
-                        let was_connected = s.connected;
                         self.teardown(&peer);
                         self.emit(CallEvent::ConnectionLost {
                             name: self.name(&peer),
@@ -1441,11 +1624,19 @@ impl Engine {
                     self.send_control(&peer, &ControlMessage::Share { sharing: true });
                 }
             }
+            PcEvent::ControlMessage(data) if !self.allow_message(&peer) => {
+                log::debug!(
+                    "{} 제어 메시지가 너무 잦아 버림 ({} 바이트)",
+                    peer.short(),
+                    data.len()
+                );
+            }
             PcEvent::ControlMessage(data) => match ControlMessage::decode(&data) {
                 Some(ControlMessage::Share { sharing }) => self.emit(CallEvent::RemoteShare {
                     name: self.name(&peer),
                     sharing,
                 }),
+                Some(ControlMessage::Kick { key }) => self.on_kick(peer, &key),
                 Some(ControlMessage::Key { index, key }) => {
                     if let Err(e) = self.keys.set_peer_key(&peer.to_string(), index, &key) {
                         log::warn!("{} 의 미디어 키를 버림: {e:#}", peer.short());
@@ -1456,6 +1647,13 @@ impl Engine {
             PcEvent::DataChannelOpen => self.emit(CallEvent::ChatReady {
                 name: self.name(&peer),
             }),
+            PcEvent::Message(data) if !self.allow_message(&peer) => {
+                log::debug!(
+                    "{} 채팅이 너무 잦아 버림 ({} 바이트)",
+                    peer.short(),
+                    data.len()
+                );
+            }
             PcEvent::Message(data) => {
                 if data.len() > MAX_CHAT_BYTES {
                     log::warn!("너무 긴 채팅 메시지를 버림 ({} 바이트)", data.len());
@@ -1482,7 +1680,7 @@ impl Engine {
                     // 장치 모드에서는 libwebrtc가 받은 소리를 섞어서 바로 스피커로 내보낸다.
                 }
                 MediaStreamTrack::Video(video) => {
-                    if !s.remote_video_sent {
+                    if !remote_video_sent {
                         if let Some(s) = self.sessions.get_mut(&peer) {
                             s.remote_video_sent = true;
                         }
@@ -1543,6 +1741,44 @@ impl Engine {
         let peers: Vec<PublicKey> = self.sessions.keys().copied().collect();
         for peer in peers {
             self.teardown(&peer);
+        }
+    }
+}
+
+/// 친구 한 명이 보내는 채팅·제어 메시지의 속도 제한 (토큰 통).
+#[derive(Debug)]
+struct Inbox {
+    tokens: f64,
+    last: Instant,
+    dropped: u64,
+}
+
+impl Inbox {
+    /// 초당 메시지 수
+    const RATE: f64 = 20.0;
+    /// 한 번에 몰려도 되는 수
+    const BURST: f64 = 40.0;
+    /// 이만큼 버리면 한 번 경고한다
+    const WARN_AFTER: u64 = 20;
+
+    fn new() -> Self {
+        Self {
+            tokens: Self::BURST,
+            last: Instant::now(),
+            dropped: 0,
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        let gained = now.saturating_duration_since(self.last).as_secs_f64() * Self::RATE;
+        self.tokens = (self.tokens + gained).min(Self::BURST);
+        self.last = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            self.dropped += 1;
+            false
         }
     }
 }
