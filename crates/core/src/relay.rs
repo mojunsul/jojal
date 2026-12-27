@@ -83,6 +83,8 @@ pub struct LinkSample {
     pub sent_bps: f64,
     /// 이 연결이 TURN 중계를 타는지
     pub relayed: bool,
+    /// 이 연결로 화면을 보내는데 대역폭이 모자라 화질을 낮추고 있는지
+    pub video_limited: bool,
 }
 
 /// 내 업로드를 잰다.
@@ -635,6 +637,7 @@ mod tests {
                 available_bps: 300_000.0,
                 sent_bps: 40_000.0,
                 relayed: false,
+                video_limited: false,
             }],
         );
         assert_eq!(m.current(t0).unwrap().basis, Rough);
@@ -644,11 +647,13 @@ mod tests {
                 available_bps: 6_000_000.0,
                 sent_bps: 2_500_000.0,
                 relayed: false,
+                video_limited: false,
             },
             LinkSample {
                 available_bps: 4_000_000.0,
                 sent_bps: 2_500_000.0,
                 relayed: true,
+                video_limited: false,
             },
         ];
         m.update(t0, &links);
@@ -662,6 +667,7 @@ mod tests {
                 available_bps: 500_000.0,
                 sent_bps: 40_000.0,
                 relayed: false,
+                video_limited: false,
             }],
         );
         let u = m.current(t1).unwrap();
@@ -686,6 +692,7 @@ mod tests {
                 available_bps: 1.0,
                 sent_bps: 0.0,
                 relayed: true,
+                video_limited: false,
             }],
         );
         assert!(m.current(Instant::now()).unwrap().relayed);

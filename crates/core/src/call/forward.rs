@@ -472,13 +472,22 @@ impl Engine {
     pub(super) fn stop_forwarding(&mut self) {
         let Some(f) = self.forward.take() else { return };
         f.keyframe_task.abort();
-        *self
+        let sink = self
             .forward_sink
             .active
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        for s in self.sessions.values_mut() {
-            Self::restore_screen_sender(s);
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        // 통화를 끝내는 중이면 연결을 곧 닫으니 되돌리지 않는다.
+        if !self.closing {
+            for s in self.sessions.values_mut() {
+                Self::restore_screen_sender(s);
+            }
+        }
+        // libwebrtc가 아직 프레임을 들고 있을 수 있어 트랙과 소스는 통화가 끝날 때 버린다.
+        self.retired.push(Box::new(f.track));
+        if let Some(sink) = sink {
+            self.retired.push(Box::new(sink.source));
         }
         log::info!("{} 화면 넘기기를 멈춤", f.sharer.short());
     }
@@ -525,7 +534,8 @@ impl Engine {
             self.keys
                 .receiver_cryptor(&self.factory, &sharer.to_string(), receiver.clone());
         if let Some(slot) = s.receiver_cryptors.get_mut(index) {
-            *slot = cryptor;
+            let old = std::mem::replace(slot, cryptor);
+            s.retired_cryptors.push(old);
         }
         s.receiving_via = Some(sharer);
         if let Some(MediaStreamTrack::Video(track)) = receiver.track() {
@@ -559,7 +569,8 @@ impl Engine {
                     .keys
                     .receiver_cryptor(&self.factory, &f.to_string(), receiver);
                 if let Some(slot) = s.receiver_cryptors.get_mut(index) {
-                    *slot = cryptor;
+                    let old = std::mem::replace(slot, cryptor);
+                    s.retired_cryptors.push(old);
                 }
             }
         }

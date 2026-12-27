@@ -398,9 +398,14 @@ pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallS
 
 /// 업로드 재기용: 지금 쓰는 연결의 혼잡 제어 추정값과 실제로 보낸 양, TURN 여부.
 /// 연결이 아직 정해지지 않았으면 `None`.
+///
+/// 화면을 보내는 중에 혼잡 제어가 인코더에 준 목표가 `cap_bps`의 70%보다 낮거나 libwebrtc가
+/// 대역폭 때문에 화질을 낮추고 있으면 `video_limited`. 공유를 막 시작하면 목표가 낮게 시작하므로
+/// 부르는 쪽이 몇 초 이어지는지 본다.
 pub(crate) fn link_sample(
     stats: &[RtcStats],
     history: &mut Option<(i64, u64)>,
+    cap_bps: f64,
 ) -> Option<crate::relay::LinkSample> {
     let pair = stats.iter().find_map(|s| match s {
         RtcStats::CandidatePair(c) if c.candidate_pair.nominated => Some(c),
@@ -415,10 +420,31 @@ pub(crate) fn link_sample(
             .unwrap_or(false),
         _ => false,
     });
+    // 화면이 바뀌지 않으면 인코더가 적게 내고 혼잡 제어 목표도 낮게 머무르므로, 목표가 낮은 것만으로는
+    // 모자란다고 보지 않는다. 목표가 낮으면서 찍은 프레임을 제대로 못 보낼 때만 모자란 것으로 본다.
+    let source_fps = stats
+        .iter()
+        .filter_map(|s| match s {
+            RtcStats::MediaSource(m) if m.source.kind == "video" => Some(m.video.frames_per_second),
+            _ => None,
+        })
+        .fold(0.0_f64, f64::max);
+    let video_limited = stats.iter().any(|s| match s {
+        RtcStats::OutboundRtp(o) if o.stream.kind == "video" && o.outbound.active => {
+            let out = &o.outbound;
+            out.quality_limitation_reason == QualityLimitationReason::Bandwidth
+                || (out.target_bitrate > 0.0
+                    && out.target_bitrate < cap_bps * 0.7
+                    && source_fps > 0.0
+                    && out.frames_per_second < source_fps * 0.7)
+        }
+        _ => false,
+    });
     Some(crate::relay::LinkSample {
         available_bps: p.available_outgoing_bitrate.max(0.0),
         sent_bps: rate(history, pair.rtc.timestamp, p.bytes_sent),
         relayed,
+        video_limited,
     })
 }
 
