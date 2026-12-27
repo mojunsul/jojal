@@ -125,7 +125,7 @@ pub struct CallConfig {
     pub server_url: String,
     /// 방 이름
     pub room: String,
-    /// STUN/TURN 서버 (같은 공유기 안이면 없어도 됨)
+    /// STUN/TURN 서버. 비워 두면 시그널링 서버가 알려 주는 것을 쓴다 (같은 공유기 안이면 없어도 됨)
     pub ice_servers: Vec<IceServerConfig>,
     /// 오디오 입출력 방식
     pub audio: AudioMode,
@@ -470,7 +470,7 @@ pub fn list_audio_devices() -> Result<AudioDevices> {
 pub async fn start_call(
     identity: Arc<Identity>,
     friends: Friends,
-    config: CallConfig,
+    mut config: CallConfig,
 ) -> Result<(CallHandle, mpsc::UnboundedReceiver<CallEvent>)> {
     if config.hide_ip && !has_turn_server(&config.ice_servers) {
         bail!("IP 숨기기는 TURN 서버가 있어야 해요 (예: --ice turn:서버PC주소:3478 --ice-username ... --ice-password ...)");
@@ -553,7 +553,13 @@ pub async fn start_call(
 
     let joined =
         match SignalingClient::connect(&config.server_url, &config.room, identity.clone()).await {
-            Ok(j) => j,
+            Ok(j) => {
+                // 직접 준 것이 없으면 시그널링 서버가 알려 준 것을 쓴다.
+                if config.ice_servers.is_empty() {
+                    config.ice_servers.clone_from(&j.ice);
+                }
+                j
+            }
             Err(e) => {
                 if let Some(t) = tone_task {
                     t.abort();

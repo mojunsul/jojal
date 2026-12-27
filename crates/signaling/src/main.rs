@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
-use jojal_signaling::{answer_discovery, serve, ServerConfig};
+use jojal_signaling::{answer_discovery, serve, IceConfig, ServerConfig};
 use tokio::net::{TcpListener, UdpSocket};
 
 /// Jojal 시그널링 서버. 같은 방의 피어끼리 연결 정보를 전달한다 (통화 음성은 거치지 않음).
@@ -36,6 +36,39 @@ struct Args {
         action = clap::ArgAction::SetTrue
     )]
     cloudflare_tunnel: bool,
+
+    /// 서로 다른 네트워크의 앱끼리 이을 때 쓰라고 알려 줄 STUN 주소 (쉼표로 여러 개)
+    #[arg(
+        long,
+        env = "JOJAL_ICE_STUN",
+        value_delimiter = ',',
+        value_name = "stun:주소:포트"
+    )]
+    stun: Vec<String>,
+
+    /// 직접 연결이 안 될 때 쓰라고 알려 줄 TURN 주소 (쉼표로 여러 개). 비밀 값이 있어야 한다
+    #[arg(
+        long,
+        env = "JOJAL_ICE_TURN",
+        value_delimiter = ',',
+        value_name = "turn:주소:포트"
+    )]
+    turn: Vec<String>,
+
+    /// coturn의 static-auth-secret과 같은 값. 다른 사용자에게 보이지 않게 환경 변수로 주는 것이 좋다
+    #[arg(
+        long,
+        env = "JOJAL_ICE_TURN_SECRET",
+        hide_env_values = true,
+        default_value = ""
+    )]
+    turn_secret: String,
+}
+
+/// 비어 있는 설정(`JOJAL_ICE_STUN=`)은 없는 것으로 본다.
+fn filled(list: &[String]) -> Vec<String> {
+    let items = list.iter().map(|s| s.trim()).filter(|s| !s.is_empty());
+    items.map(str::to_owned).collect()
 }
 
 impl Args {
@@ -44,6 +77,11 @@ impl Args {
             max_connections: self.max_connections,
             revoked_file: self.revoked.clone(),
             cloudflare_tunnel: self.cloudflare_tunnel,
+            ice: IceConfig {
+                stun: filled(&self.stun),
+                turn: filled(&self.turn),
+                turn_secret: self.turn_secret.clone(),
+            },
             ..ServerConfig::default()
         }
     }
@@ -120,6 +158,13 @@ mod tests {
             .config();
         assert_eq!(config.max_connections, 3);
         assert_eq!(config.revoked_file, Some("a".into()));
+        assert!(config.ice.stun.is_empty() && config.ice.turn.is_empty());
+        let ice = Args::try_parse_from(["x", "--stun", "stun:a:1, stun:b:2,", "--turn", ""])
+            .unwrap()
+            .config()
+            .ice;
+        assert_eq!(ice.stun, ["stun:a:1", "stun:b:2"]);
+        assert!(ice.turn.is_empty(), "빈 값은 없는 것이다");
         assert!(!config.cloudflare_tunnel, "터널 헤더는 켰을 때만 믿는다");
         let tunnel = Args::try_parse_from(["x", "--cloudflare-tunnel"]).unwrap();
         assert!(tunnel.config().cloudflare_tunnel);

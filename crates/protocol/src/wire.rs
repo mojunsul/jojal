@@ -59,7 +59,13 @@ pub enum ServerMessage {
     /// 접속 직후. 클라이언트는 이 nonce에 서명해 키를 가졌음을 보인다.
     Challenge { protocol: u32, nonce: String },
     /// 입장 성공. 방에 이미 있던 피어들 (먼저 들어온 사람부터).
-    Welcome { room: String, peers: Vec<PublicKey> },
+    Welcome {
+        room: String,
+        peers: Vec<PublicKey>,
+        /// 서로 다른 네트워크끼리 이을 때 쓸 STUN/TURN 서버. 없으면 보내지 않는다 (옛 앱은 무시한다).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ice: Vec<IceServer>,
+    },
     /// 새 피어가 들어옴
     PeerJoined { peer: PublicKey },
     /// 피어가 나감
@@ -78,6 +84,28 @@ pub enum ServerMessage {
     Revoked { key: PublicKey },
     /// 요청을 처리하지 못함
     Error { code: ErrorCode, message: String },
+}
+
+/// STUN/TURN 서버 하나 (WebRTC의 `RTCIceServer`와 같은 모양).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IceServer {
+    /// 예: `stun:stun.example.com:3478`, `turn:turn.example.com:3478`
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub credential: String,
+}
+
+/// 비밀번호는 로그에 남지 않게 가린다.
+impl std::fmt::Debug for IceServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IceServer")
+            .field("urls", &self.urls)
+            .field("username", &self.username)
+            .field("credential", &"(숨김)")
+            .finish()
+    }
 }
 
 /// 서버 오류 종류.
@@ -157,6 +185,46 @@ mod tests {
         };
         let text = serde_json::to_string(&err).unwrap();
         assert!(text.contains(r#""code":"room_full""#), "{text}");
+    }
+
+    #[test]
+    fn old_and_new_apps_understand_each_others_welcome() {
+        /// 이 기능이 없던 앱이 아는 모양
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Old {
+            Welcome { room: String, peers: Vec<PublicKey> },
+        }
+        let ice = vec![IceServer {
+            urls: vec!["stun:a:1".into()],
+            username: String::new(),
+            credential: String::new(),
+        }];
+        let welcome = |ice| ServerMessage::Welcome {
+            room: "방".into(),
+            peers: vec![],
+            ice,
+        };
+        let text = serde_json::to_string(&welcome(ice)).unwrap();
+        let old: Old = serde_json::from_str(&text).unwrap();
+        let (room, peers) = ("방".to_owned(), vec![]);
+        assert_eq!(old, Old::Welcome { room, peers });
+        // 알려 줄 것이 없으면 옛 서버와 똑같은 메시지다.
+        let text = r#"{"type":"welcome","room":"방","peers":[]}"#;
+        assert_eq!(serde_json::to_string(&welcome(vec![])).unwrap(), text);
+        let msg: ServerMessage = serde_json::from_str(text).unwrap();
+        assert_eq!(msg, welcome(vec![]));
+    }
+
+    #[test]
+    fn a_turn_password_is_not_printed() {
+        let server = IceServer {
+            urls: vec!["turn:a:1".into()],
+            username: "u".into(),
+            credential: "비밀번호".into(),
+        };
+        let printed = format!("{server:?}");
+        assert!(printed.contains("turn:a:1") && !printed.contains("비밀번호"));
     }
 
     #[test]
@@ -262,6 +330,11 @@ mod tests {
                 ServerMessage::Welcome {
                     room: "방".into(),
                     peers: vec![key],
+                    ice: vec![IceServer {
+                        urls: vec!["turn:a:1".into()],
+                        username: "u".into(),
+                        credential: "p".into(),
+                    }],
                 },
                 "welcome",
             ),

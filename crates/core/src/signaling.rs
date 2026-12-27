@@ -12,7 +12,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use jojal_protocol::envelope::ReplayGuard;
 use jojal_protocol::identity::random_bytes;
-use jojal_protocol::wire::{join_signing_bytes, ClientMessage, ErrorCode, ServerMessage};
+use jojal_protocol::wire::{
+    join_signing_bytes, ClientMessage, ErrorCode, IceServer, ServerMessage,
+};
 use jojal_protocol::{
     is_valid_room_name, Envelope, Identity, PublicKey, Revocation, SignalBody, SignedSignal,
     MAX_MESSAGE_BYTES, PROTOCOL_VERSION,
@@ -22,6 +24,8 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+use crate::call::IceServerConfig;
 
 /// 서버에서 온 일.
 #[derive(Debug, Clone)]
@@ -62,6 +66,8 @@ pub struct Joined {
     pub client: SignalingClient,
     /// 내가 들어가기 전부터 방에 있던 피어들
     pub peers: Vec<PublicKey>,
+    /// 서버가 알려 준 STUN/TURN 서버
+    pub ice: Vec<IceServerConfig>,
     /// 서버에서 오는 일
     pub events: mpsc::UnboundedReceiver<SignalingEvent>,
 }
@@ -139,8 +145,8 @@ impl SignalingClient {
             .context("입장 메시지 보내기 실패")?;
 
         // 2. welcome
-        let peers = match recv(&mut ws).await? {
-            ServerMessage::Welcome { peers, .. } => peers,
+        let (peers, ice) = match recv(&mut ws).await? {
+            ServerMessage::Welcome { peers, ice, .. } => (peers, usable_ice(ice)),
             ServerMessage::Error { code, message } => {
                 bail!("서버가 입장을 거절함 ({code:?}): {message}")
             }
@@ -231,6 +237,7 @@ impl SignalingClient {
                 }),
             },
             peers,
+            ice,
             events: ev_rx,
         })
     }
@@ -263,6 +270,36 @@ impl SignalingClient {
             .send(ClientMessage::Relay { to, envelope })
             .map_err(|_| anyhow!("시그널링 연결이 끊김"))
     }
+}
+
+/// 서버가 알려 준 STUN/TURN 서버 가운데 쓸 만한 것만 고른다. 서버를 믿지 않으므로, 이상한 주소나
+/// 너무 많은 주소로 앱을 헤매게 하지 못하게 한다. (거짓 주소여도 통화를 엿듣지는 못한다.)
+fn usable_ice(servers: Vec<IceServer>) -> Vec<IceServerConfig> {
+    const MAX_SERVERS: usize = 4;
+    const MAX_CHARS: usize = 256;
+    let usable_url = |url: &String| {
+        let rest = ["stun:", "stuns:", "turn:", "turns:"]
+            .iter()
+            .find_map(|scheme| url.strip_prefix(scheme));
+        url.len() <= MAX_CHARS
+            && rest.is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_graphic()))
+    };
+    servers
+        .into_iter()
+        .take(MAX_SERVERS)
+        .filter(|s| s.username.len() <= MAX_CHARS && s.credential.len() <= MAX_CHARS)
+        .map(|s| IceServerConfig {
+            urls: s
+                .urls
+                .into_iter()
+                .filter(usable_url)
+                .take(MAX_SERVERS)
+                .collect(),
+            username: s.username,
+            password: s.credential,
+        })
+        .filter(|s| !s.urls.is_empty())
+        .collect()
 }
 
 /// 보내는 속도: 서버 기본 제한(초당 20개, 한 번에 100개)보다 조금 낮게 잡는다.
@@ -334,6 +371,47 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_sane_ice_servers_from_the_server_are_used() {
+        let server = |urls: &[&str]| IceServer {
+            urls: urls.iter().map(|u| u.to_string()).collect(),
+            username: "u".into(),
+            credential: "p".into(),
+        };
+        let ok = usable_ice(vec![server(&[
+            "stun:a.example.com:3478",
+            "turn:1.2.3.4:3478?transport=udp",
+            "turns:[2001:db8::1]:5349",
+        ])]);
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].urls.len(), 3);
+        assert_eq!((&ok[0].username[..], &ok[0].password[..]), ("u", "p"));
+
+        // 이상한 주소만 빼고, 남는 것이 없는 서버는 버린다.
+        let long = format!("stun:{}", "a".repeat(300));
+        let odd = [
+            "",
+            "stun:",
+            "http://a",
+            "file:///etc/passwd",
+            "stun:a b",
+            "stun:a\n",
+            &long,
+        ];
+        assert!(usable_ice(vec![server(&odd)]).is_empty());
+        let mixed = usable_ice(vec![server(&["http://a", "stun:a:1"])]);
+        assert_eq!(mixed[0].urls, ["stun:a:1"]);
+
+        // 많이 보내도 몇 개만 쓴다.
+        let many = usable_ice(vec![server(&["stun:a:1"; 50]); 50]);
+        assert!(many.len() <= 4 && many.iter().all(|s| s.urls.len() <= 4));
+
+        // 너무 긴 비밀번호는 서버째 버린다.
+        let mut bad = server(&["turn:a:1"]);
+        bad.credential = "p".repeat(2000);
+        assert!(usable_ice(vec![bad]).is_empty());
+    }
 
     #[test]
     fn pacer_allows_burst_then_spaces_messages() {

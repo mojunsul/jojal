@@ -110,7 +110,14 @@ jobs:
             min-port=49160 max-port=49200 lt-cred-mech user=jojal:ci-only realm=jojal.test \
             fingerprint no-tls no-dtls no-cli allow-loopback-peers log-file=stdout simple-log > "$RUNNER_TEMP/turn.conf"
           nohup turnserver -c "$RUNNER_TEMP/turn.conf" > "$RUNNER_TEMP/turn.log" 2>&1 &
+          # 시그널링 서버가 만들어 주는 임시 비밀번호를 받는 방식(ice_from_server.rs). 위 방식과 함께 켤 수 없어 하나 더 띄운다.
+          printf '%s\n' listening-ip=127.0.0.1 relay-ip=127.0.0.1 listening-port=3480 \
+            min-port=49201 max-port=49240 use-auth-secret static-auth-secret=ci-only realm=jojal.test \
+            fingerprint no-tls no-dtls no-cli allow-loopback-peers log-file=stdout simple-log > "$RUNNER_TEMP/turn-rest.conf"
+          nohup turnserver -c "$RUNNER_TEMP/turn-rest.conf" > "$RUNNER_TEMP/turn-rest.log" 2>&1 &
           sleep 1
+          echo "JOJAL_TURN_REST_URL=turn:127.0.0.1:3480" >> "$GITHUB_ENV"
+          echo "JOJAL_TURN_REST_SECRET=ci-only" >> "$GITHUB_ENV"
           echo "JOJAL_TURN_URL=turn:127.0.0.1:3479" >> "$GITHUB_ENV"
           echo "JOJAL_TURN_USER=jojal" >> "$GITHUB_ENV"
           echo "JOJAL_TURN_PASS=ci-only" >> "$GITHUB_ENV"
@@ -127,7 +134,7 @@ jobs:
         run: cargo test --workspace $SKIP_APP -- --test-threads=1
       - name: TURN 서버 기록 (실패했을 때)
         if: failure() && runner.os == 'Linux'
-        run: tail -n 50 "$RUNNER_TEMP/turn.log" || true
+        run: tail -n 50 "$RUNNER_TEMP/turn.log" "$RUNNER_TEMP/turn-rest.log" || true
       - name: 실제 화면 캡처 시험 (Linux, 가상 화면 Xvfb)
         if: runner.os == 'Linux'
         env:

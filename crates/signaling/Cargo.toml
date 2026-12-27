@@ -22,6 +22,9 @@ base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# TURN 임시 비밀번호 (coturn의 use-auth-secret). sha1은 웹소켓 인사에 이미 쓰는 것과 같은 버전이다.
+hmac = "0.13"
+sha1 = "0.11"
 log = "0.4"
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
