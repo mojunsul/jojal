@@ -7,6 +7,7 @@ M5 화면 공유 포워딩에서 포워더가 받은 화면을 **풀지 않고**
 | 크레이트 | 판 | 고친 곳 |
 |---|---|---|
 | webrtc-sys | 0.4.2 | `include/livekit/encoded_tap.h`, `src/encoded_tap.cpp`, `src/encoded_tap.rs` (새 파일), `include/livekit/frame_cryptor.h`와 `src/frame_cryptor.cpp`에 `FrameCryptor::set_receive_tap`, `build.rs`와 `src/lib.rs`에 새 파일 등록 |
+| webrtc-sys | 0.4.2 | `src/peer_connection.cpp`의 `~PeerConnection`에서 먼저 `Close()` |
 | libwebrtc | 0.5.2 | `src/native/encoded_tap.rs` (새 파일), `src/native/mod.rs`, `src/lib.rs`의 `native` 모듈에 등록 |
 
 ## 무엇을 하나
@@ -16,6 +17,10 @@ M5 화면 공유 포워딩에서 포워더가 받은 화면을 **풀지 않고**
   복호화 변환기와 잇는다. 그래서 포워더도 화면을 그대로 본다.
 - `generate_key_frame(RtpSender)`: 보내는 쪽에 키프레임을 바로 만들라고 한다. 시청자가 키프레임을 원하면 포워더가
   공유한 사람에게 부탁하고, 공유한 사람이 이걸 부른다.
+
+- `~PeerConnection`에서 `Close()`: webrtc-sys의 C++ PeerConnection은 그 자신이 libwebrtc의 옵저버인데, 닫지 않고
+  사라지면 libwebrtc에 이미 올라간 상태 변화 작업(예: ICE 끊김)이 사라진 옵저버를 불러 죽을 수 있다. Mac CI의 포워딩
+  시험에서 참가자가 나갈 때 실제로 그랬다. 닫힌 연결은 옵저버를 부르지 않으므로 사라지기 전에 닫는다.
 
 보내는 쪽(인코더 없이 받은 프레임을 그대로 보내기)은 고치지 않았다. libwebrtc 0.5.2에 이미 있다:
 `NativeVideoSource::new_encoded`, `VideoEncoderBackend::PreEncoded`.
