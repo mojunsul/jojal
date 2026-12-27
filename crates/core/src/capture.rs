@@ -118,8 +118,9 @@ impl Default for CaptureConfig {
 
 /// 화면 공유 기본 프레임 수.
 ///
-/// 60fps는 업로드가 1.5~2배 들고 화면 공유(글자, 문서)에서는 차이가 작아 30을 기본으로 한다.
-pub const DEFAULT_FPS: u32 = 30;
+/// 움직이는 화면도 매끄럽게 보이도록 60을 기본으로 한다 (동균 님 결정). 1080p 60fps는 자동 비트레이트
+/// 상한이 친구 한 명에 6Mbps로 30fps의 두 배이고, 업로드가 모자라면 포워딩이나 fps 낮추기로 맞춘다.
+pub const DEFAULT_FPS: u32 = 60;
 /// 고를 수 있는 프레임 수 범위.
 pub const FPS_RANGE: std::ops::RangeInclusive<u32> = 1..=60;
 
@@ -877,6 +878,13 @@ mod tests {
     }
 
     #[test]
+    fn default_share_fps_is_60() {
+        assert_eq!(DEFAULT_FPS, 60);
+        assert_eq!(CaptureConfig::default().fps, 60);
+        assert!(FPS_RANGE.contains(&DEFAULT_FPS));
+    }
+
+    #[test]
     fn capture_rate_line_shows_captured_fps_and_skips() {
         let prev = CaptureSnapshot {
             frames: 100,
@@ -1185,7 +1193,7 @@ mod tests {
     fn default_capture_is_what_we_promise() {
         let c = CaptureConfig::default();
         assert_eq!(c.target, CaptureTarget::Picker);
-        assert_eq!((c.fps, c.max_size), (30, (1920, 1080)));
+        assert_eq!((c.fps, c.max_size), (60, (1920, 1080)));
         assert!(c.include_cursor);
         assert_eq!(has_system_picker(), cfg!(target_os = "macos"));
     }

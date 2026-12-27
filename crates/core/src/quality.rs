@@ -979,6 +979,18 @@ mod tests {
     }
 
     #[test]
+    fn default_60fps_share_needs_6mbps_per_viewer_and_turn_stays_capped() {
+        use crate::capture::DEFAULT_FPS;
+        let need = ShareSettings::default().max_bitrate_for(Some((1920, 1080)), DEFAULT_FPS);
+        assert_eq!(need, 6_000_000, "기본 fps의 1080p 상한");
+        // TURN으로 이어지면 공유 시작값도 TURN 상한을 넘지 않는다.
+        assert_eq!(
+            share_start_bitrate(Some(20_000_000), 1, need, Some(1_500_000), 1_000_000),
+            1_500_000
+        );
+    }
+
+    #[test]
     fn max_bitrate_follows_size_and_fps() {
         let s = ShareSettings::default();
         let m = |size, fps| s.max_bitrate_for(size, fps);

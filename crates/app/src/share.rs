@@ -27,8 +27,21 @@ thread_local! {
     static TARGETS: RefCell<Vec<CaptureTarget>> = RefCell::default();
 }
 
-/// 고를 수 있는 fps (콤보 박스 순서와 같아야 함).
-const FPS_OPTIONS: [u32; 2] = [DEFAULT_FPS, 60];
+/// 고를 수 있는 fps (콤보 박스에 이 순서로 보인다).
+const FPS_OPTIONS: [u32; 2] = [30, 60];
+
+/// 콤보 박스에 보일 fps 이름.
+fn fps_labels() -> Vec<String> {
+    FPS_OPTIONS.iter().map(|f| format!("{f}fps")).collect()
+}
+
+/// 처음 골라 둘 fps 칸 (기본 fps).
+fn default_fps_index() -> i32 {
+    FPS_OPTIONS
+        .iter()
+        .position(|&f| f == DEFAULT_FPS)
+        .unwrap_or(0) as i32
+}
 
 /// 공유 버튼과 대상 목록을 연결한다.
 pub fn wire(
@@ -38,6 +51,9 @@ pub fn wire(
 ) {
     // 처음 목록. Mac은 화면 기록 권한을 묻지 않도록 창 목록을 바로 읽지 않는다.
     set_targets(window, initial_targets(has_system_picker()));
+    let fps: Vec<SharedString> = fps_labels().into_iter().map(Into::into).collect();
+    window.set_share_fps_options(ModelRc::new(VecModel::from(fps)));
+    window.set_share_fps_index(default_fps_index());
     if !has_system_picker() {
         refresh(window.as_weak(), rt);
     }
@@ -320,7 +336,7 @@ mod tests {
             };
             let (cmd, starting, text) = press(0, 0);
             assert!(matches!(cmd, Some(UiCommand::StartShare(c))
-                if c.target == CaptureTarget::Picker && c.fps == DEFAULT_FPS));
+                if c.target == CaptureTarget::Picker && c.fps == 30));
             assert!(starting);
             assert!(text.contains("macOS 고르기 화면"));
             let (cmd, _, text) = press(2, 1);
@@ -380,5 +396,18 @@ mod tests {
             pump();
             assert_eq!(width(&w), 6, "한 번 그린 뒤에도 다음 장이 그려짐");
         });
+    }
+
+    #[test]
+    fn fps_choice_starts_at_the_default_60fps() {
+        let labels = fps_labels();
+        assert_eq!(
+            labels,
+            ["30fps", "60fps"],
+            "보이는 이름이 고를 수 있는 값과 같다"
+        );
+        let i = default_fps_index();
+        assert_eq!(FPS_OPTIONS[i as usize], DEFAULT_FPS);
+        assert_eq!(FPS_OPTIONS[i as usize], 60);
     }
 }
