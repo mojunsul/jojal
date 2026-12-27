@@ -37,6 +37,7 @@ use jojal_protocol::{
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
@@ -127,6 +128,7 @@ struct Shared {
 }
 
 /// 이미 열어 둔 `listener`로 서버를 돌린다. 오류가 나지 않는 한 끝나지 않는다.
+/// 이 작업을 취소하면 붙어 있던 접속도 모두 끊긴다.
 pub async fn serve(listener: TcpListener, config: ServerConfig) -> std::io::Result<()> {
     let mut state = State::default();
     if let Some(path) = &config.revoked_file {
@@ -143,11 +145,14 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> std::io::Resu
         connections: AtomicUsize::new(0),
         next_conn_id: AtomicU64::new(1),
     });
+    let mut connections = JoinSet::new();
     loop {
         let (stream, addr) = listener.accept().await?;
+        // 끝난 접속을 치운다.
+        while connections.try_join_next().is_some() {}
         let shared = shared.clone();
         let current = shared.connections.fetch_add(1, Ordering::SeqCst);
-        tokio::spawn(async move {
+        connections.spawn(async move {
             let _guard = ConnectionGuard(shared.clone());
             if current >= shared.config.max_connections {
                 log::warn!(

@@ -12,7 +12,10 @@
 //!    DTLS-SRTP 키는 두 기기 사이에서만 만들어진다.
 //! 4. 한 친구와 연결이 끊기면 그 연결만 정리한다. 다시 들어오면 새로 연결한다.
 //!
-//! 친구 목록에 없는 공개키가 보낸 시그널은 모두 무시한다.
+//! 친구 목록에 없는 공개키가 보낸 시그널은 모두 무시한다. 통화 중에 친구가 되면
+//! ([`CallHandle::add_friend`]) 그때 연결한다.
+//!
+//! 시그널링 서버가 꺼져도 이미 연결된 통화는 이어진다. 새로 들어오거나 다시 연결하는 것만 안 된다.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
@@ -46,7 +49,7 @@ use tokio::task::JoinHandle;
 use crate::audio::Beeper;
 use crate::capture::{CaptureConfig, CaptureEvent, CaptureSnapshot};
 use crate::media_key::{encode_hex, MediaEncryption, MediaKeys};
-use crate::profile::Friends;
+use crate::profile::{Friend, Friends};
 use crate::quality::{
     codec_order, encoder_info_from, receiver_video_codecs, sort_codecs, summarize, CallStats,
     EncoderInfo, ShareSettings, StatsHistory,
@@ -76,6 +79,12 @@ const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// 연결을 시작하고 이 시간 안에 붙지 않으면 처음부터 다시 한다.
 /// (시그널이 하나라도 사라지면 영원히 "연결하는 중"에 머물 수 있어서 둔다.)
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// 아직 친구가 아닌 사람이 보낸 시그널을 들고 있을 시간. 그 사이 친구가 되면 바로 이어 쓴다.
+/// 상대가 [`CONNECT_TIMEOUT`] 뒤에 새 제안을 보내므로 그보다 조금 짧게 잡는다.
+const HELD_FOR: Duration = Duration::from_secs(18);
+/// 그런 사람 한 명당 들고 있을 최대 시그널 수와 크기.
+const MAX_HELD_SIGNALS: usize = 64;
+const MAX_HELD_BYTES: usize = 128 * 1024;
 
 /// STUN/TURN 서버 하나.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -260,6 +269,8 @@ enum Command {
     Kick(PublicKey),
     /// 친구를 차단함
     Block(PublicKey),
+    /// 통화 중에 새로 친구가 됨
+    AddFriend(Friend),
     HangUp,
 }
 
@@ -293,6 +304,16 @@ impl CallHandle {
     pub fn block(&self, key: PublicKey) -> Result<()> {
         self.commands
             .send(Command::Block(key))
+            .map_err(|_| anyhow!("통화가 이미 끝남"))
+    }
+
+    /// 통화 중에 새로 친구가 된 사람을 알려 준다. 이미 방에 있으면 바로 연결한다.
+    pub fn add_friend(&self, name: &str, key: PublicKey) -> Result<()> {
+        self.commands
+            .send(Command::AddFriend(Friend {
+                name: name.to_owned(),
+                key,
+            }))
             .map_err(|_| anyhow!("통화가 이미 끝남"))
     }
 
@@ -581,6 +602,8 @@ pub async fn start_call(
         quit: None,
         sessions: HashMap::new(),
         pending: HashMap::new(),
+        held: HashMap::new(),
+        server_lost: false,
         generation: 0,
         retry: HashMap::new(),
         muted: false,
@@ -722,6 +745,13 @@ struct Session {
     inbox: Inbox,
 }
 
+/// 아직 친구가 아닌 사람이 보낸 시그널.
+struct HeldSignals {
+    since: Instant,
+    bytes: usize,
+    signals: Vec<(String, SignalBody)>,
+}
+
 struct Engine {
     /// IP 숨기기 (중계 후보만 보냄)
     hide_ip: bool,
@@ -749,6 +779,10 @@ struct Engine {
     sessions: HashMap<PublicKey, Session>,
     /// 원격 SDP보다 먼저 온 ICE 후보 (친구별)
     pending: HashMap<PublicKey, VecDeque<PendingCandidate>>,
+    /// 방에 있지만 아직 친구가 아닌 사람이 보낸 시그널 (해석하지 않고 들고만 있음)
+    held: HashMap<PublicKey, HeldSignals>,
+    /// 시그널링 서버가 끊겨서 이어진 연결만으로 통화하는 중
+    server_lost: bool,
     generation: u64,
     /// 다시 연결을 시도할 친구와 시각
     retry: HashMap<PublicKey, Instant>,
@@ -833,6 +867,9 @@ impl Engine {
         let mut uplink_tick = tokio::time::interval(UPLINK_INTERVAL);
         uplink_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            if self.server_lost && self.sessions.is_empty() && self.quit.is_none() {
+                self.quit = Some("친구들과 연결이 끝났고, 서버도 꺼져 있어요".into());
+            }
             if let Some(reason) = self.quit.take() {
                 self.teardown_all();
                 self.emit(CallEvent::Stopped { reason });
@@ -858,20 +895,16 @@ impl Engine {
                     None => Box::pin(std::future::pending()),
                 };
             tokio::select! {
-                ev = signals.recv() => {
-                    match ev {
-                        Some(SignalingEvent::Disconnected(reason)) => {
-                            self.teardown_all();
-                            self.emit(CallEvent::Stopped { reason });
-                            break;
+                ev = signals.recv(), if !self.server_lost => {
+                    let reason = match ev {
+                        Some(SignalingEvent::Disconnected(reason)) => reason,
+                        Some(ev) => {
+                            self.on_signaling(ev).await;
+                            continue;
                         }
-                        Some(ev) => self.on_signaling(ev).await,
-                        None => {
-                            self.teardown_all();
-                            self.emit(CallEvent::Stopped { reason: "시그널링 연결이 끊김".into() });
-                            break;
-                        }
-                    }
+                        None => "시그널링 연결이 끊김".into(),
+                    };
+                    self.on_server_lost(reason);
                 }
                 cmd = commands.recv() => {
                     match cmd {
@@ -894,9 +927,11 @@ impl Engine {
                         Some(Command::Capture(ev)) => self.on_capture_event(ev),
                         Some(Command::Kick(peer)) => self.kick(peer).await,
                         Some(Command::Block(peer)) => self.block(peer),
+                        Some(Command::AddFriend(friend)) => self.add_friend(friend).await,
                         Some(Command::HangUp) | None => {
                             let peers: Vec<PublicKey> = self.sessions.keys().copied().collect();
                             for peer in &peers {
+                                self.send_control(peer, &ControlMessage::Bye);
                                 let _ = self.signaling.send(*peer, SignalBody::Bye);
                             }
                             if !peers.is_empty() {
@@ -1065,6 +1100,111 @@ impl Engine {
         self.emit(CallEvent::PeerBlocked {
             name: self.name(&peer),
         });
+    }
+
+    /// 통화 중에 친구가 된 사람. 이미 방에 있으면 연결하고, 그 사람이 먼저 보낸 제안이 있으면 이어 쓴다.
+    async fn add_friend(&mut self, friend: Friend) {
+        let peer = friend.key;
+        if peer == self.me || self.friends.is_blocked(&peer) {
+            return;
+        }
+        if !self.friends.contains(&peer) {
+            self.friends.friends.push(friend);
+        }
+        if !self.present.contains(&peer) || self.sessions.contains_key(&peer) {
+            return;
+        }
+        self.on_peer_present(peer).await;
+        let held = self.held.remove(&peer);
+        for (session, body) in held
+            .filter(|h| h.since.elapsed() < HELD_FOR)
+            .into_iter()
+            .flat_map(|h| h.signals)
+        {
+            self.on_friend_signal(peer, session, body).await;
+        }
+    }
+
+    /// 아직 친구가 아닌 사람의 시그널을 잠깐 들고 있는다. 내용은 해석하지 않는다.
+    fn hold_signal(&mut self, from: PublicKey, session: String, body: SignalBody) {
+        if !self.present.contains(&from) {
+            return;
+        }
+        let size = match &body {
+            SignalBody::Offer { sdp } | SignalBody::Answer { sdp } => sdp.len(),
+            SignalBody::Candidate { candidate, .. } => candidate.len(),
+            SignalBody::Bye => {
+                self.held.remove(&from);
+                return;
+            }
+        };
+        if matches!(body, SignalBody::Offer { .. }) {
+            // 새 제안이 오면 앞의 것은 쓸모없다.
+            self.held.insert(
+                from,
+                HeldSignals {
+                    since: Instant::now(),
+                    bytes: 0,
+                    signals: vec![],
+                },
+            );
+        }
+        let Some(h) = self.held.get_mut(&from) else {
+            return;
+        };
+        if h.signals.len() < MAX_HELD_SIGNALS && h.bytes + size <= MAX_HELD_BYTES {
+            h.bytes += size;
+            h.signals.push((session, body));
+        }
+    }
+
+    /// 시그널링 서버가 끊김. 이어진 친구가 있으면 그 연결로 통화를 계속한다.
+    fn on_server_lost(&mut self, reason: String) {
+        self.server_lost = true;
+        self.held.clear();
+        self.retry.clear();
+        // 아직 붙지 않은 연결은 서버 없이는 붙을 수 없다.
+        let unfinished: Vec<PublicKey> = self
+            .sessions
+            .values()
+            .filter(|s| !s.connected)
+            .map(|s| s.peer)
+            .collect();
+        for peer in unfinished {
+            self.teardown(&peer);
+            self.emit(CallEvent::PeerLeft {
+                name: self.name(&peer),
+            });
+        }
+        if self.sessions.is_empty() {
+            self.quit = Some(reason);
+        } else {
+            log::warn!("시그널링 서버가 끊김: {reason}");
+            self.emit(CallEvent::Warning(
+                "서버가 꺼졌어요. 이어진 통화는 계속되지만 새로 들어올 수는 없어요".into(),
+            ));
+        }
+    }
+
+    /// 서버가 꺼진 뒤에는 "나감" 알림이 오지 않으므로, 연결이 끝난 사람을 방에서 직접 뺀다.
+    fn forget_if_server_lost(&mut self, peer: &PublicKey) {
+        if self.server_lost {
+            self.present.remove(peer);
+            self.order.retain(|p| p != peer);
+            self.announce_host();
+        }
+    }
+
+    /// 친구가 통화를 끊음.
+    fn on_bye(&mut self, from: PublicKey) {
+        self.forget_if_server_lost(&from);
+        if self.sessions.contains_key(&from) {
+            self.teardown(&from);
+            self.emit(CallEvent::PeerLeft {
+                name: self.name(&from),
+            });
+            self.maybe_waiting();
+        }
     }
 
     /// 다시 잇지 않을 키로 정하고 연결을 끊는다.
@@ -1250,6 +1390,7 @@ impl Engine {
                 self.present.remove(&peer);
                 self.retry.remove(&peer);
                 self.pending.remove(&peer);
+                self.held.remove(&peer);
                 if self.sessions.contains_key(&peer) {
                     self.teardown(&peer);
                     self.emit(CallEvent::PeerLeft {
@@ -1263,21 +1404,30 @@ impl Engine {
                 session,
                 body,
             } => {
-                if !self.friends.contains(&from) || self.banned.contains(&from) {
-                    log::warn!("친구가 아니거나 내보낸 {} 의 시그널을 무시함", from.short());
+                if self.banned.contains(&from) || self.friends.is_blocked(&from) {
+                    log::warn!("내보냈거나 차단한 {} 의 시그널을 무시함", from.short());
                     return;
                 }
-                if let Err(e) = self.on_signal(from, session, body).await {
-                    self.emit(CallEvent::Warning(format!(
-                        "{} 님과 연결 정보 교환 실패: {e:#}",
-                        self.name(&from)
-                    )));
+                if !self.friends.contains(&from) {
+                    log::debug!("아직 친구가 아닌 {} 의 시그널은 쓰지 않음", from.short());
+                    self.hold_signal(from, session, body);
+                    return;
                 }
+                self.on_friend_signal(from, session, body).await;
             }
             SignalingEvent::ServerError { code, message } => {
                 log::debug!("서버 오류 {code:?}: {message}");
             }
             SignalingEvent::Disconnected(_) => unreachable!("run()에서 처리함"),
+        }
+    }
+
+    async fn on_friend_signal(&mut self, from: PublicKey, session: String, body: SignalBody) {
+        if let Err(e) = self.on_signal(from, session, body).await {
+            self.emit(CallEvent::Warning(format!(
+                "{} 님과 연결 정보 교환 실패: {e:#}",
+                self.name(&from)
+            )));
         }
     }
 
@@ -1373,15 +1523,7 @@ impl Engine {
                     }
                 }
             }
-            SignalBody::Bye => {
-                if self.sessions.contains_key(&from) {
-                    self.teardown(&from);
-                    self.emit(CallEvent::PeerLeft {
-                        name: self.name(&from),
-                    });
-                    self.maybe_waiting();
-                }
-            }
+            SignalBody::Bye => self.on_bye(from),
         }
         Ok(())
     }
@@ -1847,7 +1989,10 @@ impl Engine {
                                 "직접 연결 실패 (공유기 사이 구멍 뚫기 실패일 수 있음. STUN/TURN 서버 필요)".into()
                             },
                         });
-                        if self.present.contains(&peer) && self.i_offer_to(&peer) {
+                        if self.server_lost {
+                            // 서버 없이는 다시 이을 수 없다. 남은 친구가 없으면 run()이 통화를 끝낸다.
+                            self.forget_if_server_lost(&peer);
+                        } else if self.present.contains(&peer) && self.i_offer_to(&peer) {
                             self.retry.insert(peer, Instant::now() + RETRY_DELAY);
                         } else {
                             self.maybe_waiting();
@@ -1933,6 +2078,7 @@ impl Engine {
                     self.on_forwarding_ack(peer, epoch, refused)
                 }
                 Some(ControlMessage::Kick { key }) => self.on_kick(peer, &key),
+                Some(ControlMessage::Bye) => self.on_bye(peer),
                 Some(ControlMessage::Key { index, key }) => {
                     if let Err(e) = self.keys.set_peer_key(&peer.to_string(), index, &key) {
                         log::warn!("{} 의 미디어 키를 버림: {e:#}", peer.short());
