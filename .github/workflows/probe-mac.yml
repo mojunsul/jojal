@@ -21,9 +21,9 @@ jobs:
           RUST_LOG: jojal_core=info
           RUST_BACKTRACE: "1"
         run: |
-          bin=$(ls target/debug/deps/forwarding-* | grep -v '\.d$' | head -1)
-          [ -n "$bin" ] || bin=$(ls target/debug/build/jojal-core/*/out/forwarding-* | head -1)
+          bin=$(find target/debug -type f -perm -u+x -name 'forwarding-*' ! -name '*.d' | head -1)
           echo "bin=$bin"
           for i in 1 2 3; do
-            lldb --batch -o run -k "thread backtrace all" -k quit -- "$bin" --test-threads=1 --nocapture 2>&1 | tail -n 400
+            lldb --batch -o run -k "thread backtrace all" -k quit -- "$bin" --test-threads=1 --nocapture > "run$i.log" 2>&1 || true
+            grep -v "dcsctp_transport\|OpenH264" "run$i.log" | tail -n 300
           done
