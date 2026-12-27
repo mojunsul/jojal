@@ -26,6 +26,16 @@ struct Args {
     /// 같은 네트워크의 앱이 이 서버를 저절로 찾지 못하게 한다 (찾기는 같은 번호의 UDP 포트를 씀)
     #[arg(long)]
     no_discovery: bool,
+
+    /// Cloudflare Tunnel로 인터넷에 열었을 때 켠다. 이 컴퓨터의 cloudflared를 거쳐 온 접속을
+    /// Cloudflare가 알려 주는 실제 주소로 세어, 한 주소가 자리를 다 차지하지 못하게 한다
+    #[arg(
+        long,
+        env = "JOJAL_SIGNALING_CLOUDFLARE_TUNNEL",
+        value_parser = clap::builder::FalseyValueParser::new(),
+        action = clap::ArgAction::SetTrue
+    )]
+    cloudflare_tunnel: bool,
 }
 
 impl Args {
@@ -33,6 +43,7 @@ impl Args {
         ServerConfig {
             max_connections: self.max_connections,
             revoked_file: self.revoked.clone(),
+            cloudflare_tunnel: self.cloudflare_tunnel,
             ..ServerConfig::default()
         }
     }
@@ -109,6 +120,9 @@ mod tests {
             .config();
         assert_eq!(config.max_connections, 3);
         assert_eq!(config.revoked_file, Some("a".into()));
+        assert!(!config.cloudflare_tunnel, "터널 헤더는 켰을 때만 믿는다");
+        let tunnel = Args::try_parse_from(["x", "--cloudflare-tunnel"]).unwrap();
+        assert!(tunnel.config().cloudflare_tunnel);
         assert!(
             !config.local_only,
             "따로 켠 서버는 집 밖에서도 붙을 수 있다"

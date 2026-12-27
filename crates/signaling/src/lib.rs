@@ -38,9 +38,15 @@ use jojal_protocol::{
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
+
+mod limits;
+
+use limits::{visitor, Limits, Seat};
 
 /// 서버 설정.
 #[derive(Debug, Clone)]
@@ -61,6 +67,15 @@ pub struct ServerConfig {
     pub revoked_file: Option<PathBuf>,
     /// 집 안 주소(사설, 링크 로컬, 이 컴퓨터)에서 온 접속만 받는다. 앱이 대신 켜는 서버가 쓴다.
     pub local_only: bool,
+    /// 이 컴퓨터의 `cloudflared`(Cloudflare Tunnel)를 거쳐 온 접속을 실제 주소로 센다.
+    /// 터널을 쓰지 않으면 꺼 둔다. 켜면 이 컴퓨터에서 온 접속의 `CF-Connecting-IP` 헤더를 믿는다.
+    pub cloudflare_tunnel: bool,
+    /// 인터넷 주소 하나가 동시에 열 수 있는 접속 수 (집 안 주소는 세지 않는다)
+    pub per_address_connections: usize,
+    /// 상대가 읽지 않아 보내기가 막혔을 때 끊기까지의 시간
+    pub send_timeout: Duration,
+    /// 폐기 목록에 담을 최대 키 수
+    pub max_revoked: usize,
     /// 이 서버를 가리키는 임의 값. 앱이 여러 주소로 같은 서버에 두 번 붙지 않게 한다.
     pub server_id: String,
 }
@@ -92,6 +107,11 @@ impl Default for ServerConfig {
             message_burst: 100.0,
             revoked_file: None,
             local_only: false,
+            cloudflare_tunnel: false,
+            // 앱 하나가 접속 둘(로비, 통화)을 쓴다. 한 공유기 뒤에 여러 명이 있어도 넉넉하다.
+            per_address_connections: 32,
+            send_timeout: Duration::from_secs(10),
+            max_revoked: 10_000,
             server_id: random_id(),
         }
     }
@@ -135,6 +155,7 @@ struct Shared {
     state: Mutex<State>,
     connections: AtomicUsize,
     next_conn_id: AtomicU64,
+    limits: Limits,
 }
 
 /// 이미 열어 둔 `listener`로 서버를 돌린다. 오류가 나지 않는 한 끝나지 않는다.
@@ -150,6 +171,7 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> std::io::Resu
         );
     }
     let shared = Arc::new(Shared {
+        limits: Limits::new(config.per_address_connections),
         config,
         state: Mutex::new(state),
         connections: AtomicUsize::new(0),
@@ -164,6 +186,11 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> std::io::Resu
             log::warn!("{addr}: 집 밖에서 온 접속이라 받지 않음");
             continue;
         }
+        // 터널을 거쳐 온 접속은 여기서 이 컴퓨터로 보인다. 실제 주소는 인사할 때 헤더를 보고 센다.
+        let Some(seat) = shared.limits.enter(addr.ip(), Instant::now()) else {
+            log::debug!("{addr}: 이 주소의 접속이 너무 많아 받지 않음");
+            continue;
+        };
         let shared = shared.clone();
         let current = shared.connections.fetch_add(1, Ordering::SeqCst);
         connections.spawn(async move {
@@ -173,10 +200,10 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> std::io::Resu
                     "{addr}: 접속 수 상한({})에 걸림",
                     shared.config.max_connections
                 );
-                reject_full(stream).await;
+                let _ = tokio::time::timeout(shared.config.join_timeout, reject_full(stream)).await;
                 return;
             }
-            if let Err(e) = handle_connection(shared.clone(), stream, addr).await {
+            if let Err(e) = handle_connection(shared.clone(), stream, addr, seat).await {
                 log::debug!("{addr}: 연결 종료 ({e})");
             }
         });
@@ -256,6 +283,58 @@ async fn send(
     ws.send(Message::text(text)).await
 }
 
+/// 보내되, 상대가 읽지 않아 `limit`보다 오래 막히면 그만둔다.
+async fn push(
+    ws: &mut WebSocketStream<TcpStream>,
+    msg: Message,
+    limit: Duration,
+) -> Result<(), String> {
+    match tokio::time::timeout(limit, ws.send(msg)).await {
+        Ok(sent) => sent.map_err(|e| e.to_string()),
+        Err(_) => Err("상대가 메시지를 받지 않음".into()),
+    }
+}
+
+/// 웹소켓 인사를 한다. 터널을 거쳐 왔으면 실제 주소를 알아내 그 주소의 자리로 바꿔 앉는다.
+async fn shake_hands(
+    shared: &Shared,
+    stream: TcpStream,
+    addr: SocketAddr,
+    seat: Seat,
+) -> Result<(WebSocketStream<TcpStream>, SocketAddr, Seat), String> {
+    let mut place = (addr, Some(seat));
+    // 라이브러리가 정한 모양이라 오류 값의 크기를 줄일 수 없다.
+    #[allow(clippy::result_large_err)]
+    let check = |request: &Request, response: Response| {
+        let header = request
+            .headers()
+            .get("CF-Connecting-IP")
+            .and_then(|v| v.to_str().ok());
+        let ip = visitor(addr.ip(), header, shared.config.cloudflare_tunnel);
+        if ip != addr.ip() {
+            place = (
+                SocketAddr::new(ip, addr.port()),
+                shared.limits.enter(ip, Instant::now()),
+            );
+        }
+        if place.1.is_some() {
+            return Ok(response);
+        }
+        let mut refusal = ErrorResponse::new(None);
+        *refusal.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+        Err(refusal)
+    };
+    let hello = accept_hdr_async_with_config(stream, check, Some(ws_config()));
+    let ws = tokio::time::timeout(shared.config.join_timeout, hello)
+        .await
+        .map_err(|_| "웹소켓 인사가 너무 오래 걸림".to_owned())?
+        .map_err(|e| format!("웹소켓 핸드셰이크 실패: {e}"))?;
+    match place {
+        (addr, Some(seat)) => Ok((ws, addr, seat)),
+        (addr, None) => Err(format!("{addr}: 이 주소의 접속이 너무 많음")),
+    }
+}
+
 fn error(code: ErrorCode, message: impl Into<String>) -> ServerMessage {
     ServerMessage::Error {
         code,
@@ -280,11 +359,10 @@ async fn handle_connection(
     shared: Arc<Shared>,
     stream: TcpStream,
     addr: SocketAddr,
+    seat: Seat,
 ) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
-    let mut ws = tokio_tungstenite::accept_async_with_config(stream, Some(ws_config()))
-        .await
-        .map_err(|e| format!("웹소켓 핸드셰이크 실패: {e}"))?;
+    let (mut ws, addr, seat) = shake_hands(&shared, stream, addr, seat).await?;
 
     // 1. challenge
     let nonce = URL_SAFE_NO_PAD.encode(random_bytes::<32>().map_err(|e| e.to_string())?);
@@ -311,21 +389,21 @@ async fn handle_connection(
     };
     if let Ok(ClientMessage::Revoke { revocation }) = serde_json::from_str::<ClientMessage>(&first)
     {
-        let reply = match revoke(&shared, &revocation) {
+        let reply = match revoke(&shared, &seat, &revocation) {
             Ok(()) => {
                 log::warn!("{addr}: 키 {} 를 폐기함", revocation.key.short());
                 ServerMessage::Revoked {
                     key: revocation.key,
                 }
             }
-            Err(message) => error(ErrorCode::BadSignature, message),
+            Err((code, message)) => error(code, message),
         };
         let _ = send(&mut ws, &reply).await;
         let _ = ws.close(None).await;
         return Ok(());
     }
     if let Ok(msg @ ClientMessage::Online { .. }) = serde_json::from_str::<ClientMessage>(&first) {
-        return run_online(&shared, &mut ws, msg, &nonce, addr).await;
+        return run_online(&shared, &mut ws, msg, &nonce, addr, &seat).await;
     }
     let (room, peer) = match check_join(&first, &nonce) {
         Ok(v) => v,
@@ -358,7 +436,7 @@ async fn handle_connection(
     };
     let result = async {
         send(&mut ws, &welcome).await.map_err(|e| e.to_string())?;
-        run_member(&shared, &mut ws, &mut rx, Place::Room(&room), peer).await
+        run_member(&shared, &mut ws, &mut rx, Place::Room(&room), peer, &seat).await
     }
     .await;
 
@@ -375,6 +453,7 @@ async fn run_online(
     msg: ClientMessage,
     nonce: &str,
     addr: SocketAddr,
+    seat: &Seat,
 ) -> Result<(), String> {
     let conn_id = shared.next_conn_id.fetch_add(1, Ordering::SeqCst);
     let (tx, mut rx) = mpsc::channel::<ServerMessage>(256);
@@ -394,7 +473,7 @@ async fn run_online(
     };
     let result = async {
         send(ws, &hello).await.map_err(|e| e.to_string())?;
-        run_member(shared, ws, &mut rx, Place::Lobby, peer).await
+        run_member(shared, ws, &mut rx, Place::Lobby, peer, seat).await
     }
     .await;
     unregister_online(shared, peer, conn_id);
@@ -535,15 +614,32 @@ fn register(
 }
 
 /// 폐기 증명서를 확인하고 그 키를 막는다. 방에 있으면 내보낸다.
-fn revoke(shared: &Shared, revocation: &Revocation) -> Result<(), String> {
-    revocation
-        .verify()
-        .map_err(|_| "폐기 증명서 서명이 그 키의 것이 아님".to_owned())?;
+///
+/// 아무 키나 만들어 폐기할 수 있으므로, 주소마다의 횟수와 목록 크기에 상한을 둔다.
+fn revoke(
+    shared: &Shared,
+    seat: &Seat,
+    revocation: &Revocation,
+) -> Result<(), (ErrorCode, String)> {
+    revocation.verify().map_err(|_| {
+        (
+            ErrorCode::BadSignature,
+            "폐기 증명서 서명이 그 키의 것이 아님".to_owned(),
+        )
+    })?;
     let key = revocation.key;
     let mut state = shared.state.lock().expect("상태 잠금");
-    if !state.revoked.insert(key) {
+    if state.revoked.contains(&key) {
         return Ok(()); // 이미 폐기됨
     }
+    if state.revoked.len() >= shared.config.max_revoked {
+        log::error!("폐기 목록이 가득 차서 {} 를 넣지 못함", key.short());
+        return Err((ErrorCode::ServerFull, "서버의 폐기 목록이 가득 참".into()));
+    }
+    if !seat.may_revoke(Instant::now()) {
+        return Err((ErrorCode::RateLimited, "폐기 요청이 너무 잦음".into()));
+    }
+    state.revoked.insert(key);
     if let Some(path) = &shared.config.revoked_file {
         if let Err(e) = append_revoked(path, revocation) {
             log::error!("폐기 목록 파일에 쓰지 못함 ({}): {e}", path.display());
@@ -636,16 +732,23 @@ struct RateLimit {
 
 impl RateLimit {
     fn new(rate: f64, burst: f64) -> Self {
+        Self::starting(rate, burst, Instant::now())
+    }
+
+    fn starting(rate: f64, burst: f64, now: Instant) -> Self {
         Self {
             tokens: burst,
             rate,
             burst,
-            last: Instant::now(),
+            last: now,
         }
     }
 
     fn allow(&mut self) -> bool {
-        let now = Instant::now();
+        self.allow_at(Instant::now())
+    }
+
+    fn allow_at(&mut self, now: Instant) -> bool {
         self.tokens =
             (self.tokens + now.duration_since(self.last).as_secs_f64() * self.rate).min(self.burst);
         self.last = now;
@@ -671,6 +774,7 @@ async fn run_member(
     rx: &mut mpsc::Receiver<ServerMessage>,
     place: Place<'_>,
     me: PublicKey,
+    seat: &Seat,
 ) -> Result<(), String> {
     let cfg = &shared.config;
     let mut ping = tokio::time::interval(cfg.ping_interval);
@@ -679,30 +783,32 @@ async fn run_member(
     let mut find_limit = RateLimit::new(FIND_RATE, FIND_BURST);
     let mut strikes = 0u32;
     let mut last_seen = Instant::now();
+    let text = |msg: &ServerMessage| {
+        Message::text(serde_json::to_string(msg).expect("서버 메시지 직렬화는 실패하지 않음"))
+    };
 
     loop {
         tokio::select! {
             out = rx.recv() => {
                 let Some(out) = out else { return Ok(()) };
-                send(ws, &out).await.map_err(|e| e.to_string())?;
+                push(ws, text(&out), cfg.send_timeout).await?;
             }
             _ = ping.tick() => {
                 if last_seen.elapsed() > cfg.idle_timeout {
                     return Err("응답 없음".into());
                 }
-                ws.send(Message::Ping(Vec::new().into())).await.map_err(|e| e.to_string())?;
+                push(ws, Message::Ping(Vec::new().into()), cfg.send_timeout).await?;
             }
             incoming = ws.next() => {
                 let Some(incoming) = incoming else { return Ok(()) };
                 let incoming = incoming.map_err(|e| e.to_string())?;
                 last_seen = Instant::now();
-                let text = match incoming {
+                let request = match incoming {
                     Message::Text(t) => t,
                     Message::Close(_) => return Ok(()),
                     Message::Binary(_) => {
-                        send(ws, &error(ErrorCode::BadRequest, "바이너리 메시지는 받지 않음"))
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        let no = error(ErrorCode::BadRequest, "바이너리 메시지는 받지 않음");
+                        push(ws, text(&no), cfg.send_timeout).await?;
                         continue;
                     }
                     _ => continue,
@@ -712,14 +818,13 @@ async fn run_member(
                     if strikes > 50 {
                         return Err("메시지를 너무 많이 보냄".into());
                     }
-                    send(ws, &error(ErrorCode::RateLimited, "메시지를 너무 많이 보냄"))
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let no = error(ErrorCode::RateLimited, "메시지를 너무 많이 보냄");
+                    push(ws, text(&no), cfg.send_timeout).await?;
                     continue;
                 }
-                let reply = handle_client_message(shared, place, me, text.as_str(), &mut find_limit);
+                let reply = handle_client_message(shared, seat, place, me, request.as_str(), &mut find_limit);
                 if let Some(reply) = reply {
-                    send(ws, &reply).await.map_err(|e| e.to_string())?;
+                    push(ws, text(&reply), cfg.send_timeout).await?;
                 }
             }
         }
@@ -728,6 +833,7 @@ async fn run_member(
 
 fn handle_client_message(
     shared: &Shared,
+    seat: &Seat,
     place: Place<'_>,
     me: PublicKey,
     text: &str,
@@ -767,11 +873,11 @@ fn handle_client_message(
                 keys,
             })
         }
-        ClientMessage::Revoke { revocation } => match revoke(shared, &revocation) {
+        ClientMessage::Revoke { revocation } => match revoke(shared, seat, &revocation) {
             Ok(()) => Some(ServerMessage::Revoked {
                 key: revocation.key,
             }),
-            Err(message) => Some(error(ErrorCode::BadSignature, message)),
+            Err((code, message)) => Some(error(code, message)),
         },
         ClientMessage::Relay { to, envelope } if matches!(place, Place::Lobby) => {
             if envelope.payload.len() > MAX_LOBBY_BYTES {
@@ -843,6 +949,7 @@ mod tests {
 
     fn shared_with(config: ServerConfig) -> Shared {
         Shared {
+            limits: Limits::new(config.per_address_connections),
             config,
             state: Mutex::new(State::default()),
             connections: AtomicUsize::new(0),
@@ -852,6 +959,11 @@ mod tests {
 
     fn shared() -> Shared {
         shared_with(ServerConfig::default())
+    }
+
+    fn at_home(s: &Shared) -> Seat {
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        s.limits.enter(ip, Instant::now()).unwrap()
     }
 
     fn key() -> PublicKey {
@@ -889,6 +1001,7 @@ mod tests {
         let mut find = RateLimit::new(FIND_RATE, FIND_BURST);
         handle_client_message(
             s,
+            &at_home(s),
             place,
             me,
             &serde_json::to_string(msg).unwrap(),
@@ -1136,8 +1249,8 @@ mod tests {
         rx_lost.try_recv().unwrap(); // friend가 들어온 알림
 
         let cert = Revocation::create(&lost, 1);
-        revoke(&s, &cert).unwrap();
-        revoke(&s, &cert).unwrap();
+        revoke(&s, &at_home(&s), &cert).unwrap();
+        revoke(&s, &at_home(&s), &cert).unwrap();
         for rx in [&mut rx_lost, &mut rx_lobby] {
             assert_eq!(code(&rx.try_recv().ok()), Some(ErrorCode::Revoked));
         }
@@ -1161,7 +1274,7 @@ mod tests {
 
         let mut forged = Revocation::create(&Identity::generate().unwrap(), 1);
         forged.key = friend;
-        assert!(revoke(&s, &forged).is_err());
+        assert!(revoke(&s, &at_home(&s), &forged).is_err());
         assert!(s.state.lock().unwrap().rooms["방"].contains_key(&friend));
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
@@ -1274,7 +1387,8 @@ mod tests {
         })
         .unwrap();
         let mut limit = RateLimit::new(0.0, 1.0);
-        let mut find = || handle_client_message(&s, Place::Lobby, me, &text, &mut limit);
+        let seat = at_home(&s);
+        let mut find = || handle_client_message(&s, &seat, Place::Lobby, me, &text, &mut limit);
         assert!(matches!(find(), Some(ServerMessage::Found { .. })));
         assert_eq!(code(&find()), Some(ErrorCode::RateLimited));
     }
@@ -1293,7 +1407,8 @@ mod tests {
         let again = say(&s, Place::Room("방"), me, &join);
         assert_eq!(code(&again), Some(ErrorCode::BadRequest));
         let mut find = RateLimit::new(1.0, 1.0);
-        let junk = handle_client_message(&s, Place::Lobby, me, "{", &mut find);
+        let seat = at_home(&s);
+        let junk = handle_client_message(&s, &seat, Place::Lobby, me, "{", &mut find);
         assert_eq!(code(&junk), Some(ErrorCode::BadRequest));
         // 들어와 있는 채로도 폐기 증명서를 낼 수 있다
         let mut revocation = Revocation::create(&id, 1);
