@@ -233,7 +233,6 @@ pub struct ScreenCapture {
     stop: Arc<AtomicBool>,
     counters: Arc<CaptureCounters>,
     thread: Option<JoinHandle<()>>,
-    target: CaptureTarget,
 }
 
 impl ScreenCapture {
@@ -262,7 +261,6 @@ impl ScreenCapture {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(CaptureCounters::default());
-        let target = config.target.clone();
 
         // 캡처 객체는 스레드 안에서 만든다. 만들기 결과를 먼저 받아서 오류를 바로 돌려준다.
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
@@ -289,7 +287,6 @@ impl ScreenCapture {
                 stop,
                 counters,
                 thread: Some(thread),
-                target,
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -300,11 +297,6 @@ impl ScreenCapture {
                 Err(anyhow!("캡처 스레드가 갑자기 끝남"))
             }
         }
-    }
-
-    /// 찍고 있는 대상.
-    pub fn target(&self) -> &CaptureTarget {
-        &self.target
     }
 
     /// 지금까지의 숫자.

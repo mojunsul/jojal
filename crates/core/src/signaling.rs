@@ -235,16 +235,6 @@ impl SignalingClient {
         })
     }
 
-    /// 내 공개키.
-    pub fn me(&self) -> PublicKey {
-        self.inner.identity.public_key()
-    }
-
-    /// 이번 실행의 세션 값.
-    pub fn session(&self) -> &str {
-        &self.inner.session
-    }
-
     /// `to`에게 시그널을 서명해서 보낸다.
     pub fn send(&self, to: PublicKey, body: SignalBody) -> Result<()> {
         let inner = &self.inner;

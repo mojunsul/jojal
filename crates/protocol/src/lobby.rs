@@ -243,4 +243,105 @@ mod tests {
         }
         assert_eq!(g.last.len(), LobbyGuard::MAX_PEERS);
     }
+
+    #[test]
+    fn size_and_clock_limits_are_inclusive() {
+        let a = Identity::generate().unwrap();
+        let b = Identity::generate().unwrap();
+        let (ka, kb) = (a.public_key(), b.public_key());
+        let sent = 10 * MAX_CLOCK_SKEW_MS;
+        let env = signal(&a, &b, "s", 1, sent).seal(&a);
+        LobbySignal::open(&env, &ka, &kb, sent + MAX_CLOCK_SKEW_MS).unwrap();
+        LobbySignal::open(&env, &ka, &kb, sent - MAX_CLOCK_SKEW_MS).unwrap();
+
+        // JSON 뒤의 빈칸까지 서명해서 딱 2048바이트로 만든다
+        let sized = |len: usize| {
+            let mut payload = env.payload.clone();
+            payload.push_str(&" ".repeat(len - payload.len()));
+            let signature = a.sign(&signed_bytes(&payload));
+            Envelope { payload, signature }
+        };
+        LobbySignal::open(&sized(2048), &ka, &kb, sent).unwrap();
+        assert!(matches!(
+            LobbySignal::open(&sized(2049), &ka, &kb, sent),
+            Err(EnvelopeError::BadPayload(_))
+        ));
+    }
+
+    #[test]
+    fn guard_drops_same_time_message_of_another_session() {
+        let a = Identity::generate().unwrap();
+        let b = Identity::generate().unwrap();
+        let mut g = LobbyGuard::default();
+        assert!(g.is_new(&signal(&a, &b, "s1", 1, 100)));
+        assert!(!g.is_new(&signal(&a, &b, "s2", 1, 100)));
+        assert!(g.is_new(&signal(&a, &b, "s2", 1, 101)));
+    }
+
+    #[test]
+    fn full_guard_forgets_the_oldest_person_first() {
+        let b = Identity::generate().unwrap();
+        let mut g = LobbyGuard::default();
+        let people: Vec<_> = (0..LobbyGuard::MAX_PEERS)
+            .map(|_| Identity::generate().unwrap())
+            .collect();
+        for (i, p) in people.iter().enumerate() {
+            assert!(g.is_new(&signal(p, &b, "s", 1, i as u64)));
+        }
+        let newcomer = Identity::generate().unwrap();
+        assert!(g.is_new(&signal(&newcomer, &b, "s", 1, 5000)));
+        assert!(!g.last.contains_key(&people[0].public_key()));
+        assert!(g.last.contains_key(&people[1].public_key()));
+    }
+
+    #[test]
+    fn lobby_messages_keep_their_json_names() {
+        let key = Identity::generate().unwrap().public_key();
+        let n = || "가".to_owned();
+        for (body, want) in [
+            (
+                LobbyBody::Presence {
+                    nickname: n(),
+                    online: true,
+                    reply: false,
+                },
+                serde_json::json!({"kind": "presence", "nickname": "가", "online": true, "reply": false}),
+            ),
+            (
+                LobbyBody::FriendRequest { nickname: n() },
+                serde_json::json!({"kind": "friend_request", "nickname": "가"}),
+            ),
+            (
+                LobbyBody::FriendAccept { nickname: n() },
+                serde_json::json!({"kind": "friend_accept", "nickname": "가"}),
+            ),
+            (
+                LobbyBody::Ring {
+                    call: "c".into(),
+                    room: "r".into(),
+                    nickname: n(),
+                    others: 2,
+                },
+                serde_json::json!({"kind": "ring", "call": "c", "room": "r", "nickname": "가", "others": 2}),
+            ),
+            (
+                LobbyBody::RingCancel { call: "c".into() },
+                serde_json::json!({"kind": "ring_cancel", "call": "c"}),
+            ),
+            (
+                LobbyBody::RingReply {
+                    call: "c".into(),
+                    answer: RingAnswer::Busy,
+                },
+                serde_json::json!({"kind": "ring_reply", "call": "c", "answer": "busy"}),
+            ),
+            (
+                LobbyBody::Introduce { key, nickname: n() },
+                serde_json::json!({"kind": "introduce", "key": key.to_string(), "nickname": "가"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&body).unwrap(), want);
+            assert_eq!(serde_json::from_value::<LobbyBody>(want).unwrap(), body);
+        }
+    }
 }

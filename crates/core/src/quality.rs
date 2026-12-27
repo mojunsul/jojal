@@ -28,16 +28,6 @@ pub enum ShareCodec {
 }
 
 impl ShareCodec {
-    pub fn label(self) -> &'static str {
-        match self {
-            ShareCodec::Auto => "자동",
-            ShareCodec::H264 => "H.264",
-            ShareCodec::Vp8 => "VP8",
-            ShareCodec::Vp9 => "VP9",
-            ShareCodec::Av1 => "AV1",
-        }
-    }
-
     /// SDP 코덱 이름 (대문자). 자동이면 `None`.
     pub fn sdp_name(self) -> Option<&'static str> {
         match self {
@@ -63,14 +53,6 @@ pub enum ShareQuality {
 }
 
 impl ShareQuality {
-    pub fn label(self) -> &'static str {
-        match self {
-            ShareQuality::Balanced => "균형",
-            ShareQuality::Sharp => "선명하게",
-            ShareQuality::Smooth => "부드럽게",
-        }
-    }
-
     pub(crate) fn degradation(self) -> DegradationPreference {
         // libwebrtc 이름은 "지킬 것" 기준이다:
         // MaintainFramerate = 해상도를 낮춰 프레임 유지, MaintainResolution = 프레임을 낮춰 해상도 유지.
