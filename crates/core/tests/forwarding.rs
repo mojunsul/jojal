@@ -224,6 +224,11 @@ async fn forwarder_relays_ciphertext_and_hands_over() {
     // 포워더가 시작하고 솔이 직접 보내기를 멈출 때까지
     pump_all(&mut m, Duration::from_secs(4)).await;
 
+    // 보내는 중/멈춤을 가르는 문턱 (bps). 시험 영상은 느린 CI 기기(Mac)에서 연결당 90kbps쯤까지 내려가고,
+    // 멈춘 연결은 0에 가깝다.
+    const SENDING: f64 = 50_000.0;
+    const PAUSED: f64 = 20_000.0;
+
     // 5초 동안: 모두 솔의 화면을 받고, 솔은 준에게만 보내고, 준이 민·하에게 넘긴다.
     // 느린 CI 기기(Mac)에서는 네 명이 한 기기에 있어 시험 영상이 초당 5장쯤까지 떨어진다.
     let before: Vec<usize> = m.iter().map(|x| x.frames_of("솔")).collect();
@@ -241,13 +246,13 @@ async fn forwarder_relays_ciphertext_and_hands_over() {
             member.log
         );
     }
-    assert!(sol["준"] > 100_000.0, "솔 → 준 {sol:?}");
+    assert!(sol["준"] > SENDING, "솔 → 준 {sol:?}");
     assert!(
-        sol["민"] < 50_000.0 && sol["하"] < 50_000.0,
+        sol["민"] < PAUSED && sol["하"] < PAUSED,
         "솔이 민·하에게 직접 보내기를 멈추지 않음: {sol:?}"
     );
     assert!(
-        jun["민"] > 100_000.0 && jun["하"] > 100_000.0,
+        jun["민"] > SENDING && jun["하"] > SENDING,
         "준이 넘기지 않음: {jun:?}"
     );
     eprintln!("솔이 보냄 {sol:?}, 준이 넘김 {jun:?}");
@@ -273,10 +278,10 @@ async fn forwarder_relays_ciphertext_and_hands_over() {
         m[2].log
     );
     assert!(
-        sol["하"] < 50_000.0,
+        sol["하"] < PAUSED,
         "교대 뒤에도 솔이 하에게 직접 보냄: {sol:?}"
     );
-    assert!(min["하"] > 100_000.0, "민이 넘기지 않음: {min:?}");
+    assert!(min["하"] > SENDING, "민이 넘기지 않음: {min:?}");
     eprintln!("교대 뒤 솔이 보냄 {sol:?}, 민이 넘김 {min:?}");
 
     // 공유를 멈추면 넘기기도 멈춘다.
