@@ -280,7 +280,13 @@ pub(crate) fn screen_codecs(
         (None, Some(t)) => Some(t.to_ascii_uppercase()),
         (None, None) => None,
     };
-    let Some(chosen) = chosen.filter(|c| offered.iter().any(|o| o.eq_ignore_ascii_case(c))) else {
+    // 제안에 없거나, 내가 받을 수 없거나, 보조 항목(rtx 등)이면 남길 진짜 코덱이 없으므로 평소 순서를 쓴다.
+    let usable = |c: &String| {
+        !is_helper(c)
+            && offered.iter().any(|o| o.eq_ignore_ascii_case(c))
+            && sorted.iter().any(|cap| cap_name(cap) == *c)
+    };
+    let Some(chosen) = chosen.filter(usable) else {
         return sorted;
     };
     sorted
@@ -787,6 +793,20 @@ mod tests {
             ))[0],
             "H264"
         );
+        // 상대가 고른 것이 내가 못 받는 코덱이거나 보조 항목이면 평소 순서
+        let offered: Vec<String> = ["VP9", "H264", "RTX"].map(String::from).to_vec();
+        for theirs in ["VP9", "rtx"] {
+            assert_eq!(
+                names(screen_codecs(
+                    windows_caps(),
+                    ShareCodec::Auto,
+                    &i,
+                    Some((Some(theirs), &offered))
+                ))[0],
+                "H264",
+                "{theirs}"
+            );
+        }
     }
 
     #[test]
