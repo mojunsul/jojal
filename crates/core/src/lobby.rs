@@ -4,9 +4,8 @@
 //! UI는 [`LobbyHandle`]로 일을 시키고 [`LobbyEvent`]를 받아 보여 주기만 한다. 서버 주소, 방 이름,
 //! 공개키는 여기서 알아서 다루므로 사용자가 만질 일이 없다.
 //!
-//! **서버:** 직접 넣은 서버와 같은 집에서 찾은 서버에 모두 붙는다. 붙을 곳이 하나도 없으면 이 앱이
-//! 서버를 켠다([`crate::lan`]). 두 앱이 동시에 켜져 서버가 둘이 되어도, 모두가 모든 서버에 붙으므로
-//! 서로 만난다. 어느 서버도 믿지 않는다: 메시지는 모두 신원 키로 서명된다.
+//! **서버:** 모두가 정해진 서버 한 곳([`SERVER`])에만 붙는다. 끊기면 저절로 다시 붙는다.
+//! 서버를 믿지는 않는다: 메시지는 모두 신원 키로 서명된다.
 //!
 //! **친구 요청:** 닉네임#태그로 키를 찾고, 받은 키에서 태그를 다시 계산해 맞을 때만 요청을 보낸다.
 //! 상대가 받아들여야 서로 추가된다. 그 뒤로는 저장한 공개키만 믿는다.
@@ -14,14 +13,12 @@
 //! **전화:** 거는 쪽이 아무도 모르는 임의의 방을 만들고, 방 이름을 서명해 친구에게만 보낸다.
 //! 받으면 그 방에 들어간다. 방에서도 서로 친구인 사람만 연결된다([`crate::call`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use futures_util::{SinkExt, StreamExt};
-use jojal_protocol::discovery::DEFAULT_PORT;
 use jojal_protocol::handle::{clean_nickname, same_nickname};
 use jojal_protocol::lobby::{LobbyBody, LobbyGuard, LobbySignal, RingAnswer};
 use jojal_protocol::wire::{online_signing_bytes, ClientMessage, ServerMessage};
@@ -33,7 +30,6 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::lan::{discover, FoundServer, HostedServer};
 use crate::profile::{Friends, Profile, SentRequest, Social};
 use crate::signaling::{now_ms, open, random_hex, recv, Pacer, SEND_BURST, SEND_RATE};
 
@@ -45,8 +41,6 @@ const PRESENCE_TIMEOUT: Duration = Duration::from_secs(50);
 const REQUEST_EVERY: Duration = Duration::from_secs(10);
 /// 한 번에 찾아볼 요청 수 (서버의 찾기 속도 제한보다 낮게).
 const FINDS_PER_ROUND: usize = 3;
-/// 이미 붙은 서버의 다른 주소에 다시 붙어 보기까지의 시간.
-const TWIN_RETRY: Duration = Duration::from_secs(60);
 /// 전화를 다시 울리는 간격과, 안 받으면 그만두는 시간.
 const RING_EVERY: Duration = Duration::from_secs(3);
 const RING_TIMEOUT: Duration = Duration::from_secs(45);
@@ -62,34 +56,19 @@ const MAX_INTRODUCTIONS: usize = MAX_ROOM_PEERS;
 /// 모르는 사람의 메시지를 받는 속도 (초당, 몰아서).
 const STRANGER_RATE: f64 = 1.0;
 const STRANGER_BURST: f64 = 10.0;
-/// 같은 집에서 서버를 찾을 때 답을 기다리는 시간과 간격.
-const DISCOVERY_WAIT: Duration = Duration::from_millis(700);
-const DISCOVERY_EVERY: Duration = Duration::from_secs(15);
-const DISCOVERY_RETRY: Duration = Duration::from_secs(1);
-/// 같은 집에서 찾아 저절로 붙는 서버 수. 누군가 가짜 서버를 계속 늘려도 접속이 끝없이 늘지 않게 한다.
-const MAX_LAN_CONNS: usize = 8;
 /// 서버가 이만큼 아무 말이 없으면 끊긴 것으로 본다 (서버는 20초마다 ping을 보낸다).
 const SERVER_SILENCE: Duration = Duration::from_secs(50);
+
+/// 앱이 접속하는 시그널링 서버. 앱 화면이나 실행 옵션으로는 바꿀 수 없다.
+pub const SERVER: &str = "wss://jojal.mojunsul.com";
 
 /// 로비를 시작할 때 정하는 것.
 #[derive(Debug, Clone)]
 pub struct LobbyOptions {
     /// 닉네임을 아직 정하지 않았을 때 임시로 쓸 이름
     pub default_nickname: String,
-    /// 이 앱이 서버가 될 때 들을 주소
-    pub listen: SocketAddr,
-    /// 같은 집에서 서버를 찾을 때 쓰는 UDP 포트
-    pub discovery_port: u16,
-}
-
-impl Default for LobbyOptions {
-    fn default() -> Self {
-        Self {
-            default_nickname: String::new(),
-            listen: SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_PORT)),
-            discovery_port: DEFAULT_PORT,
-        }
-    }
+    /// 접속할 서버. 앱은 [`SERVER`], 시험은 이 컴퓨터에 켠 서버를 쓴다.
+    pub server: String,
 }
 
 /// 친구 한 명의 상태.
@@ -99,8 +78,8 @@ pub struct FriendStatus {
     pub name: String,
     pub key: PublicKey,
     pub tag: Tag,
-    /// 친구 앱이 켜져 있고 서로 닿는 서버. 전화를 걸 때 이 서버의 방을 쓴다.
-    pub server: Option<String>,
+    /// 친구 앱이 켜져 있는지
+    pub online: bool,
 }
 
 /// 받은 친구 요청이나, 통화 중인 친구가 소개한 사람.
@@ -132,13 +111,8 @@ pub struct LobbyState {
     pub sent: Vec<SentStatus>,
     /// 차단한 사람 이름
     pub blocked: Vec<String>,
-    /// 붙어 있는 서버 주소
-    pub connected: Vec<String>,
-    /// 직접 넣은 서버
-    pub servers: Vec<String>,
-    pub lan: bool,
-    /// 이 앱이 서버 역할을 하고 있는지
-    pub hosting: bool,
+    /// 서버에 붙어 있는지
+    pub connected: bool,
 }
 
 /// 걸려 온 전화.
@@ -149,7 +123,6 @@ pub struct IncomingCall {
     pub key: PublicKey,
     /// 거는 사람 말고 이미 통화 중인 사람 수
     pub others: u32,
-    pub server: String,
     pub room: String,
 }
 
@@ -162,7 +135,7 @@ pub enum RingResult {
     NoAnswer,
     /// 친구 앱이 꺼져 있음
     Offline,
-    /// 친구가 지금 통화하는 서버에 붙어 있지 않음
+    /// 통화하던 방이 서버에서 사라져 부를 수 없음 ([`CallPlace::server_lost`])
     Unreachable,
 }
 
@@ -204,8 +177,9 @@ pub enum LobbyEvent {
 /// 지금 통화 중인 곳.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallPlace {
-    pub server: String,
     pub room: String,
+    /// 통화 중에 서버가 꺼졌는지. 서버가 다시 떠도 그 방은 없으므로 더는 부를 수 없다.
+    pub server_lost: bool,
     /// 연결된 친구 이름
     pub members: Vec<String>,
 }
@@ -213,10 +187,7 @@ pub struct CallPlace {
 #[derive(Debug)]
 enum Command {
     SetNickname(String),
-    SetServers(Vec<String>),
-    SetLan(bool),
     AddFriend(Handle),
-    AddFriendKey(String, PublicKey),
     CancelRequest(Handle),
     AnswerRequest(PublicKey, bool),
     AnswerIntroduction(PublicKey, bool),
@@ -246,34 +217,9 @@ impl LobbyHandle {
         Ok(())
     }
 
-    /// 직접 쓰는 서버 목록을 정한다 (서버 PC 등). `192.168.0.10`처럼 주소만 넣어도 된다.
-    pub fn set_servers(&self, servers: &[String]) -> Result<()> {
-        let list = servers
-            .iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| normalize_server(s))
-            .collect::<Result<Vec<_>>>()?;
-        self.send(Command::SetServers(list));
-        Ok(())
-    }
-
-    /// 같은 집에서 서버를 찾고, 없으면 이 앱이 서버가 될지 정한다.
-    pub fn set_lan(&self, on: bool) {
-        self.send(Command::SetLan(on));
-    }
-
     /// `닉네임#태그`로 친구 요청을 보낸다. 상대 앱이 꺼져 있으면 켜질 때까지 기다렸다가 보낸다.
     pub fn add_friend(&self, handle: &str) -> Result<()> {
         self.send(Command::AddFriend(handle.parse()?));
-        Ok(())
-    }
-
-    /// 공개키로 바로 친구에 넣는다 (CLI를 쓰는 친구 등). 상대도 나를 넣어야 연결된다.
-    pub fn add_friend_key(&self, name: &str, key: &str) -> Result<()> {
-        let key = key
-            .parse()
-            .map_err(|_| anyhow!("공개키 형식이 틀렸어요. 43자를 그대로 넣어 주세요"))?;
-        self.send(Command::AddFriendKey(name.trim().to_owned(), key));
         Ok(())
     }
 
@@ -337,67 +283,6 @@ pub fn new_room() -> Result<String> {
     Ok(format!("call-{}", random_hex()?))
 }
 
-/// 사용자가 넣은 서버 주소를 `ws://호스트:포트`나 `wss://도메인`으로 다듬는다.
-///
-/// `jojal.example.com`처럼 공개 도메인만 넣으면 인터넷에 연 서버로 보고 `wss://`로 읽는다.
-/// IP 주소, 집 안이나 Tailscale에서 쓰는 이름, 포트를 붙인 주소는 `ws://`로 읽는다.
-pub fn normalize_server(s: &str) -> Result<String> {
-    let s = s.trim();
-    let (scheme, rest) = match s.split_once("://") {
-        Some((scheme @ ("ws" | "wss"), rest)) => (scheme, rest),
-        Some(_) => {
-            bail!("서버 주소는 ws://나 wss://로 시작해야 해요 (예: wss://jojal.example.com)")
-        }
-        None if is_public_domain(s.trim_end_matches('/')) => ("wss", s),
-        None => ("ws", s),
-    };
-    let rest = rest.trim_end_matches('/');
-    let ok = !rest.is_empty()
-        && rest.len() <= 200
-        && rest
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']' | '/'));
-    if !ok {
-        bail!("서버 주소를 읽을 수 없어요 (예: 192.168.0.10, jojal.example.com)");
-    }
-    let has_port = rest
-        .rsplit(']')
-        .next()
-        .is_some_and(|tail| tail.contains(':'));
-    // 호스트 이름은 대소문자를 가리지 않는다. 같은 서버가 두 주소로 보이지 않게 맞춘다.
-    let rest = match rest.split_once('/') {
-        Some((host, path)) => format!("{}/{path}", host.to_ascii_lowercase()),
-        None => rest.to_ascii_lowercase(),
-    };
-    Ok(if scheme == "ws" && !has_port && !rest.contains('/') {
-        format!("ws://{rest}:{DEFAULT_PORT}")
-    } else {
-        format!("{scheme}://{rest}")
-    })
-}
-
-/// 인터넷에서 쓰는 도메인 이름인지. 집 안에서만 통하는 이름과 IP 주소는 아니다.
-fn is_public_domain(host: &str) -> bool {
-    const HOME_ONLY: [&str; 7] = [
-        ".local",
-        ".lan",
-        ".home",
-        ".home.arpa",
-        ".internal",
-        ".localdomain",
-        ".ts.net", // Tailscale MagicDNS
-    ];
-    let host = host.to_ascii_lowercase();
-    let is_name = host
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
-    // 맨 끝이 숫자면 IPv4 주소다.
-    let has_domain = host
-        .rsplit_once('.')
-        .is_some_and(|(_, last)| last.starts_with(|c: char| c.is_ascii_alphabetic()));
-    is_name && has_domain && !HOME_ONLY.iter().any(|end| host.ends_with(end))
-}
-
 /// 로비를 시작한다. 반드시 tokio 런타임 안에서 부른다.
 pub fn start_lobby(
     identity: Arc<Identity>,
@@ -412,13 +297,12 @@ pub fn start_lobby(
     Ok((LobbyHandle { commands: cmd_tx }, ev_rx))
 }
 
-/// 서버 접속 하나.
+/// 서버 접속.
 struct Conn {
-    url: String,
-    /// 직접 넣은 서버인지 (끊기면 계속 다시 붙는다)
-    manual: bool,
-    /// 로비에 들어갔으면 서버가 알려 준 값
-    server: Option<String>,
+    /// 붙을 때마다 새로 정하는 번호. 이미 버린 접속에서 늦게 온 소식을 가려낸다.
+    id: u64,
+    /// 로비에 들어갔는지
+    up: bool,
     out: mpsc::UnboundedSender<ClientMessage>,
     task: JoinHandle<()>,
 }
@@ -430,7 +314,7 @@ impl Drop for Conn {
 }
 
 enum ConnEvent {
-    Up { server: String },
+    Up,
     Relay { from: PublicKey, envelope: Envelope },
     Found { tag: Tag, keys: Vec<PublicKey> },
     Down { reason: String },
@@ -440,7 +324,6 @@ enum ConnEvent {
 struct Ringing {
     call: String,
     key: PublicKey,
-    conn: u64,
     started: Instant,
     next: Instant,
 }
@@ -448,7 +331,6 @@ struct Ringing {
 /// 걸려 온 전화.
 struct Incoming {
     info: IncomingCall,
-    conn: u64,
     heard: Instant,
 }
 
@@ -462,18 +344,18 @@ struct Lobby {
     options: LobbyOptions,
     /// 친구 태그 (계산이 느려서 기억해 둔다)
     tags: HashMap<PublicKey, Tag>,
-    host: Option<HostedServer>,
-    conns: BTreeMap<u64, Conn>,
+    conn: Option<Conn>,
     next_conn: u64,
-    /// 직접 넣은 서버에 다시 붙을 시각과 연달아 실패한 횟수
-    retry: HashMap<String, (Instant, u32)>,
+    /// 서버에 다시 붙을 시각과 연달아 실패한 횟수
+    retry_at: Instant,
+    fails: u32,
     conn_tx: mpsc::UnboundedSender<(u64, ConnEvent)>,
     session: String,
     seq: u64,
     guard: LobbyGuard,
     strangers: Pacer,
-    /// 친구 소식을 마지막으로 들은 시각 (접속별)
-    seen: HashMap<PublicKey, HashMap<u64, Instant>>,
+    /// 친구 소식을 마지막으로 들은 시각
+    seen: HashMap<PublicKey, Instant>,
     /// 친구가 스스로 알린 닉네임
     nicknames: HashMap<PublicKey, String>,
     requests: Vec<Person>,
@@ -491,11 +373,6 @@ struct Lobby {
     find_turn: usize,
     next_presence: Instant,
     next_requests: Instant,
-    next_discovery: Instant,
-    /// 연달아 아무 서버도 찾지 못한 횟수
-    empty_discoveries: u32,
-    /// 앱 안에서 서버를 켜지 못한 횟수
-    host_failures: u32,
     last_state: Option<LobbyState>,
     events: mpsc::UnboundedSender<LobbyEvent>,
 }
@@ -519,10 +396,10 @@ impl Lobby {
             profile,
             options,
             tags: HashMap::new(),
-            host: None,
-            conns: BTreeMap::new(),
+            conn: None,
             next_conn: 0,
-            retry: HashMap::new(),
+            retry_at: Instant::now(),
+            fails: 0,
             conn_tx,
             session: random_hex()?,
             seq: 0,
@@ -542,9 +419,6 @@ impl Lobby {
             find_turn: 0,
             next_presence: Instant::now(),
             next_requests: Instant::now(),
-            next_discovery: Instant::now(),
-            empty_discoveries: 0,
-            host_failures: 0,
             last_state: None,
             events,
         })
@@ -555,8 +429,6 @@ impl Lobby {
         mut commands: mpsc::UnboundedReceiver<Command>,
         mut conn_events: mpsc::UnboundedReceiver<(u64, ConnEvent)>,
     ) {
-        let (found_tx, mut found_rx) = mpsc::unbounded_channel::<Vec<FoundServer>>();
-        let mut discovering = false;
         self.explain_outdated_requests();
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -568,27 +440,13 @@ impl Lobby {
                     Some(cmd) => self.on_command(cmd),
                 },
                 Some((id, ev)) = conn_events.recv() => self.on_conn_event(id, ev),
-                Some(found) = found_rx.recv() => {
-                    discovering = false;
-                    self.on_discovered(found).await;
-                }
-                _ = tick.tick() => {
-                    let now = Instant::now();
-                    if self.social.lan && !discovering && now >= self.next_discovery {
-                        discovering = true;
-                        let (tx, port) = (found_tx.clone(), self.options.discovery_port);
-                        tokio::spawn(async move {
-                            let _ = tx.send(discover(port, DISCOVERY_WAIT).await);
-                        });
-                    }
-                    self.on_tick(now);
-                }
+                _ = tick.tick() => self.on_tick(Instant::now()),
             }
         }
         // 켜져 있는 친구들에게 꺼진다고 알린다.
         self.stop_ringing(|_| true);
         for key in self.online_friends() {
-            self.send_presence(key, false, false, None);
+            self.send_presence(key, false, false);
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
@@ -625,10 +483,7 @@ impl Lobby {
                 .into_iter()
                 .map(|f| FriendStatus {
                     tag: self.tag(f.key),
-                    server: self
-                        .reachable(&f.key)
-                        .and_then(|c| self.conns.get(&c))
-                        .map(|c| c.url.clone()),
+                    online: self.is_online(&f.key),
                     name: f.name,
                     key: f.key,
                 })
@@ -650,15 +505,7 @@ impl Lobby {
                 .iter()
                 .map(|b| b.name.clone())
                 .collect(),
-            connected: self
-                .conns
-                .values()
-                .filter(|c| c.server.is_some())
-                .map(|c| c.url.clone())
-                .collect(),
-            servers: self.social.servers.clone(),
-            lan: self.social.lan,
-            hosting: self.host.is_some(),
+            connected: self.is_up(),
         };
         if self.last_state.as_ref() != Some(&state) {
             self.last_state = Some(state.clone());
@@ -698,160 +545,65 @@ impl Lobby {
 
     // ── 서버 접속 ──
 
-    fn connect(&mut self, url: String, manual: bool) {
-        if self.conns.values().any(|c| c.url == url) {
-            return;
-        }
+    fn connect(&mut self) {
         let id = self.next_conn;
         self.next_conn += 1;
         let (out, out_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(run_conn(
             id,
-            url.clone(),
+            self.options.server.clone(),
             self.identity.clone(),
             self.nickname(),
             out_rx,
             self.conn_tx.clone(),
         ));
-        self.conns.insert(
+        self.conn = Some(Conn {
             id,
-            Conn {
-                url,
-                manual,
-                server: None,
-                out,
-                task,
-            },
-        );
+            up: false,
+            out,
+            task,
+        });
     }
 
-    fn drop_conn(&mut self, id: u64) {
-        self.conns.remove(&id);
-        for seen in self.seen.values_mut() {
-            seen.remove(&id);
-        }
+    fn drop_conn(&mut self) {
+        self.conn = None;
+        self.seen.clear();
     }
 
-    fn any_up(&self) -> bool {
-        self.conns.values().any(|c| c.server.is_some())
-    }
-
-    async fn on_discovered(&mut self, found: Vec<FoundServer>) {
-        if !self.social.lan {
-            return;
-        }
-        for f in found {
-            // 이미 다른 주소로 붙어 있는 서버(내가 켠 것 포함)는 건너뛴다.
-            let known = self
-                .conns
-                .values()
-                .any(|c| c.server.as_deref() == Some(&f.id) || c.url == f.url)
-                || self.host.as_ref().is_some_and(|h| h.id == f.id);
-            let lan_conns = self.conns.values().filter(|c| !c.manual).count();
-            if !known && lan_conns < MAX_LAN_CONNS {
-                self.connect(f.url, false);
-            }
-        }
-        if !self.conns.values().any(|c| !c.manual || c.server.is_some()) {
-            self.empty_discoveries += 1;
-            // 직접 넣은 서버가 있으면 거기에 붙을 시간을 조금 더 준다.
-            let patience = if self.social.servers.is_empty() { 1 } else { 4 };
-            if self.host.is_none() && self.empty_discoveries >= patience {
-                self.start_host().await;
-            }
-        } else {
-            self.empty_discoveries = 0;
-        }
-        if let Some(h) = &self.host {
-            let url = h.local_url();
-            self.connect(url, false);
-        }
-        self.next_discovery = Instant::now()
-            + if self.any_up() {
-                DISCOVERY_EVERY
-            } else {
-                DISCOVERY_RETRY
-            };
-    }
-
-    async fn start_host(&mut self) {
-        match HostedServer::start(self.options.listen, self.options.discovery_port).await {
-            Ok(h) => {
-                log::info!("같은 집에 서버가 없어 이 앱이 서버를 켬 (포트 {})", h.port);
-                self.host_failures = 0;
-                self.host = Some(h);
-            }
-            Err(e) => {
-                log::warn!("앱 안에서 서버를 켜지 못함: {e:#}");
-                // 옆 앱이 한발 먼저 켰으면 곧 그 서버를 찾는다. 계속 안 될 때만 알린다.
-                self.host_failures += 1;
-                if self.host_failures == 3 {
-                    self.notice(format!("친구와 이어 줄 서버를 켜지 못했어요: {e:#}"));
-                }
-            }
-        }
+    fn is_up(&self) -> bool {
+        self.conn.as_ref().is_some_and(|c| c.up)
     }
 
     fn on_conn_event(&mut self, id: u64, ev: ConnEvent) {
-        if !self.conns.contains_key(&id) {
+        let Some(conn) = self.conn.as_mut().filter(|c| c.id == id) else {
             return;
-        }
+        };
         match ev {
-            ConnEvent::Up { server } => {
-                // 같은 서버에 다른 주소로 이미 붙어 있으면 하나만 남긴다 (직접 넣은 쪽을 남긴다).
-                let twin = self
-                    .conns
-                    .iter()
-                    .find(|(other, c)| **other != id && c.server.as_ref() == Some(&server))
-                    .map(|(other, c)| (*other, c.manual));
-                let manual = self.conns[&id].manual;
-                match twin {
-                    Some((_, true)) => {
-                        // 주소만 다른 같은 서버다. 바로 다시 붙어 봐야 또 버리게 된다.
-                        let c = &self.conns[&id];
-                        if c.manual {
-                            self.retry
-                                .insert(c.url.clone(), (Instant::now() + TWIN_RETRY, 0));
-                        }
-                        return self.drop_conn(id);
-                    }
-                    Some((_, false)) if !manual => return self.drop_conn(id),
-                    Some((other, false)) => self.drop_conn(other),
-                    None => {}
-                }
-                if let Some(c) = self.conns.get_mut(&id) {
-                    log::info!("로비에 붙음: {}", c.url);
-                    self.retry.remove(&c.url);
-                    c.server = Some(server);
-                }
+            ConnEvent::Up => {
+                log::info!("로비에 붙음: {}", self.options.server);
+                conn.up = true;
+                self.fails = 0;
                 for key in self.friend_keys() {
-                    self.send_presence(key, true, true, Some(id));
+                    self.send_presence(key, true, true);
                 }
                 self.next_requests = Instant::now();
             }
             ConnEvent::Down { reason } => {
-                let c = &self.conns[&id];
-                log::info!("로비 접속 끊김 ({}): {reason}", c.url);
-                if c.manual {
-                    // 이 서버의 다른 주소는 붙어 봤던 곳이니(실패 0번) 기다리지 않고 써 본다.
-                    self.retry.retain(|_, (_, fails)| *fails > 0);
-                    let fails = self.retry.get(&c.url).map_or(0, |(_, n)| *n);
-                    let wait = Duration::from_secs((2u64 << fails.min(4)).min(30));
-                    self.retry
-                        .insert(c.url.clone(), (Instant::now() + wait, fails + 1));
-                }
-                self.drop_conn(id);
-                self.next_discovery = Instant::now();
+                log::info!("로비 접속 끊김 ({}): {reason}", self.options.server);
+                let wait = Duration::from_secs((2u64 << self.fails.min(4)).min(30));
+                self.retry_at = Instant::now() + wait;
+                self.fails += 1;
+                self.drop_conn();
             }
-            ConnEvent::Relay { from, envelope } => self.on_relay(id, from, &envelope),
+            ConnEvent::Relay { from, envelope } => self.on_relay(from, &envelope),
             ConnEvent::Found { tag, keys } => self.on_found(tag, keys),
         }
     }
 
     // ── 보내기 ──
 
-    /// 서명해서 보낸다. `via`가 없으면 붙어 있는 모든 서버로 보낸다 (받는 쪽이 겹친 것을 버린다).
-    fn send(&mut self, to: PublicKey, body: LobbyBody, via: Option<u64>) {
+    /// 서명해서 보낸다. 서버에 붙어 있지 않으면 버린다.
+    fn send(&mut self, to: PublicKey, body: LobbyBody) {
         self.seq += 1;
         let envelope = LobbySignal {
             from: self.me,
@@ -862,17 +614,16 @@ impl Lobby {
             body,
         }
         .seal(&self.identity);
-        for (id, c) in &self.conns {
-            if c.server.is_some() && via.is_none_or(|v| v == *id) {
-                let _ = c.out.send(ClientMessage::Relay {
-                    to,
-                    envelope: envelope.clone(),
-                });
-            }
+        self.tell_server(ClientMessage::Relay { to, envelope });
+    }
+
+    fn tell_server(&self, msg: ClientMessage) {
+        if let Some(c) = self.conn.as_ref().filter(|c| c.up) {
+            let _ = c.out.send(msg);
         }
     }
 
-    fn send_presence(&mut self, to: PublicKey, online: bool, reply: bool, via: Option<u64>) {
+    fn send_presence(&mut self, to: PublicKey, online: bool, reply: bool) {
         let nickname = self.nickname();
         self.send(
             to,
@@ -881,7 +632,6 @@ impl Lobby {
                 online,
                 reply,
             },
-            via,
         );
     }
 
@@ -889,33 +639,24 @@ impl Lobby {
         self.friends.friends.iter().map(|f| f.key).collect()
     }
 
-    /// 친구와 서로 닿는 접속. 직접 넣은 서버(오래 켜져 있는 쪽)를 먼저 고른다.
-    fn reachable(&self, key: &PublicKey) -> Option<u64> {
-        let now = Instant::now();
+    fn is_online(&self, key: &PublicKey) -> bool {
         self.seen
-            .get(key)?
-            .iter()
-            .filter(|(_, at)| now.duration_since(**at) < PRESENCE_TIMEOUT)
-            .filter_map(|(id, _)| self.conns.get(id).map(|c| (!c.manual, *id)))
-            .min()
-            .map(|(_, id)| id)
+            .get(key)
+            .is_some_and(|at| at.elapsed() < PRESENCE_TIMEOUT)
     }
 
     fn online_friends(&self) -> Vec<PublicKey> {
         self.friend_keys()
             .into_iter()
-            .filter(|k| self.reachable(k).is_some())
+            .filter(|k| self.is_online(k))
             .collect()
     }
 
     // ── 시간이 지나면 하는 일 ──
 
     fn on_tick(&mut self, now: Instant) {
-        // 직접 넣은 서버에 다시 붙기
-        for url in self.social.servers.clone() {
-            if self.retry.get(&url).is_none_or(|(at, _)| now >= *at) {
-                self.connect(url, true);
-            }
+        if self.conn.is_none() && now >= self.retry_at {
+            self.connect();
         }
         if now >= self.next_presence {
             self.next_presence = now + PRESENCE_EVERY;
@@ -925,11 +666,11 @@ impl Lobby {
             }
             for key in self.friend_keys() {
                 // 아직 모르는 친구에게는 답을 달라고 한다.
-                let reply = self.reachable(&key).is_none();
-                self.send_presence(key, true, reply, None);
+                let reply = !self.is_online(&key);
+                self.send_presence(key, true, reply);
             }
         }
-        if now >= self.next_requests && self.any_up() {
+        if now >= self.next_requests && self.is_up() {
             self.next_requests = now + REQUEST_EVERY;
             self.push_requests();
         }
@@ -958,7 +699,6 @@ impl Lobby {
                 LobbyBody::FriendRequest {
                     nickname: nickname.clone(),
                 },
-                None,
             );
         }
         let unknown: Vec<Handle> = self
@@ -970,12 +710,10 @@ impl Lobby {
             .collect();
         for i in 0..unknown.len().min(FINDS_PER_ROUND) {
             let h = &unknown[(self.find_turn + i) % unknown.len()];
-            for c in self.conns.values().filter(|c| c.server.is_some()) {
-                let _ = c.out.send(ClientMessage::Find {
-                    nickname: h.nickname.clone(),
-                    tag: h.tag,
-                });
-            }
+            self.tell_server(ClientMessage::Find {
+                nickname: h.nickname.clone(),
+                tag: h.tag,
+            });
         }
         self.find_turn = self.find_turn.wrapping_add(FINDS_PER_ROUND);
     }
@@ -1042,7 +780,7 @@ impl Lobby {
         match self.edit_friends(|f| f.add_handle(handle, key)) {
             Ok(name) => {
                 self.emit(LobbyEvent::FriendAdded { name, key });
-                self.send_presence(key, true, true, None);
+                self.send_presence(key, true, true);
             }
             Err(e) => self.notice(format!("친구를 추가하지 못했어요: {e:#}")),
         }
@@ -1051,14 +789,14 @@ impl Lobby {
     fn accept_request(&mut self, key: PublicKey, handle: &Handle) {
         self.become_friends(key, handle);
         let nickname = self.nickname();
-        self.send(key, LobbyBody::FriendAccept { nickname }, None);
+        self.send(key, LobbyBody::FriendAccept { nickname });
     }
 
-    fn on_friend_request(&mut self, conn: u64, from: PublicKey, nickname: &str) {
+    fn on_friend_request(&mut self, from: PublicKey, nickname: &str) {
         if self.friends.contains(&from) {
             // 상대가 내 답을 못 받았거나 나를 지웠다가 다시 추가하는 중.
             let nickname = self.nickname();
-            self.send(from, LobbyBody::FriendAccept { nickname }, Some(conn));
+            self.send(from, LobbyBody::FriendAccept { nickname });
             return;
         }
         if self.social.declined.contains(&from) || self.requests.iter().any(|r| r.key == from) {
@@ -1094,7 +832,7 @@ impl Lobby {
 
     // ── 받은 메시지 ──
 
-    fn on_relay(&mut self, conn: u64, from: PublicKey, envelope: &Envelope) {
+    fn on_relay(&mut self, from: PublicKey, envelope: &Envelope) {
         if from == self.me || self.friends.is_blocked(&from) {
             return;
         }
@@ -1115,17 +853,13 @@ impl Lobby {
             }
         };
         if is_friend {
-            // 겹쳐 온 메시지라도 이 서버로 닿는다는 뜻이므로 먼저 적어 둔다.
-            self.seen
-                .entry(from)
-                .or_default()
-                .insert(conn, Instant::now());
+            self.seen.insert(from, Instant::now());
         }
         if !self.guard.is_new(&signal) {
             return;
         }
         match signal.body {
-            LobbyBody::FriendRequest { nickname } => self.on_friend_request(conn, from, &nickname),
+            LobbyBody::FriendRequest { nickname } => self.on_friend_request(from, &nickname),
             LobbyBody::FriendAccept { nickname } if !is_friend => {
                 // 내가 요청한 키가 보낸 답만 받는다.
                 let sent = self.social.sent.iter().find(|s| s.key == Some(from));
@@ -1147,12 +881,12 @@ impl Lobby {
                 if !online {
                     self.seen.remove(&from);
                 } else if reply {
-                    self.send_presence(from, true, false, Some(conn));
+                    self.send_presence(from, true, false);
                 }
             }
             LobbyBody::Ring {
                 call, room, others, ..
-            } => self.on_ring(conn, from, call, room, others),
+            } => self.on_ring(from, call, room, others),
             LobbyBody::RingCancel { call } => {
                 if let Some(i) = self
                     .incoming
@@ -1189,42 +923,38 @@ impl Lobby {
 
     // ── 전화 ──
 
-    fn on_ring(&mut self, conn: u64, from: PublicKey, call: String, room: String, others: u32) {
+    fn on_ring(&mut self, from: PublicKey, call: String, room: String, others: u32) {
         if call.len() > 64 || !is_valid_room_name(&room) {
             return;
         }
         if let Some((_, answer)) = self.answered.iter().find(|(c, _)| *c == call) {
             // 답이 사라졌을 수 있으니 같은 답을 다시 보낸다.
             let answer = *answer;
-            self.send(from, LobbyBody::RingReply { call, answer }, Some(conn));
+            self.send(from, LobbyBody::RingReply { call, answer });
             return;
         }
         if let Some(i) = self.incoming.iter_mut().find(|i| i.info.call == call) {
             i.heard = Instant::now();
             return;
         }
-        let Some(server) = self.conns.get(&conn).map(|c| c.url.clone()) else {
-            return;
-        };
         let info = IncomingCall {
             call: call.clone(),
             name: self.friends.display_name(&from),
             key: from,
             others: others.min(MAX_ROOM_PEERS as u32),
-            server,
             room,
         };
         if let Some(place) = &self.place {
             if place.room == info.room {
-                self.reply_ring(conn, from, call, RingAnswer::Accepted);
+                self.reply_ring(from, call, RingAnswer::Accepted);
             } else if place.members.is_empty() && self.ringing.iter().any(|r| r.key == from) {
                 // 서로 동시에 전화를 걸었다. 키가 작은 쪽의 방으로 모인다.
                 if self.me > from {
-                    self.reply_ring(conn, from, call, RingAnswer::Accepted);
+                    self.reply_ring(from, call, RingAnswer::Accepted);
                     self.emit(LobbyEvent::JoinInstead(info));
                 }
             } else {
-                self.reply_ring(conn, from, call, RingAnswer::Busy);
+                self.reply_ring(from, call, RingAnswer::Busy);
                 if !self.rings_too_often(from) {
                     self.emit(LobbyEvent::MissedWhileBusy { name: info.name });
                 }
@@ -1232,12 +962,11 @@ impl Lobby {
             return;
         }
         if self.rings_too_often(from) {
-            self.reply_ring(conn, from, call, RingAnswer::Declined);
+            self.reply_ring(from, call, RingAnswer::Declined);
             return;
         }
         self.incoming.push(Incoming {
             info: info.clone(),
-            conn,
             heard: Instant::now(),
         });
         self.emit(LobbyEvent::IncomingCall(info));
@@ -1255,12 +984,12 @@ impl Lobby {
         false
     }
 
-    fn reply_ring(&mut self, conn: u64, to: PublicKey, call: String, answer: RingAnswer) {
+    fn reply_ring(&mut self, to: PublicKey, call: String, answer: RingAnswer) {
         if self.answered.len() >= 32 {
             self.answered.pop_front();
         }
         self.answered.push_back((call.clone(), answer));
-        self.send(to, LobbyBody::RingReply { call, answer }, Some(conn));
+        self.send(to, LobbyBody::RingReply { call, answer });
     }
 
     fn ring(&mut self, name: &str) {
@@ -1277,7 +1006,7 @@ impl Lobby {
         if self.ringing.iter().any(|r| r.key == key) || place.members.iter().any(|m| m == name) {
             return;
         }
-        if self.reachable(&key).is_none() {
+        if !self.is_online(&key) {
             return self.emit(result(RingResult::Offline));
         }
         if place.members.is_empty() {
@@ -1285,29 +1014,20 @@ impl Lobby {
             if let Some(pos) = self.incoming.iter().position(|i| i.info.key == key) {
                 let i = self.incoming.remove(pos);
                 if self.me > key {
-                    self.reply_ring(i.conn, key, i.info.call.clone(), RingAnswer::Accepted);
+                    self.reply_ring(key, i.info.call.clone(), RingAnswer::Accepted);
                     return self.emit(LobbyEvent::JoinInstead(i.info));
                 }
                 // 키가 작은 쪽이면 그대로 건다. 상대가 이 방으로 온다.
             }
         }
-        // 방이 있는 서버로 불러야 그 방에 들어올 수 있다.
-        let conn = self
-            .conns
-            .iter()
-            .find(|(_, c)| c.url == place.server)
-            .map(|(id, _)| *id);
-        let Some(conn) =
-            conn.filter(|c| self.seen.get(&key).is_some_and(|seen| seen.contains_key(c)))
-        else {
+        if place.server_lost {
             return self.emit(result(RingResult::Unreachable));
-        };
+        }
         let Ok(call) = random_hex() else { return };
         let now = Instant::now();
         self.ringing.push(Ringing {
             call,
             key,
-            conn,
             started: now,
             next: now,
         });
@@ -1333,12 +1053,11 @@ impl Lobby {
                     nickname: nickname.clone(),
                     others: place.members.len() as u32,
                 },
-                Some(r.conn),
             );
         }
         self.ringing = kept;
         for r in expired {
-            self.send(r.key, LobbyBody::RingCancel { call: r.call }, Some(r.conn));
+            self.send(r.key, LobbyBody::RingCancel { call: r.call });
             self.emit(LobbyEvent::Ring {
                 name: self.friends.display_name(&r.key),
                 result: RingResult::NoAnswer,
@@ -1353,7 +1072,7 @@ impl Lobby {
             .partition(which);
         self.ringing = kept;
         for r in stopped {
-            self.send(r.key, LobbyBody::RingCancel { call: r.call }, Some(r.conn));
+            self.send(r.key, LobbyBody::RingCancel { call: r.call });
         }
     }
 
@@ -1389,7 +1108,6 @@ impl Lobby {
                             key: *key,
                             nickname,
                         },
-                        None,
                     );
                 }
             }
@@ -1439,65 +1157,10 @@ impl Lobby {
                 self.social.nickname = n;
                 self.save_social();
                 // 서버는 접속할 때 들은 닉네임으로 찾아 주므로 다시 붙는다.
-                let conns: Vec<(u64, String, bool)> = self
-                    .conns
-                    .iter()
-                    .map(|(id, c)| (*id, c.url.clone(), c.manual))
-                    .collect();
-                for (id, url, manual) in conns {
-                    self.drop_conn(id);
-                    self.connect(url, manual);
-                }
-            }
-            Command::SetServers(servers) => {
-                let gone: Vec<u64> = self
-                    .conns
-                    .iter()
-                    .filter(|(_, c)| c.manual && !servers.contains(&c.url))
-                    .map(|(id, _)| *id)
-                    .collect();
-                for id in gone {
-                    self.drop_conn(id);
-                }
-                self.retry.clear();
-                for c in self.conns.values_mut() {
-                    c.manual |= servers.contains(&c.url);
-                }
-                self.social.servers = servers;
-                self.save_social();
-                self.next_discovery = Instant::now();
-            }
-            Command::SetLan(on) => {
-                self.social.lan = on;
-                self.save_social();
-                self.next_discovery = Instant::now();
-                self.empty_discoveries = 0;
-                if !on {
-                    self.host = None;
-                    let lan: Vec<u64> = self
-                        .conns
-                        .iter()
-                        .filter(|(_, c)| !c.manual)
-                        .map(|(id, _)| *id)
-                        .collect();
-                    for id in lan {
-                        self.drop_conn(id);
-                    }
-                }
+                self.drop_conn();
+                self.connect();
             }
             Command::AddFriend(handle) => self.add_friend(handle),
-            Command::AddFriendKey(name, key) => {
-                if key == self.me {
-                    return self.notice("내 공개키는 친구로 추가할 수 없어요");
-                }
-                match self.edit_friends(|f| f.add(&name, key)) {
-                    Ok(()) => {
-                        self.emit(LobbyEvent::FriendAdded { name, key });
-                        self.send_presence(key, true, true, None);
-                    }
-                    Err(e) => self.notice(format!("친구를 추가하지 못했어요: {e:#}")),
-                }
-            }
             Command::CancelRequest(handle) => {
                 self.social.sent.retain(|s| s.handle != handle);
                 self.save_social();
@@ -1557,7 +1220,7 @@ impl Lobby {
                 } else {
                     RingAnswer::Declined
                 };
-                self.reply_ring(i.conn, i.info.key, call, answer);
+                self.reply_ring(i.info.key, call, answer);
             }
             Command::SetCall(place) => self.set_call(place),
         }
@@ -1635,7 +1298,7 @@ impl Lobby {
         self.social.sent.retain(|s| s.key != Some(key));
         self.save_social();
         // 꺼진 것처럼 보이게 한다.
-        self.send_presence(key, false, false, None);
+        self.send_presence(key, false, false);
         self.seen.remove(&key);
         let result = self.edit_friends(|f| {
             f.block_key(&name, key);
@@ -1683,8 +1346,8 @@ async fn serve_conn(
     ws.send(Message::text(serde_json::to_string(&hello)?))
         .await?;
     match recv(&mut ws).await? {
-        ServerMessage::Online { server } => {
-            let _ = events.send((id, ConnEvent::Up { server }));
+        ServerMessage::Online { .. } => {
+            let _ = events.send((id, ConnEvent::Up));
         }
         ServerMessage::Error { message, .. } => bail!("서버가 접속을 거절함: {message}"),
         other => bail!("서버 응답이 예상과 다름: {other:?}"),
@@ -1733,45 +1396,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn server_addresses() {
-        let ok = |s: &str| normalize_server(s).unwrap();
-        assert_eq!(ok(" 192.168.0.10 "), "ws://192.168.0.10:8787");
-        assert_eq!(ok("192.168.0.10:9000/"), "ws://192.168.0.10:9000");
-        assert_eq!(ok("ws://home.example.com:1"), "ws://home.example.com:1");
-        assert_eq!(ok("wss://home.example.com"), "wss://home.example.com");
-        assert_eq!(ok("[::1]"), "ws://[::1]:8787");
-        assert_eq!(ok("[::1]:9000"), "ws://[::1]:9000");
-        // 경로가 있으면 앞에 다른 서버(프록시)가 있는 것이라 포트를 붙이지 않는다
-        assert_eq!(ok("home.example.com/jojal"), "ws://home.example.com/jojal");
-        assert!(normalize_server(&"a".repeat(200)).is_ok());
-        assert!(normalize_server(&"a".repeat(201)).is_err());
-        for bad in ["", "http://a", "a b", "ws://", "a?b"] {
-            assert!(normalize_server(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn a_bare_public_domain_means_wss() {
-        let ok = |s: &str| normalize_server(s).unwrap();
-        // 도메인만 넣으면 인터넷에 연 서버로 보고 암호화해서 붙는다.
-        assert_eq!(ok("jojal.example.com"), "wss://jojal.example.com");
-        assert_eq!(ok(" Jojal.Example.com/ "), "wss://jojal.example.com");
-        // 집 안과 Tailscale에서 쓰는 이름, IP, 포트를 붙인 주소는 전처럼 읽는다.
-        for (typed, url) in [
-            ("server.local", "ws://server.local:8787"),
-            ("server.lan", "ws://server.lan:8787"),
-            ("server.home.arpa", "ws://server.home.arpa:8787"),
-            ("server.internal", "ws://server.internal:8787"),
-            ("server.tail1234.ts.net", "ws://server.tail1234.ts.net:8787"),
-            ("server", "ws://server:8787"),
-            ("100.101.102.103", "ws://100.101.102.103:8787"),
-            ("[fd7a:115c:a1e0::1]", "ws://[fd7a:115c:a1e0::1]:8787"),
-            ("jojal.example.com:8787", "ws://jojal.example.com:8787"),
-            ("ws://jojal.example.com", "ws://jojal.example.com:8787"),
-            ("wss://jojal.example.com", "wss://jojal.example.com"),
-        ] {
-            assert_eq!(ok(typed), url, "{typed}");
-        }
+    fn the_server_is_our_public_address() {
+        assert_eq!(SERVER, "wss://jojal.mojunsul.com");
     }
 
     #[test]
@@ -1874,12 +1500,16 @@ mod tests {
             profile
                 .save_social(&Social {
                     nickname: "나".into(),
-                    lan: false,
                     ..Social::default()
                 })
                 .unwrap();
             let id = Arc::new(Identity::generate().unwrap());
-            let lobby = Lobby::new(id, profile, LobbyOptions::default(), conn_tx, ev_tx).unwrap();
+            // 아무도 듣지 않는 주소라 시험이 이 컴퓨터 밖으로 나가지 않는다.
+            let options = LobbyOptions {
+                default_nickname: String::new(),
+                server: "ws://127.0.0.1:1".into(),
+            };
+            let lobby = Lobby::new(id, profile, options, conn_tx, ev_tx).unwrap();
             Self {
                 lobby,
                 events,
@@ -1892,7 +1522,7 @@ mod tests {
         /// 로비에 붙은 접속 하나와 그 접속의 친구들.
         fn with_friends(peers: &[&Peer]) -> Self {
             let mut b = Self::new();
-            b.line("ws://s", true);
+            b.line();
             for p in peers {
                 b.befriend(p);
             }
@@ -1906,29 +1536,33 @@ mod tests {
         }
 
         /// 아직 서버에 들어가지 못한 접속.
-        fn dial(&mut self, url: &str, manual: bool) -> u64 {
+        fn dial(&mut self) -> u64 {
             let id = self.lobby.next_conn;
             self.lobby.next_conn += 1;
             let (out, rx) = mpsc::unbounded_channel();
             self.lines.insert(id, rx);
-            self.lobby.conns.insert(
+            self.lobby.conn = Some(Conn {
                 id,
-                Conn {
-                    url: url.into(),
-                    manual,
-                    server: None,
-                    out,
-                    task: tokio::spawn(async {}),
-                },
-            );
+                up: false,
+                out,
+                task: tokio::spawn(async {}),
+            });
             id
         }
 
-        fn line(&mut self, url: &str, manual: bool) -> u64 {
-            let id = self.dial(url, manual);
-            let server = format!("서버 {url}");
-            self.lobby.on_conn_event(id, ConnEvent::Up { server });
+        fn line(&mut self) -> u64 {
+            let id = self.dial();
+            self.lobby.on_conn_event(id, ConnEvent::Up);
             id
+        }
+
+        fn lose(&mut self, conn: u64) {
+            let reason = "끊김".to_owned();
+            self.lobby.on_conn_event(conn, ConnEvent::Down { reason });
+        }
+
+        fn conn_id(&self) -> Option<u64> {
+            self.lobby.conn.as_ref().map(|c| c.id)
         }
 
         /// 지금까지 쌓인 알림과 보낸 메시지를 버린다.
@@ -1982,8 +1616,8 @@ mod tests {
 
         fn in_call(&mut self, room: &str, members: &[&str]) {
             self.lobby.on_command(Command::SetCall(Some(CallPlace {
-                server: "ws://s".into(),
                 room: room.into(),
+                server_lost: false,
                 members: members.iter().map(|m| m.to_string()).collect(),
             })));
         }
@@ -2035,15 +1669,14 @@ mod tests {
         let mut b = Bench::with_friends(&[&p]);
         let s = b.state();
         assert_eq!(s.me, Handle::of(&b.lobby.me, "나").unwrap());
-        assert!(s.nickname_chosen && !s.hosting && !s.lan);
-        assert_eq!(s.connected, ["ws://s"]);
+        assert!(s.nickname_chosen && s.connected);
         assert_eq!(s.friends[0].tag, p.handle().tag);
-        assert_eq!(s.friends[0].server, None);
+        assert!(!s.friends[0].online);
         assert_eq!(b.events().len(), 1);
         b.lobby.publish_state();
         assert_eq!(b.events(), []);
         p.presence(&mut b, 0, true, false);
-        assert_eq!(b.state().friends[0].server.as_deref(), Some("ws://s"));
+        assert!(b.state().friends[0].online);
         assert!(matches!(b.events()[..], [LobbyEvent::State(_)]));
     }
 
@@ -2061,97 +1694,61 @@ mod tests {
     async fn changing_the_nickname_joins_the_lobby_again() {
         let mut b = Bench::with_friends(&[]);
         b.lobby.on_command(Command::SetNickname("나".into()));
-        assert!(b.lobby.conns.contains_key(&0), "그대로면 끊지 않는다");
+        assert!(b.conn_id() == Some(0), "그대로면 끊지 않는다");
         b.lobby.on_command(Command::SetNickname("새이름".into()));
         // 서버는 접속할 때 들은 닉네임으로 찾아 준다
-        let conns: Vec<_> = b.lobby.conns.iter().collect();
-        assert_eq!(conns.len(), 1);
-        assert_ne!(*conns[0].0, 0);
-        assert_eq!(
-            (conns[0].1.url.as_str(), conns[0].1.manual),
-            ("ws://s", true)
-        );
+        assert_eq!(b.conn_id(), Some(1));
+        assert!(!b.state().connected);
         assert_eq!(b.lobby.profile.load_social().nickname, "새이름");
     }
 
     // ── 접속 ──
 
     #[tokio::test]
-    async fn friends_hear_from_me_when_a_server_connects() {
+    async fn friends_hear_from_me_when_the_server_connects() {
         let p = Peer::new("가");
-        let mut b = Bench::with_friends(&[&p]);
-        let id = b.line("ws://t", false);
-        assert_eq!(b.sent(id, &p), [i_am_here(true, true)]);
-        assert_eq!(
-            b.sent(0, &p),
-            [],
-            "이미 붙어 있던 서버로는 다시 보내지 않는다"
-        );
-    }
-
-    #[tokio::test]
-    async fn one_connection_per_server_is_kept() {
-        let up = |b: &mut Bench, id| {
-            b.lobby.on_conn_event(
-                id,
-                ConnEvent::Up {
-                    server: "같은 서버".into(),
-                },
-            )
-        };
-        // (먼저 붙은 쪽이 직접 넣은 것인지, 나중 것이 직접 넣은 것인지) → 남는 쪽
-        for (first, second, kept) in [
-            (true, true, 0),
-            (true, false, 0),
-            (false, false, 0),
-            (false, true, 1),
-        ] {
-            let mut b = Bench::new();
-            let (a, c) = (b.dial("ws://a", first), b.dial("ws://b", second));
-            up(&mut b, a);
-            up(&mut b, c);
-            assert_eq!(
-                b.lobby.conns.keys().copied().collect::<Vec<_>>(),
-                [kept],
-                "{first} {second}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn lost_manual_server_is_tried_again_later_and_later() {
         let mut b = Bench::new();
-        b.lobby.social.servers = vec!["ws://127.0.0.1:1".into()];
+        b.befriend(&p);
+        let id = b.dial();
+        b.lobby.send_presence(p.key(), true, true);
+        assert!(!b.state().connected);
+        assert_eq!(b.raw(id), [], "로비에 들어가기 전에는 보내지 않는다");
+        b.lobby.on_conn_event(id, ConnEvent::Up);
+        assert!(b.state().connected);
+        assert_eq!(b.sent(id, &p), [i_am_here(true, true)]);
+    }
+
+    #[tokio::test]
+    async fn lost_server_is_tried_again_later_and_later() {
+        let mut b = Bench::new();
         let mut waits = vec![];
         for _ in 0..7 {
             let now = Instant::now();
             // 기다린 시간이 지난 것으로 하면 다시 붙는다
             b.lobby.on_tick(now + Duration::from_secs(31));
-            let id = *b.lobby.conns.keys().next().expect("다시 붙어야 함");
-            let reason = "끊김".to_owned();
-            b.lobby.on_conn_event(id, ConnEvent::Down { reason });
-            let (at, _) = b.lobby.retry["ws://127.0.0.1:1"];
-            waits.push(at.duration_since(now).as_secs());
+            let id = b.conn_id().expect("다시 붙어야 함");
+            b.lobby.on_tick(now + Duration::from_secs(31));
+            assert_eq!(b.conn_id(), Some(id), "붙는 중이면 또 붙지 않는다");
+            b.lose(id);
+            waits.push(b.lobby.retry_at.duration_since(now).as_secs());
             b.lobby.on_tick(now);
-            assert!(b.lobby.conns.is_empty(), "그 전에는 붙지 않는다");
+            assert_eq!(b.conn_id(), None, "그 전에는 붙지 않는다");
         }
         assert_eq!(waits, [2, 4, 8, 16, 30, 30, 30]);
-        let id = b.dial("ws://127.0.0.1:1", true);
-        let server = "s".to_owned();
-        b.lobby.on_conn_event(id, ConnEvent::Up { server });
-        assert!(b.lobby.retry.is_empty(), "붙으면 처음부터 다시 센다");
+        b.line();
+        assert_eq!(b.lobby.fails, 0, "붙으면 처음부터 다시 센다");
     }
 
     #[tokio::test]
     async fn dropped_connection_stops_working_in_the_background() {
         let mut b = Bench::new();
-        let id = b.dial("ws://t", true);
-        let conn = b.lobby.conns.get_mut(&id).unwrap();
+        b.dial();
+        let conn = b.lobby.conn.as_mut().unwrap();
         conn.task = tokio::spawn(std::future::pending());
         let task = conn.task.abort_handle();
         tokio::task::yield_now().await;
         assert!(!task.is_finished());
-        b.lobby.drop_conn(id);
+        b.lobby.drop_conn();
         while !task.is_finished() {
             tokio::task::yield_now().await;
         }
@@ -2163,7 +1760,7 @@ mod tests {
         let mut b = Bench::with_friends(&[&p]);
         b.quiet();
         for _ in 0..3 {
-            b.lobby.send(p.key(), i_am_here(true, false), None);
+            b.lobby.send(p.key(), i_am_here(true, false));
         }
         // 번호가 늘지 않으면 받는 쪽이 이미 본 메시지로 보고 버린다
         let mut guard = LobbyGuard::default();
@@ -2179,174 +1776,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn second_address_of_the_same_server_waits_until_the_first_is_lost() {
-        let (first, second) = ("ws://127.0.0.1:1", "ws://127.0.0.1:2");
-        let mut b = Bench::new();
-        b.lobby.social.servers = vec![first.into(), second.into()];
-        let id = |b: &Bench, url: &str| {
-            let mut found = b.lobby.conns.iter().filter(|(_, c)| c.url == url);
-            found.next().map(|(id, _)| *id)
-        };
-        let up = |b: &mut Bench, url| {
-            let conn = id(b, url).unwrap();
-            let server = "같은 서버".to_owned();
-            b.lobby.on_conn_event(conn, ConnEvent::Up { server });
-        };
-        b.lobby.on_tick(Instant::now());
-        up(&mut b, first);
-        up(&mut b, second);
-        assert_eq!(id(&b, second), None);
-        b.lobby.on_tick(Instant::now() + Duration::from_secs(50));
-        assert_eq!(id(&b, second), None, "버리자마자 다시 붙지 않는다");
-        assert!(id(&b, first).is_some());
-        b.lobby.on_tick(Instant::now() + Duration::from_secs(61));
-        assert!(id(&b, second).is_some(), "가끔은 다시 확인한다");
-        up(&mut b, second);
-
-        // 첫째가 끊기면 기다리지 않고 둘째로 붙는다
-        let conn = id(&b, first).unwrap();
-        let reason = "끊김".to_owned();
-        b.lobby.on_conn_event(conn, ConnEvent::Down { reason });
-        b.lobby.on_tick(Instant::now());
-        assert_eq!(id(&b, first), None);
-        assert!(id(&b, second).is_some());
-    }
-
-    #[tokio::test]
-    async fn lost_home_server_is_searched_for_again() {
+    async fn friends_look_offline_while_the_server_is_lost() {
         let mut p = Peer::new("가");
         let mut b = Bench::with_friends(&[&p]);
-        let lan = b.line("ws://t", false);
-        p.presence(&mut b, lan, true, false);
-        assert!(b.state().friends[0].server.is_some());
-        b.lobby.next_discovery = Instant::now() + Duration::from_secs(60);
-        let reason = "끊김".to_owned();
-        b.lobby.on_conn_event(lan, ConnEvent::Down { reason });
-        assert!(b.lobby.retry.is_empty());
-        assert!(b.lobby.next_discovery <= Instant::now());
-        assert_eq!(b.state().friends[0].server, None);
+        p.presence(&mut b, 0, true, false);
+        assert!(b.state().friends[0].online);
+        b.lose(0);
+        let s = b.state();
+        assert!(!s.connected && !s.friends[0].online);
         // 이미 버린 접속에서 늦게 온 소식은 무시한다
-        p.presence(&mut b, lan, true, false);
-        assert_eq!(b.state().friends[0].server, None);
-    }
-
-    #[tokio::test]
-    async fn servers_can_be_changed() {
-        let mut b = Bench::new();
-        let (a, lan) = (b.line("ws://a", true), b.line("ws://b", false));
-        let home = b.line("ws://c", false);
-        b.lobby.retry.insert("ws://a".into(), (Instant::now(), 3));
-        b.lobby.next_discovery = Instant::now() + Duration::from_secs(60);
-        b.lobby
-            .on_command(Command::SetServers(vec!["ws://b".into()]));
-        assert!(!b.lobby.conns.contains_key(&a));
-        assert!(b.lobby.conns[&lan].manual, "직접 넣은 서버가 되었다");
-        assert!(!b.lobby.conns[&home].manual, "집에서 찾은 서버는 남는다");
-        assert!(b.lobby.retry.is_empty());
-        assert!(b.lobby.next_discovery <= Instant::now());
-        assert_eq!(b.lobby.profile.load_social().servers, ["ws://b"]);
-    }
-
-    #[tokio::test]
-    async fn turning_off_home_search_drops_home_servers() {
-        let mut b = Bench::new();
-        let (a, _) = (b.line("ws://a", true), b.line("ws://b", false));
-        b.lobby.host = Some(
-            HostedServer::start("127.0.0.1:0".parse().unwrap(), 0)
-                .await
-                .unwrap(),
-        );
-        assert!(b.state().hosting);
-        b.lobby.on_command(Command::SetLan(true));
-        assert!(b.lobby.host.is_some() && b.lobby.conns.len() == 2);
-        assert!(b.lobby.profile.load_social().lan);
-        b.lobby.on_command(Command::SetLan(false));
-        assert!(b.lobby.host.is_none());
-        assert_eq!(b.lobby.conns.keys().collect::<Vec<_>>(), [&a]);
-    }
-
-    fn found(id: &str) -> FoundServer {
-        FoundServer {
-            id: id.into(),
-            url: format!("ws://127.0.0.1:1/{id}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn found_servers_are_joined_up_to_a_limit() {
-        let mut b = Bench::new();
-        b.lobby.on_discovered(vec![found("a")]).await;
-        assert!(b.lobby.conns.is_empty(), "집에서 찾기를 껐으면 붙지 않는다");
-        b.lobby.social.lan = true;
-        let known = b.dial("ws://k", false);
-        let server = "a".to_owned();
-        b.lobby.on_conn_event(known, ConnEvent::Up { server });
-        b.lobby.on_discovered(vec![found("a"), found("b")]).await;
-        assert_eq!(b.lobby.conns.len(), 2, "이미 붙은 서버는 건너뛴다");
-        assert!(b.lobby.conns.values().all(|c| !c.manual));
-        let many = (0..20).map(|i| found(&format!("m{i}"))).collect();
-        b.lobby.on_discovered(many).await;
-        assert_eq!(b.lobby.conns.len(), MAX_LAN_CONNS);
-        assert!(b.lobby.host.is_none());
-        // 붙어 있으면 천천히 찾는다
-        let left = b.lobby.next_discovery - Instant::now();
-        assert!(left > DISCOVERY_RETRY && left <= DISCOVERY_EVERY);
-    }
-
-    #[tokio::test]
-    async fn this_app_becomes_the_server_when_there_is_none() {
-        let mut b = Bench::new();
-        b.lobby.social.lan = true;
-        b.lobby.options.listen = "127.0.0.1:0".parse().unwrap();
-        b.lobby.options.discovery_port = 0;
-        b.lobby.on_discovered(vec![]).await;
-        let host = b.lobby.host.as_ref().expect("서버를 켜야 함");
-        assert_eq!(b.lobby.conns.values().next().unwrap().url, host.local_url());
-        assert!(b.lobby.next_discovery - Instant::now() <= DISCOVERY_RETRY);
-        // 내가 켠 서버를 다시 찾아도 또 붙지 않는다
-        let mine = FoundServer {
-            id: host.id.clone(),
-            url: "ws://127.0.0.1:1".into(),
-        };
-        b.lobby.on_discovered(vec![mine]).await;
-        assert_eq!(b.lobby.conns.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn manual_server_gets_time_before_hosting() {
-        let mut b = Bench::new();
-        b.lobby.social.lan = true;
-        b.lobby.social.servers = vec!["ws://a".into()];
-        b.lobby.options.listen = "127.0.0.1:0".parse().unwrap();
-        b.lobby.options.discovery_port = 0;
-        b.dial("ws://a", true);
-        for _ in 0..3 {
-            b.lobby.on_discovered(vec![]).await;
-            assert!(b.lobby.host.is_none());
-        }
-        b.lobby.on_discovered(vec![]).await;
-        assert!(b.lobby.host.is_some(), "네 번째에는 켠다");
-        // 직접 넣은 서버에 붙으면 센 것을 지운다
-        let mut b = Bench::with_friends(&[]);
-        b.lobby.social.lan = true;
-        b.lobby.empty_discoveries = 3;
-        b.lobby.on_discovered(vec![]).await;
-        assert!(b.lobby.host.is_none());
-        assert_eq!(b.lobby.empty_discoveries, 0);
-    }
-
-    #[tokio::test]
-    async fn failing_to_host_is_told_once() {
-        let taken = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut b = Bench::new();
-        b.lobby.options.listen = "127.0.0.1:0".parse().unwrap();
-        b.lobby.options.discovery_port = taken.local_addr().unwrap().port();
-        let mut told = vec![];
-        for _ in 0..4 {
-            b.lobby.start_host().await;
-            told.push(b.notices().len());
-        }
-        assert_eq!(told, [0, 0, 1, 0]);
+        let id = b.line();
+        p.presence(&mut b, 0, true, false);
+        b.lose(0);
+        assert!(b.state().connected && !b.state().friends[0].online);
+        p.presence(&mut b, id, true, false);
+        assert!(b.state().friends[0].online);
     }
 
     // ── 켜져 있는지 ──
@@ -2370,25 +1814,21 @@ mod tests {
         assert_eq!(b.sent(0, &p), [i_am_here(true, false)]);
 
         p.presence(&mut b, 0, false, false);
-        assert_eq!(b.state().friends[0].server, None);
+        assert!(!b.state().friends[0].online);
         assert_eq!(b.lobby.online_friends(), []);
     }
 
     #[tokio::test]
-    async fn silent_friend_goes_offline_and_manual_server_is_preferred() {
+    async fn silent_friend_goes_offline() {
         let mut p = Peer::new("가");
-        let mut b = Bench::new();
-        let (lan, manual) = (b.line("ws://b", false), b.line("ws://a", true));
-        b.befriend(&p);
-        p.presence(&mut b, lan, true, false);
-        assert_eq!(b.lobby.reachable(&p.key()), Some(lan));
-        p.presence(&mut b, manual, true, false);
-        assert_eq!(b.lobby.reachable(&p.key()), Some(manual));
+        let mut b = Bench::with_friends(&[&p]);
+        p.presence(&mut b, 0, true, false);
+        assert!(b.lobby.is_online(&p.key()));
         let old = Instant::now() - PRESENCE_TIMEOUT;
-        b.lobby.seen.get_mut(&p.key()).unwrap().insert(manual, old);
-        assert_eq!(b.lobby.reachable(&p.key()), Some(lan));
-        b.lobby.seen.get_mut(&p.key()).unwrap().insert(lan, old);
-        assert_eq!(b.lobby.reachable(&p.key()), None);
+        b.lobby.seen.insert(p.key(), old + Duration::from_secs(5));
+        assert!(b.lobby.is_online(&p.key()));
+        b.lobby.seen.insert(p.key(), old);
+        assert!(!b.lobby.is_online(&p.key()));
     }
 
     #[tokio::test]
@@ -2737,24 +2177,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn friend_by_public_key() {
+    async fn removed_friend_is_forgotten() {
         let p = Peer::new("가");
-        let mut b = Bench::with_friends(&[]);
-        let add = |key| Command::AddFriendKey("가".into(), key);
-        let me = b.lobby.me;
-        b.lobby.on_command(add(me));
-        assert!(b.notices()[0].contains("내 공개키"));
-        b.lobby.on_command(add(p.key()));
-        assert_eq!(
-            b.events(),
-            [LobbyEvent::FriendAdded {
-                name: "가".into(),
-                key: p.key()
-            }]
-        );
-        assert_eq!(b.sent(0, &p), [i_am_here(true, true)]);
-        b.lobby.on_command(add(p.key()));
-        assert!(b.notices()[0].contains("추가하지 못했어요"));
+        let mut b = Bench::with_friends(&[&p]);
         b.lobby.on_command(Command::RemoveFriend("가".into()));
         assert!(b.lobby.friends.friends.is_empty());
         assert!(b.lobby.profile.load_friends().unwrap().friends.is_empty());
@@ -2824,15 +2249,12 @@ mod tests {
     async fn repeated_and_forged_messages_are_dropped() {
         let mut p = Peer::new("가");
         let mut b = Bench::with_friends(&[&p]);
-        let other = b.line("ws://t", false);
-        b.quiet();
         p.ring(&mut b, 0, "c", "방");
-        // 같은 메시지가 다른 서버로 겹쳐 오면 닿는 길로만 적고 두 번 처리하지 않는다
+        // 같은 번호의 메시지가 또 오면 두 번 처리하지 않는다
         p.seq -= 1;
-        p.presence(&mut b, other, true, true);
+        p.presence(&mut b, 0, true, true);
         assert_eq!(b.events().len(), 1);
-        assert_eq!(b.sent(other, &p), []);
-        assert_eq!(b.lobby.seen[&p.key()].len(), 2);
+        assert_eq!(b.sent(0, &p), []);
         // 남의 이름으로 보낸 것
         let envelope = Envelope {
             payload: "{}".into(),
@@ -2857,7 +2279,6 @@ mod tests {
             name: "가".into(),
             key: p.key(),
             others: 0,
-            server: "ws://s".into(),
             room: "방".into(),
         };
         assert_eq!(b.events(), [LobbyEvent::IncomingCall(info)]);
@@ -2881,7 +2302,7 @@ mod tests {
         // 답은 32개까지만 기억한다
         for i in 0..40 {
             b.lobby
-                .reply_ring(0, p.key(), format!("x{i}"), RingAnswer::Busy);
+                .reply_ring(p.key(), format!("x{i}"), RingAnswer::Busy);
         }
         assert_eq!(b.lobby.answered.len(), 32);
         assert_eq!(b.lobby.answered[0].0, "x8");
@@ -3114,20 +2535,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn friend_on_another_server_is_unreachable() {
+    async fn nobody_can_be_invited_after_the_room_is_lost() {
         let mut p = Peer::new("가");
         let mut b = Bench::with_friends(&[&p]);
-        let other = b.line("ws://t", true);
-        p.presence(&mut b, other, true, false);
-        b.in_call("방", &[]);
-        b.quiet();
+        p.presence(&mut b, 0, true, false);
+        let call = |server_lost, members: &[&str]| {
+            Command::SetCall(Some(CallPlace {
+                room: "방".into(),
+                server_lost,
+                members: members.iter().map(|m| m.to_string()).collect(),
+            }))
+        };
+        b.lobby.on_command(call(true, &[]));
         b.ring("가");
         assert_eq!(b.events(), [ring_result(&p, RingResult::Unreachable)]);
         assert!(b.lobby.ringing.is_empty());
         // 이미 통화에 있는 사람은 부르지 않는다
-        b.in_call("방", &["가"]);
+        b.lobby.on_command(call(false, &["가"]));
         b.ring("가");
         assert_eq!(b.events(), []);
+        assert!(b.lobby.ringing.is_empty());
     }
 
     /// 나보다 키가 작은(또는 큰) 사람을 뽑는다.
@@ -3316,26 +2743,12 @@ mod tests {
         let p = Peer::new("가");
         assert!(h.set_nickname("a/b").is_err());
         assert!(h.add_friend("태그없음").is_err());
-        assert!(h.add_friend_key("가", "짧은키").is_err());
-        assert!(h.set_servers(&["a b".into()]).is_err());
         assert!(rx.try_recv().is_err());
 
         h.set_nickname(" 가 ").unwrap();
         assert!(matches!(rx.try_recv(), Ok(Command::SetNickname(n)) if n == "가"));
-        h.set_servers(&["192.168.0.10".into(), " ".into()]).unwrap();
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(Command::SetServers(s)) if s == ["ws://192.168.0.10:8787"]
-        ));
         h.add_friend(&p.handle().to_string()).unwrap();
         assert!(matches!(rx.try_recv(), Ok(Command::AddFriend(x)) if x == p.handle()));
-        h.add_friend_key(" 가 ", &p.key().to_string()).unwrap();
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(Command::AddFriendKey(n, k)) if n == "가" && k == p.key()
-        ));
-        h.set_lan(true);
-        assert!(matches!(rx.try_recv(), Ok(Command::SetLan(true))));
         h.cancel_request(&p.handle());
         assert!(matches!(rx.try_recv(), Ok(Command::CancelRequest(x)) if x == p.handle()));
         h.answer_request(p.key(), true);

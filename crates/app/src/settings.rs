@@ -1,4 +1,4 @@
-//! 앱이 기억하는 설정 (서버 주소, 방 이름, 장치). 신원 키 폴더의 `app.json`에 둔다.
+//! 앱이 기억하는 설정 (소리 장치). 신원 키 폴더의 `app.json`에 둔다.
 
 use std::fs;
 use std::path::Path;
@@ -10,8 +10,6 @@ const FILE: &str = "app.json";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
-    pub server_url: String,
-    pub room: String,
     /// 고른 마이크 이름 (비어 있으면 기본 장치)
     pub microphone: String,
     /// 고른 스피커 이름 (비어 있으면 기본 장치)
@@ -28,7 +26,7 @@ impl AppSettings {
             .unwrap_or_default()
     }
 
-    /// 처음 여는 시험용 사람은 원래 사람의 서버 주소와 방 이름을 그대로 쓴다.
+    /// 처음 여는 시험용 사람은 원래 사람의 장치를 그대로 쓴다.
     /// 마이크 하나를 둘이 쓰면 소리가 겹치므로 시험음을 켜 둔다.
     pub fn seed_test_person(base: &Path, dir: &Path) {
         if !dir.join(FILE).exists() {
@@ -62,8 +60,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(AppSettings::load(&dir), AppSettings::default());
         let s = AppSettings {
-            server_url: "ws://192.168.0.10:8787".into(),
-            room: "우리방".into(),
             microphone: "USB 마이크".into(),
             speaker: String::new(),
             tone_mode: true,
@@ -91,10 +87,11 @@ mod tests {
         let dir = crate::testing::TempDir::new();
         fs::write(dir.0.join(FILE), "{깨짐").unwrap();
         assert_eq!(AppSettings::load(&dir.0), AppSettings::default());
-        // 예전 판이 쓴 파일에는 없는 칸이 있다
-        fs::write(dir.0.join(FILE), r#"{"room":"우리방","모르는칸":1}"#).unwrap();
+        // 예전 판이 쓴 파일에는 없는 칸이 있고, 이제 안 쓰는 서버 주소와 방 이름도 있다
+        let old = r#"{"server_url":"ws://a","room":"우리방","microphone":"마이크"}"#;
+        fs::write(dir.0.join(FILE), old).unwrap();
         let s = AppSettings::load(&dir.0);
-        assert_eq!((s.room.as_str(), s.tone_mode), ("우리방", false));
+        assert_eq!((s.microphone.as_str(), s.tone_mode), ("마이크", false));
         // 폴더를 만들 수 없어도 멈추지 않는다
         s.save(&dir.0.join(FILE));
         assert_eq!(AppSettings::load(&dir.0), s);

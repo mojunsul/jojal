@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use jojal_protocol::discovery::{Answer, QUERY};
 use jojal_protocol::wire::{
     join_signing_bytes, online_signing_bytes, ClientMessage, ErrorCode, ServerMessage,
 };
@@ -11,7 +10,7 @@ use jojal_protocol::{
     Envelope, Identity, LobbyBody, LobbySignal, SignalBody, SignedSignal, Tag, MAX_ROOM_PEERS,
     PROTOCOL_VERSION,
 };
-use jojal_signaling::{answer_discovery, serve, ServerConfig};
+use jojal_signaling::{serve, ServerConfig};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
@@ -554,20 +553,4 @@ async fn same_key_can_reconnect_to_lobby() {
     )
     .await;
     assert!(matches!(recv(&mut new).await, ServerMessage::Relay { .. }));
-}
-
-#[tokio::test]
-async fn discovery_answers_only_its_own_query() {
-    let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = server.local_addr().unwrap();
-    tokio::spawn(answer_discovery(server, 4321, "id".into()));
-    let me = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    me.send_to(b"other program", addr).await.unwrap();
-    me.send_to(QUERY, addr).await.unwrap();
-    let mut buf = [0u8; 256];
-    let (n, _) = tokio::time::timeout(Duration::from_secs(5), me.recv_from(&mut buf))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(Answer::from_bytes(&buf[..n]), Some(Answer::new(4321, "id")));
 }

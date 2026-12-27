@@ -160,10 +160,12 @@ mod tests {
         let (id, _) = profile.load_or_create_identity().unwrap();
         let mut social = profile.load_social();
         social.nickname = "가".into();
-        social.lan = false;
-        social.servers = vec![url.to_owned()];
         profile.save_social(&social).unwrap();
-        let (handle, events) = start_lobby(Arc::new(id), profile, LobbyOptions::default()).unwrap();
+        let options = LobbyOptions {
+            default_nickname: String::new(),
+            server: url.to_owned(),
+        };
+        let (handle, events) = start_lobby(Arc::new(id), profile, options).unwrap();
         (handle, events, dir)
     }
 
@@ -191,24 +193,15 @@ mod tests {
         let url = proxy.url("localhost");
 
         let (_handle, mut events, _dir) = lobby(&url);
-        wait_state(&mut events, "wss 로비에 붙지 못함", |s| {
-            s.connected == [url.clone()]
-        })
-        .await;
+        wait_state(&mut events, "wss 로비에 붙지 못함", |s| s.connected).await;
 
         let id = Arc::new(Identity::generate().unwrap());
         let joined = SignalingClient::connect(&url, "방", id).await.unwrap();
         assert!(joined.peers.is_empty());
 
         proxy.cut();
-        wait_state(&mut events, "끊긴 것을 모름", |s| {
-            s.connected.is_empty()
-        })
-        .await;
-        wait_state(&mut events, "다시 붙지 않음", |s| {
-            s.connected == [url.clone()]
-        })
-        .await;
+        wait_state(&mut events, "끊긴 것을 모름", |s| !s.connected).await;
+        wait_state(&mut events, "다시 붙지 않음", |s| s.connected).await;
     }
 
     #[tokio::test]

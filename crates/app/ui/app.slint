@@ -243,7 +243,6 @@ export component AppWindow inherits Window {
     default-font-size: 14px;
 
     // ── 내 정보와 친구 ──
-    in property <string> my-key;
     // "동균#7K3M9-QXT4B"
     in property <string> my-handle;
     in-out property <string> my-nickname;
@@ -257,16 +256,10 @@ export component AppWindow inherits Window {
 
     // ── 설정 ──
     in-out property <bool> show-settings;
-    in-out property <string> saved-server;
-    in-out property <string> server-edit;
-    in property <string> server-status: "서버를 찾는 중이에요";
-    in-out property <bool> lan: true;
+    in property <string> server-status: "서버에 연결하는 중이에요";
     in property <[string]> blocked;
-    in-out property <string> settings-error;
 
     // ── 연결 설정 ──
-    in-out property <string> server-url;
-    in-out property <string> room;
     in property <[string]> microphones: ["기본 장치"];
     in property <[string]> speakers: ["기본 장치"];
     in-out property <int> mic-index;
@@ -321,8 +314,6 @@ export component AppWindow inherits Window {
     callback set-nickname(string);
     // 닉네임#태그로 친구 요청
     callback add-friend(string);
-    // 이름과 공개키로 바로 추가 (직접 연결)
-    callback add-friend-key(string, string);
     callback cancel-request(string);
     callback remove-friend(string);
     callback call-friend(string);
@@ -331,9 +322,6 @@ export component AppWindow inherits Window {
     callback block-request(string);
     callback answer-introduction(string, bool);
     callback unblock(string);
-    callback save-server(string);
-    callback set-lan(bool);
-    callback start-call();
     callback hang-up();
     callback set-muted(bool);
     callback send-chat(string);
@@ -957,25 +945,12 @@ export component AppWindow inherits Window {
                     font-size: 12px;
                     wrap: word-wrap;
                 }
-                CheckBox {
-                    text: "같은 집에서 저절로 찾고, 없으면 이 앱이 서버 되기";
-                    checked: root.lan;
-                    toggled => { root.set-lan(self.checked); }
+                SectionTitle { text: "차단한 사람"; }
+                if root.blocked.length == 0: Text {
+                    text: "차단한 사람이 없어요";
+                    color: Palette.muted-text;
+                    font-size: 12px;
                 }
-                HorizontalLayout {
-                    spacing: 6px;
-                    LineEdit {
-                        placeholder-text: "서버 주소 (예: 192.168.0.10, jojal.example.com)";
-                        text <=> root.server-edit;
-                        accepted(t) => { root.save-server(t); }
-                    }
-                    Button {
-                        text: "저장";
-                        enabled: root.server-edit != root.saved-server;
-                        clicked => { root.save-server(root.server-edit); }
-                    }
-                }
-                if root.blocked.length > 0: SectionTitle { text: "차단한 사람"; }
                 for name in root.blocked: HorizontalLayout {
                     Text {
                         text: name;
@@ -988,63 +963,6 @@ export component AppWindow inherits Window {
                         text: "풀기";
                         clicked => { root.unblock(name); }
                     }
-                }
-                SectionTitle { text: "직접 연결 (터미널 jojal과 시험할 때)"; }
-                HorizontalLayout {
-                    spacing: 6px;
-                    key-edit := LineEdit {
-                        text: root.my-key;
-                        read-only: true;
-                        font-size: 12px;
-                    }
-                    Button {
-                        text: "내 공개키 복사";
-                        clicked => {
-                            key-edit.select-all();
-                            key-edit.copy();
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    key-name := LineEdit { placeholder-text: "이름"; width: 100px; }
-                    key-value := LineEdit { placeholder-text: "친구 공개키 (43자)"; font-size: 12px; }
-                    Button {
-                        text: "추가";
-                        clicked => {
-                            root.add-friend-key(key-name.text, key-value.text);
-                            if root.settings-error == "" {
-                                key-name.text = "";
-                                key-value.text = "";
-                            }
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    LineEdit {
-                        placeholder-text: "ws://192.168.0.10:8787";
-                        text <=> root.server-url;
-                    }
-                    LineEdit {
-                        placeholder-text: "방 이름";
-                        text <=> root.room;
-                        width: 100px;
-                    }
-                    Button {
-                        text: "방에 들어가기";
-                        enabled: root.call-phase == "idle";
-                        clicked => {
-                            root.show-settings = false;
-                            root.start-call();
-                        }
-                    }
-                }
-                if root.settings-error != "": Text {
-                    text: root.settings-error;
-                    color: Palette.danger;
-                    font-size: 12px;
-                    wrap: word-wrap;
                 }
                 HorizontalLayout {
                     alignment: end;

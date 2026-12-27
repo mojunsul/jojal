@@ -65,7 +65,7 @@ pub fn render(w: &AppWindow, state: &LobbyState, call: &CallView, incoming: &[In
 
     // 켜져 있는 친구를 위로. 이름 순서는 그대로 둔다.
     let mut friends: Vec<_> = state.friends.iter().collect();
-    friends.sort_by_key(|f| f.server.is_none());
+    friends.sort_by_key(|f| !f.online);
     let friends: Vec<FriendItem> = friends
         .into_iter()
         .map(|f| FriendItem {
@@ -76,7 +76,7 @@ pub fn render(w: &AppWindow, state: &LobbyState, call: &CallView, incoming: &[In
             } else {
                 format!("#{}", f.tag).into()
             },
-            action: action(f.server.is_some(), &f.name, call).into(),
+            action: action(f.online, &f.name, call).into(),
         })
         .collect();
     w.set_friends(model(friends));
@@ -132,37 +132,18 @@ pub fn render(w: &AppWindow, state: &LobbyState, call: &CallView, incoming: &[In
     w.set_blocked(model(
         state.blocked.iter().map(SharedString::from).collect(),
     ));
-    w.set_server_status(server_status(state).into());
-    w.set_lan(state.lan);
-    let saved = state.servers.first().cloned().unwrap_or_default();
-    if w.get_saved_server() != saved.as_str() {
-        w.set_saved_server(saved.as_str().into());
-        w.set_server_edit(saved.into());
-    }
+    w.set_server_status(server_status(state.connected).into());
 }
 
 fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     Rc::new(VecModel::from(items)).into()
 }
 
-fn server_status(state: &LobbyState) -> String {
-    if state.connected.is_empty() {
-        return if state.lan || !state.servers.is_empty() {
-            "서버를 찾는 중이에요"
-        } else {
-            "서버가 없어요. 설정에서 정해 주세요"
-        }
-        .into();
-    }
-    let own = state
-        .servers
-        .iter()
-        .find(|s| state.connected.contains(s))
-        .map(|s| s.trim_start_matches("ws://"));
-    match (own, state.hosting) {
-        (Some(s), _) => format!("서버 PC에 연결됨 ({s})"),
-        (None, true) => "연결됨 (이 앱이 서버 역할을 해요)".into(),
-        (None, false) => "연결됨 (같은 집의 서버)".into(),
+fn server_status(connected: bool) -> &'static str {
+    if connected {
+        "서버에 연결됨"
+    } else {
+        "서버에 연결하는 중이에요. 오래 걸리면 인터넷 연결을 확인해 주세요"
     }
 }
 
@@ -185,16 +166,6 @@ pub fn wire(window: &AppWindow, lobby: &LobbyHandle, commands: &UnboundedSender<
         match l.add_friend(&handle) {
             Ok(()) => w.set_friend_error("".into()),
             Err(e) => w.set_friend_error(format!("{e}").into()),
-        }
-    });
-
-    let weak = window.as_weak();
-    let l = lobby.clone();
-    window.on_add_friend_key(move |name, key| {
-        let Some(w) = weak.upgrade() else { return };
-        match l.add_friend_key(&name, &key) {
-            Ok(()) => w.set_settings_error("".into()),
-            Err(e) => w.set_settings_error(format!("{e}").into()),
         }
     });
 
@@ -232,18 +203,6 @@ pub fn wire(window: &AppWindow, lobby: &LobbyHandle, commands: &UnboundedSender<
     });
     let l = lobby.clone();
     window.on_unblock(move |name| l.unblock(&name));
-    let l = lobby.clone();
-    window.on_set_lan(move |on| l.set_lan(on));
-
-    let weak = window.as_weak();
-    let l = lobby.clone();
-    window.on_save_server(move |url| {
-        let Some(w) = weak.upgrade() else { return };
-        match l.set_servers(&[url.to_string()]) {
-            Ok(()) => w.set_settings_error("".into()),
-            Err(e) => w.set_settings_error(format!("{e}").into()),
-        }
-    });
 }
 
 #[cfg(test)]
@@ -284,13 +243,13 @@ mod tests {
         assert_eq!(default_nickname(), user_name(|k| std::env::var(k).ok()));
     }
 
-    fn friend(name: &str, server: Option<&str>) -> FriendStatus {
+    fn friend(name: &str, online: bool) -> FriendStatus {
         let key = key();
         FriendStatus {
             name: name.into(),
             key,
             tag: Tag::of(&key),
-            server: server.map(Into::into),
+            online,
         }
     }
 
@@ -300,11 +259,11 @@ mod tests {
             let w = window();
             let mut s = state(&key());
             s.friends = vec![
-                friend("가", None),
-                friend("나", Some("ws://a")),
-                friend("다", None),
-                friend("라", Some("ws://a")),
-                friend("마#ABCDEF", Some("ws://a")),
+                friend("가", false),
+                friend("나", true),
+                friend("다", false),
+                friend("라", true),
+                friend("마#ABCDEF", true),
             ];
             render(&w, &s, &CallView::default(), &[]);
             let rows: Vec<_> = w.get_friends().iter().collect();
@@ -371,7 +330,6 @@ mod tests {
                 name: "가온".into(),
                 key: key(),
                 others,
-                server: "ws://a".into(),
                 room: "r".into(),
             };
             render(
@@ -397,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn sent_requests_blocked_people_and_settings() {
+    fn sent_requests_blocked_people_and_the_server() {
         on_ui(|| {
             let w = window();
             let mut s = state(&key());
@@ -407,8 +365,7 @@ mod tests {
             };
             s.sent = vec![sent("가", true), sent("나", false)];
             s.blocked = vec!["다".into()];
-            s.lan = true;
-            s.servers = vec!["ws://10.0.0.2:8787".into()];
+            s.connected = false;
             render(&w, &s, &CallView::default(), &[]);
             let texts: Vec<_> = w.get_sent().iter().map(|x| x.text.to_string()).collect();
             assert_eq!(texts, ["수락 기다리는 중", "상대 앱이 켜지면 전달돼요"]);
@@ -417,38 +374,27 @@ mod tests {
                 s.sent[0].handle.to_string().as_str()
             );
             assert_eq!(w.get_blocked().iter().collect::<Vec<_>>(), ["다"]);
-            assert!(w.get_lan());
-            assert_eq!(w.get_saved_server(), "ws://10.0.0.2:8787");
-            assert_eq!(w.get_server_edit(), "ws://10.0.0.2:8787");
-
-            // 주소를 고치는 중이면 그대로 두고, 저장된 주소가 바뀌면 따라간다
-            w.set_server_edit("ws://10".into());
+            assert_eq!(w.get_server_status(), server_status(false));
+            s.connected = true;
             render(&w, &s, &CallView::default(), &[]);
-            assert_eq!(w.get_server_edit(), "ws://10");
-            s.servers.clear();
-            render(&w, &s, &CallView::default(), &[]);
-            assert_eq!(
-                (w.get_saved_server(), w.get_server_edit()),
-                Default::default()
-            );
+            assert_eq!(w.get_server_status(), "서버에 연결됨");
         });
     }
 
     #[test]
-    fn server_status_says_where_we_are_connected() {
-        let mut s = state(&key());
-        assert!(server_status(&s).starts_with("서버가 없어요"));
-        s.lan = true;
-        assert_eq!(server_status(&s), "서버를 찾는 중이에요");
-        s.lan = false;
-        s.servers = vec!["ws://10.0.0.1:1".into(), "ws://10.0.0.2:2".into()];
-        assert_eq!(server_status(&s), "서버를 찾는 중이에요");
-        s.connected = vec!["ws://127.0.0.1:3".into()];
-        assert_eq!(server_status(&s), "연결됨 (같은 집의 서버)");
-        s.hosting = true;
-        assert_eq!(server_status(&s), "연결됨 (이 앱이 서버 역할을 해요)");
-        s.connected.push("ws://10.0.0.2:2".into());
-        assert_eq!(server_status(&s), "서버 PC에 연결됨 (10.0.0.2:2)");
+    fn no_server_settings_on_the_screen() {
+        let screen = include_str!("../ui/app.slint");
+        for gone in [
+            "서버 주소",
+            "같은 집에서",
+            "직접 연결",
+            "공개키",
+            "방에 들어가기",
+            "ws://",
+        ] {
+            assert!(!screen.contains(gone), "설정 화면에 남아 있음: {gone}");
+        }
+        assert!(screen.contains("차단한 사람"));
     }
 
     #[test]
@@ -482,27 +428,10 @@ mod tests {
             w.invoke_cancel_request(handle.to_string().into());
             wait_state(&mut events, "요청 취소", |s| s.sent.is_empty());
 
-            w.invoke_add_friend_key("다솜".into(), "키가 아님".into());
-            assert_ne!(w.get_settings_error(), "");
-            w.invoke_add_friend_key("다솜".into(), key().to_string().into());
-            assert_eq!(w.get_settings_error(), "");
-            wait_state(&mut events, "키로 추가", |s| {
-                s.friends.iter().any(|f| f.name == "다솜")
-            });
-
             w.invoke_unblock("나쁜이".into());
             wait_state(&mut events, "차단 풀기", |s| s.blocked.is_empty());
             w.invoke_block_request(friend.to_string().into());
             wait_state(&mut events, "차단", |s| s.blocked == ["나래"]);
-
-            w.invoke_save_server("ftp://x".into());
-            assert_ne!(w.get_settings_error(), "");
-            // 아무도 듣지 않는 주소라 이 컴퓨터 밖으로 나가지 않는다
-            w.invoke_save_server("ws://127.0.0.1:1".into());
-            assert_eq!(w.get_settings_error(), "");
-            wait_state(&mut events, "서버 주소", |s| {
-                s.servers == ["ws://127.0.0.1:1"]
-            });
 
             // 통화도 끊어야 해서 통화 쪽으로 보낸다
             w.invoke_remove_friend("다솜".into());
