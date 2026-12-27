@@ -160,6 +160,9 @@ pub struct Social {
     pub sent: Vec<SentRequest>,
     /// 내가 거절한 친구 요청 (다시 와도 묻지 않는다)
     pub declined: Vec<PublicKey>,
+    /// 읽을 때 버린, 옛 태그로 보냈고 상대를 아직 못 찾은 요청 (사용자에게 알려 줄 때만 씀)
+    #[serde(skip)]
+    pub outdated: Vec<String>,
 }
 
 /// 보낸 친구 요청.
@@ -179,6 +182,7 @@ impl Default for Social {
             lan: true,
             sent: vec![],
             declined: vec![],
+            outdated: vec![],
         }
     }
 }
@@ -239,11 +243,30 @@ impl Profile {
     }
 
     /// 통화 밖의 설정을 읽는다. 파일이 없거나 깨졌으면 기본값.
+    ///
+    /// 보낸 요청 하나를 읽지 못해도 나머지 설정은 살린다. 태그가 짧던 때(#115)에 보낸 요청은
+    /// 상대를 이미 찾았으면 키에서 새 태그를 계산해 이어 가고, 못 찾았으면 버린다.
     pub fn load_social(&self) -> Social {
-        fs::read_to_string(self.dir.join(SOCIAL_FILE))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let read = || {
+            let text = fs::read_to_string(self.dir.join(SOCIAL_FILE)).ok()?;
+            let mut file: serde_json::Value = serde_json::from_str(&text).ok()?;
+            let sent = file.as_object_mut()?.remove("sent");
+            let mut social: Social = serde_json::from_value(file).ok()?;
+            for entry in sent
+                .as_ref()
+                .and_then(|s| s.as_array())
+                .into_iter()
+                .flatten()
+            {
+                match read_sent(entry) {
+                    Ok(request) => social.sent.push(request),
+                    Err(Some(nickname)) => social.outdated.push(nickname),
+                    Err(None) => log::warn!("읽을 수 없는 친구 요청을 건너뜀"),
+                }
+            }
+            Some(social)
+        };
+        read().unwrap_or_default()
     }
 
     /// 통화 밖의 설정을 저장한다.
@@ -262,6 +285,28 @@ impl Profile {
         let path = self.dir.join(FRIENDS_FILE);
         let text = serde_json::to_string_pretty(friends)? + "\n";
         fs::write(&path, text).with_context(|| format!("{} 쓰기 실패", path.display()))
+    }
+}
+
+/// 저장된 요청 하나를 읽는다. 옛 태그라서 못 쓰면 닉네임을 돌려준다.
+fn read_sent(entry: &serde_json::Value) -> std::result::Result<SentRequest, Option<String>> {
+    if let Ok(request) = SentRequest::deserialize(entry) {
+        return Ok(request);
+    }
+    let handle = entry.get("handle").ok_or(None)?;
+    let nickname = handle
+        .get("nickname")
+        .and_then(|n| n.as_str())
+        .ok_or(None)?;
+    let key = entry
+        .get("key")
+        .and_then(|k| PublicKey::deserialize(k).ok());
+    match key.map(|k| (k, Handle::of(&k, nickname))) {
+        Some((key, Ok(handle))) => Ok(SentRequest {
+            handle,
+            key: Some(key),
+        }),
+        _ => Err(Some(nickname.to_owned())),
     }
 }
 
@@ -356,6 +401,43 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn settings_from_before_the_longer_tag_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::at(dir.path());
+        let found = Identity::generate().unwrap().public_key();
+        let declined = Identity::generate().unwrap().public_key();
+        let old = format!(
+            r#"{{"nickname":"동균","servers":["ws://192.168.0.10:8787"],"lan":false,
+                "sent":[
+                  {{"handle":{{"nickname":"찾은 사람","tag":"7K3M9Q"}},"key":"{found}"}},
+                  {{"handle":{{"nickname":"못 찾은 사람","tag":"7K3M9Q"}}}},
+                  {{"handle":{{"nickname":"새 태그","tag":"7K3M9QXT4B"}}}},
+                  {{"엉뚱한":1}}
+                ],
+                "declined":["{declined}"]}}"#
+        );
+        fs::write(dir.path().join(SOCIAL_FILE), old).unwrap();
+
+        let s = profile.load_social();
+        assert_eq!(s.nickname, "동균");
+        assert_eq!(s.servers, ["ws://192.168.0.10:8787"]);
+        assert!(!s.lan);
+        assert_eq!(s.declined, [declined]);
+        // 이미 찾은 사람은 키에서 새 태그를 계산해 이어 가고, 못 찾은 사람은 버리고 이름을 알려 준다.
+        assert_eq!(s.sent.len(), 2, "{:?}", s.sent);
+        assert_eq!(s.sent[0].key, Some(found));
+        assert_eq!(s.sent[0].handle, Handle::of(&found, "찾은 사람").unwrap());
+        assert_eq!(s.sent[1].handle.nickname, "새 태그");
+        assert_eq!(s.outdated, ["못 찾은 사람"]);
+
+        // 한 번 저장하면 다음부터는 알리지 않는다.
+        profile.save_social(&s).unwrap();
+        let again = profile.load_social();
+        assert_eq!(again.sent, s.sent);
+        assert!(again.outdated.is_empty());
     }
 
     #[test]

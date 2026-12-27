@@ -400,6 +400,17 @@ async fn find_by_handle_and_relay_in_lobby() {
         assert_eq!(keys, found, "{nickname}");
     }
 
+    // 옛 앱이 보내는 짧은 태그로는 찾지 못한다. 접속은 그대로다.
+    let old = format!(
+        r#"{{"type":"find","nickname":"Mac","tag":"{}"}}"#,
+        &tag.as_str()[..6]
+    );
+    wa.send(Message::text(old)).await.unwrap();
+    assert!(matches!(
+        recv(&mut wa).await,
+        ServerMessage::Error { code, .. } if code == ErrorCode::BadRequest
+    ));
+
     let envelope = lobby_envelope(&a, &b);
     send(
         &mut wa,
@@ -507,7 +518,7 @@ async fn finding_is_rate_limited() {
             &mut wa,
             &ClientMessage::Find {
                 nickname: "나".into(),
-                tag: "000000".parse().unwrap(),
+                tag: "0000000000".parse().unwrap(),
             },
         )
         .await;

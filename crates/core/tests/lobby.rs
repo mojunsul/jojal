@@ -626,7 +626,7 @@ async fn lying_server_cannot_swap_the_key() {
     });
     let mut a = App::start("가", Some(&url), 0);
     a.connected().await;
-    a.lobby.add_friend("민수#7K3M9Q").unwrap();
+    a.lobby.add_friend("민수#7K3M9-QXT4B").unwrap();
     a.stays_quiet(1000, |e| matches!(e, LobbyEvent::FriendAdded { .. }))
         .await;
     let mut finds = 0;
@@ -639,4 +639,33 @@ async fn lying_server_cannot_swap_the_key() {
     }
     assert!(finds > 0);
     assert!(!a.state.as_ref().unwrap().sent[0].delivered);
+}
+
+/// 새 판을 처음 켜면 옛 태그로 보낸 요청이 사라진 까닭을 알려 주고, 그 뒤로는 말하지 않는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_requests_are_explained_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = Profile::at(dir.path());
+    let (id, _) = profile.load_or_create_identity().unwrap();
+    let id = Arc::new(id);
+    let old =
+        r#"{"nickname":"가","lan":false,"sent":[{"handle":{"nickname":"민수","tag":"7K3M9Q"}}]}"#;
+    std::fs::write(dir.path().join("social.json"), old).unwrap();
+    for told in [true, false] {
+        let (lobby, mut events) =
+            start_lobby(id.clone(), profile.clone(), LobbyOptions::default()).unwrap();
+        let notice = timeout(Duration::from_millis(500), async {
+            while let Some(ev) = events.recv().await {
+                match ev {
+                    LobbyEvent::Notice(text) => return text,
+                    LobbyEvent::State(s) => assert_eq!(s.me.nickname, "가"),
+                    _ => {}
+                }
+            }
+            String::new()
+        });
+        let notice = notice.await.unwrap_or_default();
+        assert_eq!(notice.contains("민수"), told, "{notice:?}");
+        lobby.shutdown().await;
+    }
 }
