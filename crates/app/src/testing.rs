@@ -1,0 +1,209 @@
+//! 창을 띄우지 않고 화면 속성과 단추를 시험하는 도구 (시험에서만 쓴다).
+//!
+//! Slint는 프로세스마다 이벤트 루프가 하나다. 그래서 화면 시험은 모두 전용 스레드 하나에서
+//! 차례로 돌고, 다른 스레드가 `upgrade_in_event_loop`로 보낸 일은 [`pump`]를 부를 때 실행한다.
+
+use std::any::Any;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{mpsc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use jojal_core::lobby::{start_lobby, LobbyEvent, LobbyHandle, LobbyOptions, LobbyState};
+use jojal_core::profile::{Profile, Social};
+use jojal_core::{Handle, Identity, PublicKey};
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+use slint::platform::{EventLoopProxy, Platform, WindowAdapter};
+use slint::{ModelRc, VecModel};
+use tokio::sync::mpsc::UnboundedReceiver;
+
+use crate::{AppWindow, ChatLine};
+
+/// 느린 CI 기기에서도 넉넉한 시간. 조건이 맞으면 바로 넘어가므로 시험이 느려지지는 않는다.
+/// 코드를 일부러 깨 볼 때처럼 실패를 빨리 보고 싶으면 `JOJAL_TEST_PATIENCE`에 초를 넣는다.
+fn patience() -> Duration {
+    let secs = std::env::var("JOJAL_TEST_PATIENCE").ok();
+    Duration::from_secs(secs.and_then(|s| s.parse().ok()).unwrap_or(60))
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+static QUEUE: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
+
+struct Headless;
+
+impl Platform for Headless {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+        Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+    }
+
+    fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+        Some(Box::new(Proxy))
+    }
+}
+
+struct Proxy;
+
+impl EventLoopProxy for Proxy {
+    fn quit_event_loop(&self) -> Result<(), slint::EventLoopError> {
+        Ok(())
+    }
+
+    fn invoke_from_event_loop(&self, job: Job) -> Result<(), slint::EventLoopError> {
+        QUEUE.lock().unwrap().push_back(job);
+        Ok(())
+    }
+}
+
+/// 화면 스레드에서 시험을 돌린다. 시험이 실패하면 부른 쪽도 실패한다.
+pub fn on_ui(test: impl FnOnce() + Send + 'static) {
+    type Outcome = Result<(), Box<dyn Any + Send>>;
+    type Task = (Job, mpsc::Sender<Outcome>);
+    static UI: OnceLock<Mutex<mpsc::Sender<Task>>> = OnceLock::new();
+    let ui = UI.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Task>();
+        std::thread::spawn(move || {
+            slint::platform::set_platform(Box::new(Headless)).expect("시험용 화면");
+            for (test, done) in rx {
+                QUEUE.lock().unwrap().clear();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(test));
+                let _ = done.send(result);
+            }
+        });
+        Mutex::new(tx)
+    });
+    let (tx, rx) = mpsc::channel();
+    ui.lock().unwrap().send((Box::new(test), tx)).unwrap();
+    if let Err(panic) = rx.recv().unwrap() {
+        // 까닭은 화면 스레드에서 출력돼 시험 결과에 안 보이므로 여기서 다시 알린다.
+        let why = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied());
+        panic!("{}", why.unwrap_or("알 수 없는 까닭"));
+    }
+}
+
+/// 이벤트 루프에 밀린 일을 모두 한다.
+pub fn pump() {
+    loop {
+        let Some(job) = QUEUE.lock().unwrap().pop_front() else {
+            return;
+        };
+        job();
+    }
+}
+
+/// 조건이 맞을 때까지 이벤트 루프를 돌린다.
+pub fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+    let until = Instant::now() + patience();
+    loop {
+        pump();
+        if ok() {
+            return;
+        }
+        assert!(Instant::now() < until, "기다려도 안 됨: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// 앱이 켜질 때와 같은 빈 창.
+pub fn window() -> AppWindow {
+    let w = AppWindow::new().unwrap();
+    w.set_chat(ModelRc::new(VecModel::<ChatLine>::default()));
+    w
+}
+
+pub fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// 시험마다 다른 빈 폴더. 버리면 지운다.
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("jojal-app-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn key() -> PublicKey {
+    Identity::generate().unwrap().public_key()
+}
+
+/// 닉네임을 정했고 아무도 없는 로비 상태.
+pub fn state(me: &PublicKey) -> LobbyState {
+    LobbyState {
+        me: Handle::of(me, "나").unwrap(),
+        nickname_chosen: true,
+        friends: vec![],
+        requests: vec![],
+        introductions: vec![],
+        sent: vec![],
+        blocked: vec![],
+        connected: vec![],
+        servers: vec![],
+        lan: false,
+        hosting: false,
+    }
+}
+
+/// 네트워크를 쓰지 않는 로비: 서버도 없고 같은 집에서 찾지도 않는다.
+pub fn quiet_lobby(
+    rt: &tokio::runtime::Runtime,
+    identity: &std::sync::Arc<Identity>,
+    profile: &Profile,
+) -> (LobbyHandle, UnboundedReceiver<LobbyEvent>) {
+    profile
+        .save_social(&Social {
+            nickname: "나".into(),
+            servers: vec![],
+            lan: false,
+            ..Social::default()
+        })
+        .unwrap();
+    let _in_runtime = rt.enter();
+    start_lobby(
+        identity.clone(),
+        profile.clone(),
+        LobbyOptions {
+            default_nickname: String::new(),
+            listen: ([127, 0, 0, 1], 0).into(),
+            discovery_port: 0,
+        },
+    )
+    .unwrap()
+}
+
+/// 로비가 이 모양의 상태를 알릴 때까지 기다린다.
+pub fn wait_state(
+    events: &mut UnboundedReceiver<LobbyEvent>,
+    what: &str,
+    ok: impl Fn(&LobbyState) -> bool,
+) {
+    wait_until(what, || {
+        while let Ok(ev) = events.try_recv() {
+            if matches!(ev, LobbyEvent::State(s) if ok(&s)) {
+                return true;
+            }
+        }
+        false
+    });
+}

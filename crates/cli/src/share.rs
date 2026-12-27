@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use jojal_core::call::RemoteVideo;
 use jojal_core::capture::{
-    has_system_picker, list_sources, CaptureConfig, CaptureEvent, CaptureTarget, ScreenCapture,
-    SourceKind, DEFAULT_FPS,
+    can_capture_screen_without_list, has_system_picker, list_sources, CaptureConfig, CaptureEvent,
+    CaptureTarget, ScreenCapture, SourceKind, DEFAULT_FPS,
 };
 use jojal_core::quality::{encoder_info, ShareCodec, ShareQuality, ShareSettings};
 use jojal_core::video::{rgba_len, write_rgba, I420Buffer, VideoBuffer};
@@ -27,7 +27,7 @@ pub struct ShareArgs {
     #[arg(long = "share-id")]
     pub id: Option<u64>,
 
-    /// 1초에 찍을 장 수 (1~60). 글자·문서 공유는 30이면 충분하고 60은 업로드가 1.5~2배 든다
+    /// 1초에 찍을 장 수 (1~60). 기본 60, 글자·문서 공유는 30이면 충분하고 업로드가 절반쯤 든다
     #[arg(long = "share-fps", default_value_t = DEFAULT_FPS,
           value_parser = clap::value_parser!(u32).range(1..=60))]
     pub fps: u32,
@@ -92,10 +92,11 @@ pub struct QualityArgs {
     #[arg(long = "share-quality", value_enum, default_value_t = QualityArg::Balanced)]
     pub quality: QualityArg,
 
-    /// 화면 공유 최대 비트레이트 (kbps)
-    #[arg(long = "share-max-kbps", default_value_t = 3000,
+    /// 화면 공유 최대 비트레이트 (kbps). 비워 두면 화면 크기와 fps에 맞춰 정해요
+    /// (1080p 30fps 3000kbps 기준, 1000~6000kbps)
+    #[arg(long = "share-max-kbps",
           value_parser = clap::value_parser!(u64).range(100..=50_000))]
-    pub max_kbps: u64,
+    pub max_kbps: Option<u64>,
     /// 내 업로드 속도 (Mbps). 모르면 비워 두세요 (통화 중에 잰 값을 써요).
     /// 화면 공유를 누가 대신 보낼지(포워딩) 정할 때 써요.
     #[arg(long = "upload-mbps", value_parser = clap::value_parser!(u64).range(1..=10_000))]
@@ -133,7 +134,11 @@ impl QualityArgs {
                 QualityArg::Sharp => ShareQuality::Sharp,
                 QualityArg::Smooth => ShareQuality::Smooth,
             },
-            max_bitrate_bps: self.max_kbps * 1000,
+            max_bitrate_bps: self
+                .max_kbps
+                .map(|k| k * 1000)
+                .unwrap_or(jojal_core::quality::DEFAULT_MAX_BITRATE_BPS),
+            max_bitrate_auto: self.max_kbps.is_none(),
             upload_bps: self.upload_mbps.map(|m| m * 1_000_000),
             ..ShareSettings::default()
         }
@@ -181,7 +186,13 @@ pub fn sources() -> Result<()> {
     for kind in [SourceKind::Screen, SourceKind::Window] {
         println!("{}:", kind.label());
         match list_sources(kind) {
-            Ok(list) if list.is_empty() => println!("  (없음)"),
+            Ok(list) if list.is_empty() => {
+                if kind == SourceKind::Screen && can_capture_screen_without_list() {
+                    println!("  (목록은 비어 있지만 번호 없이 공유하면 첫 번째 화면을 찍어요)");
+                } else {
+                    println!("  (없음)");
+                }
+            }
             Ok(list) => {
                 for s in list {
                     if s.title.is_empty() {
@@ -377,6 +388,19 @@ pub async fn count_frames(mut video: RemoteVideo, counter: Arc<ReceiveCounter>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_fps_defaults_to_60() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            share: ShareArgs,
+        }
+        let cli = <Cli as clap::Parser>::try_parse_from(["jojal"]).unwrap();
+        assert_eq!(cli.share.fps, 60);
+        let cli = <Cli as clap::Parser>::try_parse_from(["jojal", "--share-fps", "30"]).unwrap();
+        assert_eq!(cli.share.fps, 30);
+    }
 
     #[test]
     fn sizes_parse() {
