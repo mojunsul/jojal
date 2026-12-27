@@ -222,3 +222,89 @@ async fn run_loopback(config: VideoConfig, slot: Arc<FrameSlot>) -> anyhow::Resu
     }
     anyhow::bail!("되돌려 받기 영상이 끊김")
 }
+
+#[cfg(test)]
+mod tests {
+    use slint::ComponentHandle;
+
+    use super::*;
+    use crate::testing::{on_ui, pump, runtime, wait_until, window};
+
+    fn meta(id: u64) -> FrameMeta {
+        FrameMeta {
+            id,
+            captured_at: Instant::now(),
+            convert: Duration::ZERO,
+            width: 64,
+            height: 64,
+        }
+    }
+
+    #[test]
+    fn combo_box_numbers_match_the_sources() {
+        assert_eq!(Source::from_index(0), Source::Synthetic);
+        assert_eq!(Source::from_index(1), Source::Loopback);
+        assert_eq!(Source::from_index(-1), Source::Synthetic);
+        assert_ne!(Source::Synthetic.label(), Source::Loopback.label());
+        assert!(Source::Loopback.label().contains("되돌려 받기"));
+    }
+
+    #[test]
+    fn a_late_screen_skips_old_frames_and_counts_them() {
+        on_ui(|| {
+            let w = window();
+            let stats = Arc::new(VideoStats::new());
+            let slot = FrameSlot::new(w.as_weak(), stats.clone());
+            for (id, width) in [(0, 2), (1, 4), (2, 6)] {
+                slot.submit(SharedPixelBuffer::new(width, 2), meta(id));
+            }
+            pump();
+            assert_eq!(w.get_video_frame().size().width, 6);
+            let s = stats.summary(30);
+            assert_eq!((s.produced, s.dropped, s.presented), (3, 2, 1));
+            slot.submit(SharedPixelBuffer::new(8, 2), meta(3));
+            pump();
+            assert_eq!(w.get_video_frame().size().width, 8);
+            assert_eq!(stats.summary(30).dropped, 2);
+        });
+    }
+
+    fn play(source: Source) {
+        on_ui(move || {
+            let (w, rt) = (window(), runtime());
+            let stats = Arc::new(VideoStats::new());
+            let slot = FrameSlot::new(w.as_weak(), stats.clone());
+            let config = VideoConfig {
+                source,
+                width: 640,
+                height: 360,
+                fps: 30,
+            };
+            let runner = start(config, slot, rt.handle(), |e| panic!("{e}"));
+            wait_until("영상이 화면에 나옴", || {
+                stats.summary(30).presented >= 3
+            });
+            let size = w.get_video_frame().size();
+            assert_eq!((size.width, size.height), (640, 360));
+            let pixels = w.get_video_frame().to_rgba8().unwrap();
+            assert!(TestPattern::read_counter(pixels.as_bytes(), 640, 360).is_some());
+            drop(runner);
+            if source == Source::Synthetic {
+                // 버리면 만드는 스레드가 끝날 때까지 기다리므로 더는 늘지 않는다
+                let made = stats.summary(30).produced;
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(stats.summary(30).produced, made);
+            }
+        });
+    }
+
+    #[test]
+    fn test_pattern_reaches_the_screen_until_dropped() {
+        play(Source::Synthetic);
+    }
+
+    #[test]
+    fn compressed_pattern_comes_back_to_the_screen() {
+        play(Source::Loopback);
+    }
+}

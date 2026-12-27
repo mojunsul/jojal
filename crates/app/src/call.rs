@@ -522,7 +522,7 @@ async fn run(
                         tokio::spawn(show_remote(name, video, remote.clone()));
                     }
                     Some(ev) => {
-                        log_event(&ev);
+                        log::info!("{}", log_line(&ev));
                         let stopped = matches!(ev, CallEvent::Stopped { .. });
                         let mut someone_left = None;
                         match &ev {
@@ -681,11 +681,11 @@ async fn start(
     }
 }
 
-/// 통화 이벤트를 로그에 남긴다. 채팅 내용은 남기지 않는다.
-fn log_event(ev: &CallEvent) {
+/// 통화 이벤트를 로그에 남길 글. 채팅 내용은 남기지 않는다.
+fn log_line(ev: &CallEvent) -> String {
     match ev {
-        CallEvent::Chat { name, .. } => log::info!("채팅 받음: {name}"),
-        ev => log::info!("{ev:?}"),
+        CallEvent::Chat { name, .. } => format!("채팅 받음: {name}"),
+        ev => format!("{ev:?}"),
     }
 }
 
@@ -927,3 +927,6 @@ fn push_chat(w: &AppWindow, who: &str, text: &str, mine: bool) {
 fn ui(window: &Weak<AppWindow>, f: impl FnOnce(&AppWindow) + Send + 'static) {
     let _ = window.upgrade_in_event_loop(move |w| f(&w));
 }
+
+#[cfg(test)]
+mod tests;
