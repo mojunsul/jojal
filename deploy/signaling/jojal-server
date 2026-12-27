@@ -195,7 +195,7 @@ print_address() {
 
 print_firewall_hint() {
   command -v ufw >/dev/null || return 0
-  LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active' || return 0
+  grep -q '^Status: active' <<<"$(LC_ALL=C ufw status 2>/dev/null)" || return 0
   local net; net=$(lan_net)
   # proto를 적지 않으면 TCP(접속)와 UDP(앱이 서버를 저절로 찾기)를 함께 연다
   say "방화벽(ufw)이 켜져 있어요. 집 안의 다른 기기에만 열리게 이 줄을 실행하세요 (TCP와 UDP 모두):"
