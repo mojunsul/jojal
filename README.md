@@ -78,7 +78,7 @@ curl -fsSL https://raw.githubusercontent.com/mojunsul/jojal/main/packaging/mac/n
 | --- | --- |
 | 코어 | Rust |
 | 미디어 엔진 | libwebrtc (LiveKit의 Rust 바인딩). 안 맞으면 str0m |
-| NAT 통과 | WebRTC ICE + Cloudflare의 무료 STUN, 직접 안 이어지면 서버 PC의 coturn(TURN) |
+| NAT 통과 | WebRTC ICE + 서버 PC의 coturn (STUN/TURN) |
 | 시그널링·신원 | 서버 PC의 작은 Rust 웹소켓 서버 + 기기별 ed25519 키 서명 |
 | 채팅·제어 메시지 | WebRTC 데이터 채널 |
 | UI | Slint (2단계에서 검증) |
@@ -136,7 +136,6 @@ cargo run --release        # 앱 켜기 (바뀐 코드가 있으면 빌드까지
 앱은 켜지면 정해진 서버 `wss://jojal.mojunsul.com` 한 곳에만 접속합니다. 앱에는 서버를 고르는 설정이 없습니다. 접속됐는지는 왼쪽 아래에 나오고, 끊기면 저절로 다시 붙습니다.
 
 - 같은 집에서만 쓸 때도 인터넷이 되고 서버 PC가 켜져 있어야 접속됩니다. 이미 이어진 통화는 서버가 꺼져도 계속됩니다.
-- 통화는 두 컴퓨터가 직접 주고받습니다. 휴대폰 핫스팟처럼 직접 이어지지 않는 네트워크에서만 서버 PC가 암호화된 채로 중계합니다([켜는 법](deploy/signaling/README.md#직접-안-이어지는-통화를-중계하기-turn)).
 - 앱을 받은 사람은 누구나 이 서버에 접속할 수 있습니다. 서버는 서로를 찾아 주기만 하고, 수락한 친구끼리만 통화됩니다.
 - **내 서버로 쓰려면** [서버 PC를 내 도메인의 서브도메인에 이어 두고](deploy/signaling/README.md#인터넷에서-접속하기-공개-서브도메인), `crates/core/src/lobby.rs`의 `SERVER`를 그 주소로 바꿔 앱을 빌드합니다. 서버가 다르면 서로 만나지 못하니 모두 같은 앱을 써야 합니다.
 
@@ -628,7 +627,7 @@ Windows는 libwebrtc가 C 런타임을 정적으로(/MT) 링크하므로 `.cargo
 ## 단계별 계획
 
 0. **준비:** 저장소, 워크스페이스, CI
-1. **1:1 음성 (CLI):** 신원 키, 친구 추가, libwebrtc 직접 연결과 음성, 서버 PC의 시그널링·coturn (됨: 같은 공유기 안 통화, 서버 PC 배포, 집 밖 접속(wss), 직접 안 이어질 때의 중계(TURN))
+1. **1:1 음성 (CLI):** 신원 키, 친구 추가, libwebrtc 직접 연결과 음성, 서버 PC의 시그널링·coturn (같은 공유기 안 통화와 서버 PC 배포까지 됨, 집 밖 접속(wss)과 coturn은 다음)
 2. **Slint UI 검증:** 통화 화면과 1080p 영상 표시 성능 측정 (끝: Mac·Windows 모두 1080p 60fps 끊김 없음, Slint 확정)
 3. **1:1 화면 공유:** 화면 캡처, 하드웨어 인코딩, 화질 자동 조절
 4. **그룹 통화 (최대 8명):** 메시 연결, 그룹 키, simulcast, 차단·강퇴
