@@ -24,7 +24,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
-use jojal_protocol::discovery::{Answer, QUERY};
 use jojal_protocol::handle::{clean_nickname, same_nickname};
 use jojal_protocol::identity::random_bytes;
 use jojal_protocol::lobby::MAX_LOBBY_BYTES;
@@ -35,7 +34,7 @@ use jojal_protocol::{
     is_valid_room_name, PublicKey, Revocation, Tag, MAX_MESSAGE_BYTES, MAX_ROOM_PEERS,
     PROTOCOL_VERSION,
 };
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -67,8 +66,6 @@ pub struct ServerConfig {
     pub message_burst: f64,
     /// 폐기된 키 목록 파일 (폐기 증명서 한 줄에 하나). 있으면 시작할 때 읽고, 새 폐기를 덧붙인다.
     pub revoked_file: Option<PathBuf>,
-    /// 집 안 주소(사설, 링크 로컬, 이 컴퓨터)에서 온 접속만 받는다. 앱이 대신 켜는 서버가 쓴다.
-    pub local_only: bool,
     /// 이 컴퓨터의 `cloudflared`(Cloudflare Tunnel)를 거쳐 온 접속을 실제 주소로 센다.
     /// 터널을 쓰지 않으면 꺼 둔다. 켜면 이 컴퓨터에서 온 접속의 `CF-Connecting-IP` 헤더를 믿는다.
     pub cloudflare_tunnel: bool,
@@ -80,7 +77,7 @@ pub struct ServerConfig {
     pub max_revoked: usize,
     /// 방에 들어온 앱에 알려 줄 STUN/TURN 서버
     pub ice: IceConfig,
-    /// 이 서버를 가리키는 임의 값. 앱이 여러 주소로 같은 서버에 두 번 붙지 않게 한다.
+    /// 이 서버를 가리키는 임의 값. 서버 여러 곳에 붙던 옛 앱이 같은 서버를 가려낼 때 쓴다.
     pub server_id: String,
 }
 
@@ -116,7 +113,6 @@ impl Default for ServerConfig {
             messages_per_second: 20.0,
             message_burst: 100.0,
             revoked_file: None,
-            local_only: false,
             cloudflare_tunnel: false,
             // 앱 하나가 접속 둘(로비, 통화)을 쓴다. 한 공유기 뒤에 여러 명이 있어도 넉넉하다.
             per_address_connections: 32,
@@ -125,13 +121,6 @@ impl Default for ServerConfig {
             ice: IceConfig::default(),
             server_id: random_id(),
         }
-    }
-}
-
-impl ServerConfig {
-    /// 이 주소에서 온 접속을 받을지.
-    fn accepts(&self, from: &IpAddr) -> bool {
-        !self.local_only || is_local_network(from)
     }
 }
 
@@ -193,10 +182,6 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> std::io::Resu
         let (stream, addr) = listener.accept().await?;
         // 끝난 접속을 치운다.
         while connections.try_join_next().is_some() {}
-        if !shared.config.accepts(&addr.ip()) {
-            log::warn!("{addr}: 집 밖에서 온 접속이라 받지 않음");
-            continue;
-        }
         // 터널을 거쳐 온 접속은 여기서 이 컴퓨터로 보인다. 실제 주소는 인사할 때 헤더를 보고 센다.
         let Some(seat) = shared.limits.enter(addr.ip(), Instant::now()) else {
             log::debug!("{addr}: 이 주소의 접속이 너무 많아 받지 않음");
@@ -221,35 +206,8 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> std::io::Resu
     }
 }
 
-/// 같은 네트워크에서 서버를 찾는 질문에 답한다 (UDP). 오류가 나지 않는 한 끝나지 않는다.
-///
-/// 집 안 주소에서 온 질문에만 답한다. 인터넷에 열린 서버가 스캔에 걸리거나 남을 공격하는 데
-/// 쓰이지 않게 하려는 것이다.
-pub async fn answer_discovery(socket: UdpSocket, port: u16, server_id: String) {
-    let answer = Answer::new(port, server_id).to_bytes();
-    let mut buf = [0u8; 256];
-    loop {
-        match socket.recv_from(&mut buf).await {
-            Ok((n, from)) if is_question(&buf[..n], &from.ip()) => {
-                let _ = socket.send_to(&answer, from).await;
-            }
-            Ok(_) => {}
-            Err(e) => {
-                // Windows는 앞서 보낸 답이 닿지 않으면 다음 받기에서 오류를 낸다. 계속 받으면 된다.
-                log::debug!("찾기 질문 받기 오류: {e}");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        }
-    }
-}
-
-/// 답해도 되는 찾기 질문인지.
-fn is_question(data: &[u8], from: &IpAddr) -> bool {
-    data == QUERY.as_slice() && is_local_network(from)
-}
-
 /// 같은 집(같은 네트워크)에서 쓰는 주소인지. 인터넷 주소면 false.
-pub fn is_local_network(ip: &IpAddr) -> bool {
+fn is_local_network(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_loopback(),
@@ -1062,7 +1020,6 @@ mod tests {
         assert!(c.messages_per_second > 16.0 && c.message_burst > 80.0);
         // ping을 두 번 놓칠 때까지는 끊지 않는다
         assert!(c.idle_timeout >= c.ping_interval * 2);
-        assert!(!c.local_only);
     }
 
     #[test]
@@ -1438,23 +1395,6 @@ mod tests {
         assert_eq!(code(&r), Some(ErrorCode::BadSignature));
     }
 
-    #[test]
-    fn server_in_the_app_serves_only_the_home_network() {
-        let home = "192.168.0.10".parse().unwrap();
-        let outside = "203.0.113.5".parse().unwrap();
-        let open = ServerConfig::default();
-        assert!(open.accepts(&home) && open.accepts(&outside));
-        let local = ServerConfig {
-            local_only: true,
-            ..ServerConfig::default()
-        };
-        assert!(local.accepts(&home) && !local.accepts(&outside));
-        // 찾기 질문은 서버를 어떻게 켰든 집 안에서 온 것만 답한다
-        assert!(is_question(QUERY.as_slice(), &home));
-        assert!(!is_question(QUERY.as_slice(), &outside));
-        assert!(!is_question(b"hello", &home));
-    }
-
     type Client = WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
     /// 이 컴퓨터 안에서 이어진 (앱 쪽, 서버 쪽 소켓). 서버 쪽은 아직 웹소켓 인사를 하지 않았다.
@@ -1497,22 +1437,5 @@ mod tests {
         };
         let reply = serde_json::from_str(text.as_str()).ok();
         assert_eq!(code(&reply), Some(ErrorCode::ServerFull));
-    }
-
-    #[tokio::test]
-    async fn only_real_questions_are_answered() {
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = server.local_addr().unwrap();
-        let task = tokio::spawn(answer_discovery(server, 7, "id".into()));
-        let ask = || UdpSocket::bind("127.0.0.1:0");
-        let (stranger, app) = (ask().await.unwrap(), ask().await.unwrap());
-        stranger.send_to(b"hello", addr).await.unwrap();
-        app.send_to(QUERY.as_slice(), addr).await.unwrap();
-        let mut buf = [0u8; 256];
-        let n = app.recv(&mut buf).await.unwrap();
-        assert_eq!(Answer::from_bytes(&buf[..n]), Some(Answer::new(7, "id")));
-        // 먼저 온 엉뚱한 패킷에 답했다면 이미 와 있다
-        assert!(stranger.try_recv(&mut buf).is_err());
-        task.abort();
     }
 }

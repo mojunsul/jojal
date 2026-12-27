@@ -1,12 +1,11 @@
 //! 통화 밖의 일(로비): 닉네임#태그로 친구가 되고, 전화를 걸고 받고, 통화 중에 초대한다.
-//! 앱 여러 개가 켜진 것처럼 로비 여러 개를 띄워 실제 웹소켓과 UDP로 확인한다.
+//! 앱 여러 개가 켜진 것처럼 로비 여러 개를 띄워 실제 웹소켓으로 확인한다.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use jojal_core::call::{start_call, AudioMode, CallConfig, CallEvent, CallHandle};
-use jojal_core::lan::HostedServer;
 use jojal_core::lobby::{
     new_room, start_lobby, CallPlace, IncomingCall, LobbyEvent, LobbyHandle, LobbyOptions,
     LobbyState, RingResult,
@@ -30,43 +29,52 @@ struct App {
     _dir: tempfile::TempDir,
 }
 
-/// 비어 있는 UDP 포트.
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// 이 컴퓨터에 켠 서버. 버리면 접속까지 모두 끊긴다.
+struct Server(Option<tokio::runtime::Runtime>);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
 }
 
-async fn server() -> (HostedServer, String) {
-    let host = HostedServer::start("127.0.0.1:0".parse().unwrap(), 0)
-        .await
+async fn server() -> (Server, String) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
         .unwrap();
-    let url = host.local_url();
-    (host, url)
+    rt.spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        jojal_signaling::serve(listener, Default::default()).await
+    });
+    (Server(Some(rt)), url)
 }
 
 impl App {
-    /// `server`가 있으면 그 서버만 쓰고, 없으면 `port`로 같은 집에서 찾는다.
-    fn start(nickname: &str, server: Option<&str>, port: u16) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+    fn start(nickname: &str, server: &str) -> Self {
+        Self::open(nickname, server, tempfile::tempdir().unwrap())
+    }
+
+    /// 전에 쓰던 폴더로 다시 켠다.
+    fn open(nickname: &str, server: &str, dir: tempfile::TempDir) -> Self {
         let profile = Profile::at(dir.path());
         let (id, _) = profile.load_or_create_identity().unwrap();
         let id = Arc::new(id);
         let mut social = profile.load_social();
         social.nickname = nickname.into();
-        social.lan = server.is_none();
-        social.servers = server.iter().map(|s| s.to_string()).collect();
         profile.save_social(&social).unwrap();
         let (lobby, events) = start_lobby(
             id.clone(),
             profile.clone(),
             LobbyOptions {
                 default_nickname: "이름없음".into(),
-                server: String::new(),
-                listen: "127.0.0.1:0".parse().unwrap(),
-                discovery_port: port,
+                server: server.into(),
             },
         )
         .unwrap();
@@ -126,15 +134,12 @@ impl App {
     }
 
     async fn connected(&mut self) {
-        self.wait_state("서버 접속", |s| !s.connected.is_empty())
-            .await
+        self.wait_state("서버 접속", |s| s.connected).await
     }
 
     async fn sees_online(&mut self, name: &str) {
         self.wait_state(&format!("{name} 켜짐"), |s| {
-            s.friends
-                .iter()
-                .any(|f| f.name == name && f.server.is_some())
+            s.friends.iter().any(|f| f.name == name && f.online)
         })
         .await
     }
@@ -246,10 +251,10 @@ impl Call {
     }
 }
 
-fn place(server: &str, room: &str, members: &[&str]) -> Option<CallPlace> {
+fn place(room: &str, members: &[&str]) -> Option<CallPlace> {
     Some(CallPlace {
-        server: server.into(),
         room: room.into(),
+        server_lost: false,
         members: members.iter().map(|m| m.to_string()).collect(),
     })
 }
@@ -257,8 +262,8 @@ fn place(server: &str, room: &str, members: &[&str]) -> Option<CallPlace> {
 #[tokio::test(flavor = "multi_thread")]
 async fn friends_by_handle() {
     let (_s, url) = server().await;
-    let mut a = App::start("동균", Some(&url), 0);
-    let mut b = App::start("민수", Some(&url), 0);
+    let mut a = App::start("동균", &url);
+    let mut b = App::start("민수", &url);
     befriend(&mut a, &mut b).await;
 
     // 저장된 것은 서로의 공개키 전체다.
@@ -268,17 +273,16 @@ async fn friends_by_handle() {
 
     // b가 꺼지면 바로 꺼진 것으로 보인다.
     b.lobby.clone().shutdown().await;
-    a.wait_state("민수 꺼짐", |s| s.friends[0].server.is_none())
-        .await;
+    a.wait_state("민수 꺼짐", |s| !s.friends[0].online).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn request_waits_until_friend_app_opens_and_mutual_requests_match() {
     let (_s, url) = server().await;
-    let mut a = App::start("가", Some(&url), 0);
+    let mut a = App::start("가", &url);
     a.connected().await;
-    // 아직 서버에 붙지 않은 b의 닉네임#태그를 미리 안다고 하자.
-    let mut b = App::start("나", None, free_udp_port());
+    // b의 앱이 켜지기 전에 닉네임#태그를 미리 안다고 하자.
+    let mut b = App::start("나", "ws://127.0.0.1:1");
     b.wait_state("상태", |_| true).await;
     a.lobby.add_friend(&b.handle()).unwrap();
     a.wait_state("보낸 요청", |s| {
@@ -287,7 +291,10 @@ async fn request_waits_until_friend_app_opens_and_mutual_requests_match() {
     .await;
     // b도 a에게 요청해 두면, 만나는 순간 수락 없이 친구가 된다.
     b.lobby.add_friend(&a.handle()).unwrap();
-    b.lobby.set_servers(std::slice::from_ref(&url)).unwrap();
+    b.wait_state("b가 보낸 요청", |s| s.sent.len() == 1).await;
+    let App { lobby, _dir, .. } = b;
+    lobby.shutdown().await;
+    let mut b = App::open("나", &url, _dir);
     a.sees_online("나").await;
     b.sees_online("가").await;
 }
@@ -295,8 +302,8 @@ async fn request_waits_until_friend_app_opens_and_mutual_requests_match() {
 #[tokio::test(flavor = "multi_thread")]
 async fn declined_and_blocked_people_stay_quiet() {
     let (_s, url) = server().await;
-    let mut a = App::start("가", Some(&url), 0);
-    let mut b = App::start("나", Some(&url), 0);
+    let mut a = App::start("가", &url);
+    let mut b = App::start("나", &url);
     a.connected().await;
     b.connected().await;
     a.lobby.add_friend(&b.handle()).unwrap();
@@ -322,9 +329,8 @@ async fn declined_and_blocked_people_stay_quiet() {
 
     // 차단하면 꺼진 것처럼 보이고, 전화도 요청도 오지 않는다.
     b.lobby.block(a.key());
-    a.wait_state("나 꺼짐", |s| s.friends[0].server.is_none())
-        .await;
-    a.lobby.set_call(place(&url, "r", &[]));
+    a.wait_state("나 꺼짐", |s| !s.friends[0].online).await;
+    a.lobby.set_call(place("r", &[]));
     a.lobby.ring("나");
     assert_eq!(a.ring_result().await, RingResult::Offline);
     b.wait_state("차단 목록", |s| {
@@ -336,18 +342,15 @@ async fn declined_and_blocked_people_stay_quiet() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ring_answers_busy_cancel_and_glare() {
     let (_s, url) = server().await;
-    let mut a = App::start("가", Some(&url), 0);
-    let mut b = App::start("나", Some(&url), 0);
+    let mut a = App::start("가", &url);
+    let mut b = App::start("나", &url);
     befriend(&mut a, &mut b).await;
 
     // 거절
-    a.lobby.set_call(place(&url, "room1", &[]));
+    a.lobby.set_call(place("room1", &[]));
     a.lobby.ring("나");
     let c = b.incoming().await;
-    assert_eq!(
-        (c.name.as_str(), c.room.as_str(), c.server.as_str()),
-        ("가", "room1", url.as_str())
-    );
+    assert_eq!((c.name.as_str(), c.room.as_str()), ("가", "room1"));
     b.lobby.answer_call(&c.call, false);
     assert_eq!(a.ring_result().await, RingResult::Declined);
 
@@ -361,14 +364,14 @@ async fn ring_answers_busy_cancel_and_glare() {
     .await;
 
     // 다른 사람과 통화 중
-    b.lobby.set_call(place(&url, "other", &["다"]));
+    b.lobby.set_call(place("other", &["다"]));
     settle().await;
-    a.lobby.set_call(place(&url, "room2", &[]));
+    a.lobby.set_call(place("room2", &[]));
     a.lobby.ring("나");
     assert_eq!(a.ring_result().await, RingResult::Busy);
 
     // 서로 동시에 걸면 한 방으로 모인다: 키가 큰 쪽이 옮겨 간다.
-    b.lobby.set_call(place(&url, "room3", &[]));
+    b.lobby.set_call(place("room3", &[]));
     settle().await;
     a.lobby.ring("나");
     b.lobby.ring("가");
@@ -389,10 +392,10 @@ async fn ring_answers_busy_cancel_and_glare() {
     a.lobby.set_call(None);
     b.lobby.set_call(None);
     settle().await;
-    a.lobby.set_call(place(&url, "room4", &[]));
+    a.lobby.set_call(place("room4", &[]));
     a.lobby.ring("나");
     b.incoming().await;
-    b.lobby.set_call(place(&url, "room5", &[]));
+    b.lobby.set_call(place("room5", &[]));
     b.lobby.ring("가");
     let (mover, room) = if a.key() > b.key() {
         (&mut a, "room5")
@@ -412,12 +415,12 @@ async fn ring_answers_busy_cancel_and_glare() {
 #[tokio::test(flavor = "multi_thread")]
 async fn busy_friend_is_not_flooded_with_missed_calls() {
     let (_s, url) = server().await;
-    let mut a = App::start("가", Some(&url), 0);
-    let mut b = App::start("나", Some(&url), 0);
+    let mut a = App::start("가", &url);
+    let mut b = App::start("나", &url);
     befriend(&mut a, &mut b).await;
-    b.lobby.set_call(place(&url, "other", &["다"]));
+    b.lobby.set_call(place("other", &["다"]));
     settle().await;
-    a.lobby.set_call(place(&url, "room1", &[]));
+    a.lobby.set_call(place("room1", &[]));
     for _ in 0..7 {
         a.lobby.ring("나");
         assert_eq!(a.ring_result().await, RingResult::Busy);
@@ -440,39 +443,39 @@ async fn settle() {
 #[tokio::test(flavor = "multi_thread")]
 async fn call_invite_introduce_and_survive_server_loss() {
     let (s, url) = server().await;
-    let mut a = App::start("가", Some(&url), 0);
-    let mut b = App::start("나", Some(&url), 0);
-    let mut c = App::start("다", Some(&url), 0);
+    let mut a = App::start("가", &url);
+    let mut b = App::start("나", &url);
+    let mut c = App::start("다", &url);
     befriend(&mut a, &mut b).await;
     befriend(&mut a, &mut c).await;
 
     // a가 b에게 전화
     let room = new_room().unwrap();
     let mut call_a = call(&a, &url, &room).await;
-    a.lobby.set_call(place(&url, &room, &[]));
+    a.lobby.set_call(place(&room, &[]));
     a.lobby.ring("나");
     let info = b.incoming().await;
-    let mut call_b = call(&b, &info.server, &info.room).await;
+    let mut call_b = call(&b, &url, &info.room).await;
     b.lobby.answer_call(&info.call, true);
-    b.lobby.set_call(place(&info.server, &info.room, &[]));
+    b.lobby.set_call(place(&info.room, &[]));
     assert_eq!(a.ring_result().await, RingResult::Accepted);
     call_a.connected_to("나").await;
     call_b.connected_to("가").await;
-    a.lobby.set_call(place(&url, &room, &["나"]));
-    b.lobby.set_call(place(&url, &room, &["가"]));
+    a.lobby.set_call(place(&room, &["나"]));
+    b.lobby.set_call(place(&room, &["가"]));
 
     // 통화 중에 c를 부름
     a.lobby.ring("다");
     let info = c.incoming().await;
     assert_eq!(info.others, 1);
-    let mut call_c = call(&c, &info.server, &info.room).await;
+    let mut call_c = call(&c, &url, &info.room).await;
     c.lobby.answer_call(&info.call, true);
-    c.lobby.set_call(place(&url, &room, &[]));
+    c.lobby.set_call(place(&room, &[]));
     call_a.connected_to("다").await;
     call_c.connected_to("가").await;
 
     // b와 c는 친구가 아니라 연결되지 않지만, a가 서로를 소개한다.
-    a.lobby.set_call(place(&url, &room, &["나", "다"]));
+    a.lobby.set_call(place(&room, &["나", "다"]));
     let introduced = b
         .wait("소개", |e, _| match e {
             LobbyEvent::Introduced(p) => Some(p.clone()),
@@ -559,36 +562,27 @@ async fn call_invite_introduce_and_survive_server_loss() {
         .await;
 }
 
-/// 서버 주소 없이 같은 집에서 만난다. 서버를 켠 앱이 꺼지면 남은 앱이 켠다.
+/// 서버가 꺼졌다가 같은 주소에 다시 뜨면 저절로 다시 붙어 만난다.
 #[tokio::test(flavor = "multi_thread")]
-async fn apps_meet_without_any_server_address() {
-    let port = free_udp_port();
-    let mut a = App::start("가", None, port);
-    a.wait_state("서버 켬", |s| s.hosting && !s.connected.is_empty())
+async fn apps_meet_again_after_the_server_restarts() {
+    let (s, url) = server().await;
+    let mut a = App::start("가", &url);
+    let mut b = App::start("나", &url);
+    befriend(&mut a, &mut b).await;
+    drop(s);
+    a.wait_state("끊김", |s| !s.connected && !s.friends[0].online)
         .await;
-    let mut b = App::start("나", None, port);
-    b.connected().await;
-    assert!(
-        !b.state.as_ref().unwrap().hosting,
-        "이미 있는 서버를 찾아 써야 함"
-    );
-    befriend(&mut a, &mut b).await;
-
-    let App { lobby, .. } = a;
-    lobby.shutdown().await;
-    b.wait_state("넘겨받아 서버 켬", |s| {
-        s.hosting && !s.connected.is_empty()
-    })
-    .await;
-}
-
-/// 두 앱이 동시에 켜져 서버가 둘이 되어도 만난다.
-#[tokio::test(flavor = "multi_thread")]
-async fn apps_started_together_still_meet() {
-    let port = free_udp_port();
-    let mut a = App::start("가", None, port);
-    let mut b = App::start("나", None, port);
-    befriend(&mut a, &mut b).await;
+    b.wait_state("끊김", |s| !s.connected).await;
+    let addr = url.trim_start_matches("ws://");
+    let listener = loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => break l,
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+    tokio::spawn(jojal_signaling::serve(listener, Default::default()));
+    a.sees_online("나").await;
+    b.sees_online("가").await;
 }
 
 /// 거짓말하는 서버가 엉뚱한 키를 알려 줘도 그 키에게 요청을 보내지 않는다.
@@ -625,7 +619,7 @@ async fn lying_server_cannot_swap_the_key() {
             }
         }
     });
-    let mut a = App::start("가", Some(&url), 0);
+    let mut a = App::start("가", &url);
     a.connected().await;
     a.lobby.add_friend("민수#7K3M9-QXT4B").unwrap();
     a.stays_quiet(1000, |e| matches!(e, LobbyEvent::FriendAdded { .. }))
@@ -649,12 +643,14 @@ async fn old_requests_are_explained_once() {
     let profile = Profile::at(dir.path());
     let (id, _) = profile.load_or_create_identity().unwrap();
     let id = Arc::new(id);
-    let old =
-        r#"{"nickname":"가","lan":false,"sent":[{"handle":{"nickname":"민수","tag":"7K3M9Q"}}]}"#;
+    let old = r#"{"nickname":"가","sent":[{"handle":{"nickname":"민수","tag":"7K3M9Q"}}]}"#;
     std::fs::write(dir.path().join("social.json"), old).unwrap();
     for told in [true, false] {
-        let (lobby, mut events) =
-            start_lobby(id.clone(), profile.clone(), LobbyOptions::default()).unwrap();
+        let options = LobbyOptions {
+            default_nickname: String::new(),
+            server: "ws://127.0.0.1:1".into(),
+        };
+        let (lobby, mut events) = start_lobby(id.clone(), profile.clone(), options).unwrap();
         let notice = timeout(Duration::from_millis(500), async {
             while let Some(ev) = events.recv().await {
                 match ev {
@@ -686,15 +682,13 @@ async fn server_settings_saved_by_old_apps_are_ignored() {
     let (id, _) = profile.load_or_create_identity().unwrap();
     let options = LobbyOptions {
         default_nickname: String::new(),
-        server: url.clone(),
-        listen: "127.0.0.1:0".parse().unwrap(),
-        discovery_port: free_udp_port(),
+        server: url,
     };
     let (_lobby, mut events) = start_lobby(Arc::new(id), profile, options).unwrap();
     let joined = timeout(Duration::from_secs(5), async {
         loop {
             if let Some(LobbyEvent::State(s)) = events.recv().await {
-                if s.connected.contains(&url) {
+                if s.connected {
                     return s;
                 }
             }

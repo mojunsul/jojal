@@ -146,16 +146,12 @@ impl Friends {
     }
 }
 
-/// 닉네임, 서버, 보낸 친구 요청처럼 통화 밖의 일에 쓰는 설정.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// 닉네임과 보낸 친구 요청처럼 통화 밖의 일에 쓰는 설정.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Social {
     /// 내 닉네임 (비어 있으면 아직 정하지 않음)
     pub nickname: String,
-    /// 직접 넣은 시그널링 서버 (서버 PC 등)
-    pub servers: Vec<String>,
-    /// 같은 네트워크에서 서버를 찾고, 없으면 이 앱이 서버가 된다
-    pub lan: bool,
     /// 보냈지만 아직 받아들여지지 않은 친구 요청
     pub sent: Vec<SentRequest>,
     /// 내가 거절한 친구 요청 (다시 와도 묻지 않는다)
@@ -169,18 +165,6 @@ pub struct SentRequest {
     /// 찾은 키. 한 번 찾으면 바꾸지 않는다.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<PublicKey>,
-}
-
-impl Default for Social {
-    fn default() -> Self {
-        Self {
-            nickname: String::new(),
-            servers: vec![],
-            lan: true,
-            sent: vec![],
-            declined: vec![],
-        }
-    }
 }
 
 /// 신원 키와 친구 목록이 들어 있는 폴더.
@@ -425,8 +409,6 @@ mod tests {
 
         let (s, outdated) = profile.load_social_and_outdated();
         assert_eq!(s.nickname, "동균");
-        assert_eq!(s.servers, ["ws://192.168.0.10:8787"]);
-        assert!(!s.lan);
         assert_eq!(s.declined, [declined]);
         // 이미 찾은 사람은 키에서 새 태그를 계산해 이어 가고, 못 찾은 사람은 버리고 이름을 알려 준다.
         assert_eq!(s.sent.len(), 2, "{:?}", s.sent);
@@ -533,12 +515,9 @@ mod tests {
         let p = Profile::at(dir.path().join("a").join("b"));
         assert_eq!(p.dir(), dir.path().join("a").join("b"));
         assert_eq!(p.load_social(), Social::default());
-        assert!(Social::default().lan, "기본은 같은 네트워크에서 찾기");
         let k = key();
         let social = Social {
             nickname: "가".into(),
-            servers: vec!["ws://a:1".into()],
-            lan: false,
             sent: vec![SentRequest {
                 handle: Handle::of(&k, "나").unwrap(),
                 key: Some(k),
@@ -551,7 +530,6 @@ mod tests {
         // 옛 버전이 쓴 파일에 없는 칸은 기본값
         fs::write(&file, r#"{"nickname":"가"}"#).unwrap();
         assert_eq!(p.load_social().nickname, "가");
-        assert!(p.load_social().lan);
         fs::write(&file, "{").unwrap();
         assert_eq!(p.load_social(), Social::default());
     }

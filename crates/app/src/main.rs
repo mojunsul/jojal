@@ -37,6 +37,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use jojal_core::call::{list_audio_devices, AudioDevices, AudioMode};
+use jojal_core::lobby::SERVER;
 use jojal_core::profile::Profile;
 use slint::{ComponentHandle, Model, ModelRc, RenderingState, SharedString, VecModel};
 
@@ -196,7 +197,6 @@ fn run(args: Args, home: &Home) -> Result<i32> {
     let identity = Arc::new(identity);
 
     let window = AppWindow::new().context("창을 만들지 못했어요")?;
-    window.set_my_key(identity.public_key().to_string().into());
     window.set_chat(ModelRc::new(VecModel::<ChatLine>::default()));
 
     if home.person > 1 {
@@ -204,8 +204,6 @@ fn run(args: Args, home: &Home) -> Result<i32> {
         name_test_person(home, &profile)?;
     }
     let saved = AppSettings::load(profile.dir());
-    window.set_server_url(saved.server_url.clone().into());
-    window.set_room(saved.room.clone().into());
     window.set_tone_mode(saved.tone_mode);
 
     // 영상 표시 성능 기록
@@ -259,6 +257,7 @@ fn run(args: Args, home: &Home) -> Result<i32> {
             window.as_weak(),
             identity.clone(),
             profile.clone(),
+            SERVER,
         )?;
         wire_call(&window, &commands, &profile);
         share::wire(&window, &commands, rt.handle());
@@ -433,8 +432,6 @@ fn read_audio(w: &AppWindow, dir: &std::path::Path) -> AudioMode {
         (name(&d.microphones, mic_i), name(&d.speakers, spk_i))
     });
     AppSettings {
-        server_url: w.get_server_url().trim().to_owned(),
-        room: w.get_room().trim().to_owned(),
         microphone: mic_name,
         speaker: spk_name,
         tone_mode: tone,
@@ -458,14 +455,11 @@ fn read_audio(w: &AppWindow, dir: &std::path::Path) -> AudioMode {
     }
 }
 
-/// 처음 여는 시험용 사람에게 닉네임을 붙이고, 서버 설정은 원래 사람의 것을 쓴다.
+/// 처음 여는 시험용 사람에게 닉네임을 붙인다.
 fn name_test_person(home: &Home, profile: &Profile) -> Result<()> {
     let mut social = profile.load_social();
     if social.nickname.is_empty() {
-        let base = Profile::at(&home.base).load_social();
         social.nickname = format!("시험용 {}", home.person);
-        social.servers = base.servers;
-        social.lan = base.lan;
         profile.save_social(&social)?;
     }
     Ok(())
@@ -516,26 +510,6 @@ fn wire_call(
     commands: &tokio::sync::mpsc::UnboundedSender<UiCommand>,
     profile: &Profile,
 ) {
-    let weak = window.as_weak();
-    let tx = commands.clone();
-    let dir = profile.dir().to_path_buf();
-    window.on_start_call(move || {
-        let Some(w) = weak.upgrade() else { return };
-        let server_url = w.get_server_url().trim().to_owned();
-        let room = w.get_room().trim().to_owned();
-        if server_url.is_empty() || room.is_empty() {
-            w.set_status_text("서버 주소와 방 이름을 넣어 주세요".into());
-            return;
-        }
-        let audio = read_audio(&w, &dir);
-        let _ = tx.send(UiCommand::Start {
-            server_url,
-            room,
-            audio,
-            muted: w.get_muted(),
-        });
-    });
-
     let weak = window.as_weak();
     let tx = commands.clone();
     let dir = profile.dir().to_path_buf();
@@ -769,8 +743,6 @@ mod tests {
         let me = Profile::at(&dir.0);
         let mut social = me.load_social();
         social.nickname = "동동".into();
-        social.servers = vec!["ws://10.0.0.2:8787".into()];
-        social.lan = false;
         me.save_social(&social).unwrap();
 
         let test = open_home(&Args::parse_from([
@@ -785,15 +757,12 @@ mod tests {
         name_test_person(&test, &profile).unwrap();
         let mut named = profile.load_social();
         assert_eq!(named.nickname, "시험용 2");
-        assert_eq!((&named.servers, named.lan), (&social.servers, false));
 
-        // 스스로 바꾼 닉네임과 서버는 다음에 열어도 그대로다
+        // 스스로 바꾼 닉네임은 다음에 열어도 그대로다
         named.nickname = "바꿈".into();
-        named.servers.clear();
         profile.save_social(&named).unwrap();
         name_test_person(&test, &profile).unwrap();
         assert_eq!(profile.load_social().nickname, "바꿈");
-        assert!(profile.load_social().servers.is_empty());
     }
 
     fn devices() -> AudioDevices {
@@ -829,8 +798,6 @@ mod tests {
         on_ui(|| {
             let (w, dir) = (window(), TempDir::new());
             show_devices(&w, devices(), &AppSettings::default());
-            w.set_server_url(" ws://a ".into());
-            w.set_room(" 우리방 ".into());
             let device = |mic, speaker| AudioMode::Device { mic, speaker };
             assert_eq!(read_audio(&w, &dir.0), device(None, None));
             assert_eq!(AppSettings::load(&dir.0).microphone, "");
@@ -839,8 +806,6 @@ mod tests {
             w.set_speaker_index(1);
             assert_eq!(read_audio(&w, &dir.0), device(Some(1), Some(0)));
             let mut want = AppSettings {
-                server_url: "ws://a".into(),
-                room: "우리방".into(),
                 microphone: "마이크 나".into(),
                 speaker: "스피커 가".into(),
                 tone_mode: false,
@@ -886,19 +851,6 @@ mod tests {
             };
             w.set_tone_mode(true);
             w.set_muted(true);
-
-            for (server, room) in [("ws://a", " "), ("", "방")] {
-                w.set_server_url(server.into());
-                w.set_room(room.into());
-                w.invoke_start_call();
-                assert!(commands.try_recv().is_err());
-                assert_eq!(w.get_status_text(), "서버 주소와 방 이름을 넣어 주세요");
-            }
-            w.set_server_url("ws://a ".into());
-            w.invoke_start_call();
-            assert!(matches!(commands.try_recv(),
-                Ok(UiCommand::Start { server_url, room, audio, muted: true })
-                if server_url == "ws://a" && room == "방" && audio == tone));
 
             w.invoke_call_friend("나래".into());
             assert!(matches!(commands.try_recv(),

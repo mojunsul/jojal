@@ -10,12 +10,8 @@ publish.workspace = true
 [dependencies]
 jojal-protocol = { path = "../protocol" }
 anyhow = "1"
-# 앱이 같은 집의 시그널링 서버가 되어 줄 때 쓴다 (lan.rs).
-jojal-signaling = { path = "../signaling" }
 directories = "6"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-# 네트워크 장치마다의 브로드캐스트 주소 (같은 집에서 서버 찾기)
-if-addrs = "0.16"
 # 고친 사본(vendor/libwebrtc)과 같은 버전으로 고정한다. 판 올리는 법은 vendor/PATCHES.md.
 libwebrtc = "=0.5.2"
 log = "0.4"
@@ -29,6 +25,9 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["c
 webpki-roots = "1"
 
 [dev-dependencies]
+jojal-signaling = { path = "../signaling" }
+# 이 컴퓨터의 네트워크 주소 (tests/ice_from_server.rs)
+if-addrs = "0.16"
 # wss:// 시험용 가짜 인증 기관과 TLS 프록시 (tls.rs)
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

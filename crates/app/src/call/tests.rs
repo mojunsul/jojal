@@ -47,11 +47,9 @@ fn joining_and_waiting() {
             show(&w, CallEvent::Joined { others_in_room: 2 }),
             "방에 2명이 먼저 와 있어요"
         );
-        assert_eq!(
-            show(&w, CallEvent::WaitingForFriend),
-            "친구를 기다리는 중..."
-        );
-        assert_eq!(w.get_idle_text(), "친구를 기다리는 중");
+        w.set_idle_text("부르는 중".into());
+        assert_eq!(show(&w, CallEvent::WaitingForFriend), "");
+        assert_eq!(w.get_idle_text(), "부르는 중");
         assert!(show(&w, CallEvent::StrangerIgnored { key: key() }).contains("친구가 아닌 사람"));
         assert_eq!(show(&w, CallEvent::Warning("조심".into())), "조심");
         assert!(show(&w, CallEvent::ServerLost).contains("이어진 통화는 계속되지만"));
@@ -323,12 +321,12 @@ struct PhoneRig {
     _dir: TempDir,
 }
 
-fn status(name: &str, key: PublicKey, server: Option<&str>) -> FriendStatus {
+fn status(name: &str, key: PublicKey, online: bool) -> FriendStatus {
     FriendStatus {
         name: name.into(),
         key,
         tag: Tag::of(&key),
-        server: server.map(Into::into),
+        online,
     }
 }
 
@@ -337,18 +335,15 @@ fn phone() -> PhoneRig {
     let me = Arc::new(Identity::generate().unwrap());
     let (lobby, events) = quiet_lobby(&rt, &me, &Profile::at(&dir.0));
     let mut s = state(&me.public_key());
-    s.friends = vec![
-        status("가", key(), Some("ws://a")),
-        status("나", key(), None),
-    ];
+    s.friends = vec![status("가", key(), true), status("나", key(), false)];
     PhoneRig {
         phone: Phone {
             window: w.as_weak(),
             lobby,
             state: Some(s),
             incoming: vec![],
-            place: None,
-            by_phone: false,
+            room: None,
+            server_lost: false,
             view: CallView::default(),
             joining: vec![],
         },
@@ -376,8 +371,8 @@ fn friend_buttons_follow_the_call() {
         let mut r = phone();
         r.phone.render();
         assert_eq!(r.actions(), ["call", "offline"]);
-        r.phone.started("ws://a".into(), "방".into(), true);
-        assert_eq!(r.phone.place, Some((name("ws://a"), name("방"))));
+        r.phone.started("방".into());
+        assert_eq!(r.phone.room, Some(name("방")));
         assert_eq!(r.actions(), ["invite", "offline"]);
         assert!(r.phone.alone(), "아직 아무도 부르지 않음");
         r.phone.ring("가");
@@ -393,18 +388,9 @@ fn friend_buttons_follow_the_call() {
         r.phone.left("가");
         assert!(r.phone.alone());
         r.phone.ended();
-        assert!(!r.phone.alone() && r.phone.place.is_none());
+        assert!(!r.phone.alone() && r.phone.room.is_none());
         assert_eq!(r.phone.view, CallView::default());
         assert_eq!(r.actions(), ["call", "offline"]);
-    });
-}
-
-#[test]
-fn a_room_opened_by_hand_does_not_end_when_empty() {
-    on_ui(|| {
-        let mut r = phone();
-        r.phone.started("ws://a".into(), "방".into(), false);
-        assert!(!r.phone.alone());
     });
 }
 
@@ -412,7 +398,7 @@ fn a_room_opened_by_hand_does_not_end_when_empty() {
 fn someone_who_never_connects_is_given_up() {
     on_ui(|| {
         let mut r = phone();
-        r.phone.started("ws://a".into(), "방".into(), true);
+        r.phone.started("방".into());
         r.phone.expect("가");
         r.phone.expect("가");
         r.phone.expect("나");
@@ -441,26 +427,31 @@ fn someone_who_never_connects_is_given_up() {
 fn nobody_can_be_called_after_the_server_is_lost() {
     on_ui(|| {
         let mut r = phone();
-        r.phone.started("ws://a".into(), "방".into(), true);
+        r.phone.started("방".into());
         r.phone.connected("나");
         r.phone.expect("가");
         r.phone.server_lost();
-        assert_eq!(r.phone.place, Some((String::new(), name("방"))));
+        assert!(r.phone.server_lost);
+        assert_eq!(r.phone.room, Some(name("방")));
         assert!(r.phone.view.ringing.is_empty() && r.phone.joining.is_empty());
         assert_eq!(r.phone.view.members, ["나"], "이어진 통화는 남음");
         assert_eq!(r.actions(), ["invite", "in-call"]);
+        // 새 통화는 새 방이라 다시 부를 수 있다
+        r.phone.ended();
+        r.phone.started("새방".into());
+        assert!(!r.phone.server_lost);
     });
 }
 
 #[test]
-fn a_friend_is_called_on_the_server_where_they_are() {
+fn only_friends_who_are_on_can_be_called() {
     on_ui(|| {
         let mut r = phone();
-        assert_eq!(r.phone.server_of("가").as_deref(), Some("ws://a"));
-        assert_eq!(r.phone.server_of("나"), None);
-        assert_eq!(r.phone.server_of("다"), None);
+        assert!(r.phone.is_online("가"));
+        assert!(!r.phone.is_online("나"));
+        assert!(!r.phone.is_online("다"));
         r.phone.state = None;
-        assert_eq!(r.phone.server_of("가"), None);
+        assert!(!r.phone.is_online("가"));
         r.phone.render();
         assert_eq!(
             r.w.get_friends().row_count(),
@@ -509,8 +500,13 @@ fn server(rt: &tokio::runtime::Runtime) -> String {
 
 impl Rig {
     fn new() -> Self {
-        let (dir, rt, w) = (TempDir::new(), runtime(), window());
+        let rt = runtime();
         let url = server(&rt);
+        Self::with_server(rt, url)
+    }
+
+    fn with_server(rt: tokio::runtime::Runtime, url: String) -> Self {
+        let (dir, w) = (TempDir::new(), window());
         let profile = Profile::at(&dir.0);
         let me = Arc::new(Identity::generate().unwrap());
         let friend = Arc::new(Identity::generate().unwrap());
@@ -527,9 +523,10 @@ impl Rig {
             profile.clone(),
             lobby,
             events,
+            url.clone(),
         ));
         let mut s = state(&me.public_key());
-        s.friends = vec![status("나래", friend.public_key(), Some(&url))];
+        s.friends = vec![status("나래", friend.public_key(), true)];
         let rig = Self {
             w,
             commands: tx,
@@ -565,10 +562,13 @@ impl Rig {
         wait_until(text, || self.w.get_status_text().contains(text));
     }
 
+    /// 나래의 전화를 받아 이 방에 들어간다.
     fn start(&self, room: &str) {
-        self.send(UiCommand::Start {
-            server_url: self.url.clone(),
-            room: room.into(),
+        self.tell(LobbyEvent::IncomingCall(self.call("start", room)));
+        self.wait("전화", |w| w.get_notices().row_count() == 1);
+        self.send(UiCommand::AnswerCall {
+            call: "start".into(),
+            accept: true,
             audio: AUDIO,
             muted: true,
         });
@@ -607,7 +607,6 @@ impl Rig {
             name: "나래".into(),
             key: self.friend.public_key(),
             others: 0,
-            server: self.url.clone(),
             room: room.into(),
         }
     }
@@ -655,13 +654,6 @@ fn a_whole_call_from_start_to_hang_up() {
             w.get_peers().row_data(0).unwrap().secure
         });
 
-        // 통화 중에 또 시작을 눌러도 통화는 그대로다
-        r.send(UiCommand::Start {
-            server_url: "ws://127.0.0.1:1".into(),
-            room: "딴 방".into(),
-            audio: AUDIO,
-            muted: false,
-        });
         r.send(UiCommand::SendChat("안녕".into()));
         friend.wait(
             "채팅 도착",
@@ -753,20 +745,15 @@ fn a_share_that_cannot_start_says_why() {
 #[test]
 fn starting_without_friends_or_a_server_says_why() {
     on_ui(|| {
-        let r = Rig::new();
-        let start = |url: &str| UiCommand::Start {
-            server_url: url.into(),
-            room: "방".into(),
-            audio: AUDIO,
-            muted: false,
-        };
-        r.send(start("ws://127.0.0.1:1"));
+        // 아무도 듣지 않는 주소라 통화를 시작할 수 없다
+        let r = Rig::with_server(runtime(), "ws://127.0.0.1:1".into());
+        r.send(call_friend());
         r.wait_text("통화를 시작하지 못했어요");
         r.profile.save_friends(&Friends::default()).unwrap();
-        r.send(start(&r.url));
+        r.send(call_friend());
         r.wait_text("친구가 없어요");
         std::fs::write(r.profile.dir().join("friends.json"), "{깨짐").unwrap();
-        r.send(start(&r.url));
+        r.send(call_friend());
         r.wait_text("친구 목록을 읽지 못했어요");
         assert_eq!(r.w.get_call_phase(), "idle");
         r.quit();
@@ -818,7 +805,7 @@ fn calling_a_friend_until_they_do_not_answer() {
 fn a_friend_whose_app_is_off_is_not_called() {
     on_ui(|| {
         let mut r = Rig::new();
-        r.state.friends[0].server = None;
+        r.state.friends[0].online = false;
         r.tell(LobbyEvent::State(Box::new(r.state.clone())));
         r.wait("꺼짐", |w| {
             w.get_friends().row_data(0).unwrap().action == "offline"
@@ -1038,7 +1025,7 @@ fn blocking_or_removing_one_of_many_keeps_calling_the_others() {
             UiCommand::RemoveFriend("나래".into()),
         ] {
             let mut r = Rig::new();
-            r.state.friends.push(status("다솜", key(), Some(&r.url)));
+            r.state.friends.push(status("다솜", key(), true));
             r.tell(LobbyEvent::State(Box::new(r.state.clone())));
             r.wait("친구 둘", |w| w.get_friends().row_count() == 2);
             let actions = |w: &AppWindow| -> Vec<_> {
@@ -1083,12 +1070,9 @@ fn the_app_starts_with_the_computer_user_name() {
         let (dir, rt, w) = (TempDir::new(), runtime(), window());
         let me = Arc::new(Identity::generate().unwrap());
         let profile = Profile::at(&dir.0);
-        // 시험이 집 안 네트워크를 건드리지 않게 한다
-        let mut social = profile.load_social();
-        social.lan = false;
-        profile.save_social(&social).unwrap();
+        let url = "ws://127.0.0.1:1";
         let (tx, _lobby, task) =
-            spawn_controller(rt.handle(), w.as_weak(), me.clone(), profile).unwrap();
+            spawn_controller(rt.handle(), w.as_weak(), me.clone(), profile, url).unwrap();
         wait_until("내 이름", || !w.get_my_handle().is_empty());
         assert!(!w.get_nickname_chosen());
         if let Ok(expected) = Handle::of(&me.public_key(), &friends::default_nickname()) {
@@ -1117,15 +1101,14 @@ impl App {
     ) -> Self {
         let profile = Profile::at(&dir.0);
         let mut social = profile.load_social();
-        (social.nickname, social.lan) = (name("닉네임"), false);
-        social.servers = vec![url.into()];
+        social.nickname = name("닉네임");
         profile.save_social(&social).unwrap();
         let mut friends = Friends::default();
         friends.add(friend.0, friend.1).unwrap();
         profile.save_friends(&friends).unwrap();
         let w = window();
         let (commands, _lobby, task) =
-            spawn_controller(rt.handle(), w.as_weak(), me.clone(), profile).unwrap();
+            spawn_controller(rt.handle(), w.as_weak(), me.clone(), profile, url).unwrap();
         Self {
             w,
             commands,

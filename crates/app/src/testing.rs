@@ -158,14 +158,11 @@ pub fn state(me: &PublicKey) -> LobbyState {
         introductions: vec![],
         sent: vec![],
         blocked: vec![],
-        connected: vec![],
-        servers: vec![],
-        lan: false,
-        hosting: false,
+        connected: true,
     }
 }
 
-/// 네트워크를 쓰지 않는 로비: 서버도 없고 같은 집에서 찾지도 않는다.
+/// 서버에 닿지 않는 로비: 아무도 듣지 않는 주소를 쓴다.
 pub fn quiet_lobby(
     rt: &tokio::runtime::Runtime,
     identity: &std::sync::Arc<Identity>,
@@ -174,8 +171,6 @@ pub fn quiet_lobby(
     profile
         .save_social(&Social {
             nickname: "나".into(),
-            servers: vec![],
-            lan: false,
             ..Social::default()
         })
         .unwrap();
@@ -186,8 +181,6 @@ pub fn quiet_lobby(
         LobbyOptions {
             default_nickname: String::new(),
             server: "ws://127.0.0.1:1".into(),
-            listen: ([127, 0, 0, 1], 0).into(),
-            discovery_port: 0,
         },
     )
     .unwrap()

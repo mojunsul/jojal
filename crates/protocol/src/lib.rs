@@ -8,10 +8,8 @@
 //! - [`envelope`]: 피어끼리 주고받는 서명된 시그널(SDP, ICE 후보)
 //! - [`handle`]: 사람이 주고받는 이름 `닉네임#태그`
 //! - [`lobby`]: 통화 밖에서 주고받는 서명된 메시지 (접속 알림, 친구 요청, 전화)
-//! - [`discovery`]: 같은 네트워크에서 서버 찾기
 //! - [`revoke`]: 기기를 잃어버렸을 때 키를 폐기하는 증명서
 
-pub mod discovery;
 pub mod envelope;
 pub mod handle;
 pub mod identity;

@@ -72,7 +72,8 @@ pub enum ServerMessage {
     PeerLeft { peer: PublicKey },
     /// 다른 피어가 보낸 봉투
     Relay { from: PublicKey, envelope: Envelope },
-    /// 로비에 들어옴. `server`는 서버가 켜질 때마다 정하는 임의 값 (같은 서버에 두 번 붙지 않게).
+    /// 로비에 들어옴. `server`는 서버가 켜질 때마다 정하는 임의 값이다.
+    /// 서버 여러 곳에 붙던 옛 앱이 쓴다. 지금 앱은 쓰지 않지만, 빼면 옛 앱이 이 메시지를 읽지 못한다.
     Online { server: String },
     /// 찾은 결과. 받은 쪽은 키마다 태그를 직접 계산해 맞는지 확인해야 한다.
     Found {
