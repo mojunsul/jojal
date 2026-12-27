@@ -1,0 +1,1164 @@
+use jojal_core::capture::CaptureTarget;
+use jojal_core::lobby::{FriendStatus, Person};
+use jojal_core::profile::Friends;
+use jojal_core::protocol::Tag;
+use jojal_core::{Handle, PublicKey};
+use slint::ComponentHandle;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+use super::*;
+use crate::testing::{
+    key, on_ui, pump, quiet_lobby, runtime, state, wait_state, wait_until, window, TempDir,
+};
+
+fn peers(w: &AppWindow) -> Vec<PeerItem> {
+    w.get_peers().iter().collect()
+}
+
+fn names(w: &AppWindow) -> Vec<String> {
+    peers(w).iter().map(|p| p.name.to_string()).collect()
+}
+
+/// 이벤트 하나를 화면에 반영하고 상태 줄을 돌려준다.
+fn show(w: &AppWindow, ev: CallEvent) -> String {
+    w.set_status_text("".into());
+    show_event(&w.as_weak(), ev);
+    pump();
+    w.get_status_text().to_string()
+}
+
+fn name(n: &str) -> String {
+    n.to_owned()
+}
+
+fn connected(n: &str) -> CallEvent {
+    CallEvent::Connected {
+        name: name(n),
+        elapsed: Duration::from_millis(120),
+    }
+}
+
+#[test]
+fn joining_and_waiting() {
+    on_ui(|| {
+        let w = window();
+        assert_eq!(show(&w, CallEvent::Joined { others_in_room: 0 }), "");
+        assert_eq!(
+            show(&w, CallEvent::Joined { others_in_room: 2 }),
+            "방에 2명이 먼저 와 있어요"
+        );
+        assert_eq!(
+            show(&w, CallEvent::WaitingForFriend),
+            "친구를 기다리는 중..."
+        );
+        assert_eq!(w.get_idle_text(), "친구를 기다리는 중");
+        assert!(show(&w, CallEvent::StrangerIgnored { key: key() }).contains("친구가 아닌 사람"));
+        assert_eq!(show(&w, CallEvent::Warning("조심".into())), "조심");
+        assert!(show(&w, CallEvent::ServerLost).contains("이어진 통화는 계속되지만"));
+    });
+}
+
+#[test]
+fn friends_come_and_go() {
+    on_ui(|| {
+        let w = window();
+        let text = show(&w, CallEvent::Connecting { name: name("가") });
+        assert_eq!(text, "가 님과 연결하는 중...");
+        assert_eq!(peers(&w)[0].state_text, "연결하는 중");
+        assert!(!w.get_peer_connected() && !peers(&w)[0].connected);
+
+        assert_eq!(show(&w, connected("가")), "가 님과 통화 중");
+        assert_eq!(peers(&w)[0].state_text, "직접 연결됨 (120ms)");
+        assert!(w.get_peer_connected() && peers(&w)[0].connected);
+        assert_eq!(show(&w, connected("나")), "2명과 통화 중");
+        assert_eq!(names(&w), ["가", "나"]);
+
+        show(&w, CallEvent::ChatReady { name: name("가") });
+        assert!(w.get_chat_ready());
+        assert_eq!(
+            show(&w, CallEvent::PeerLeft { name: name("가") }),
+            "가 님이 나갔어요"
+        );
+        assert_eq!(names(&w), ["나"]);
+        assert_ne!(w.get_idle_text(), "친구가 모두 나갔어요");
+        assert!(w.get_chat_ready(), "남은 친구와 채팅은 계속됨");
+        show(&w, CallEvent::PeerLeft { name: name("나") });
+        assert_eq!(w.get_idle_text(), "친구가 모두 나갔어요");
+        assert!(!w.get_chat_ready() && !w.get_peer_connected());
+    });
+}
+
+#[test]
+fn a_lost_friend_keeps_the_tile() {
+    on_ui(|| {
+        let w = window();
+        show(&w, connected("가"));
+        show(
+            &w,
+            CallEvent::RemoteShare {
+                name: name("가"),
+                sharing: true,
+            },
+        );
+        set_peer_secure(&w, "가", true);
+        assert!(peers(&w)[0].secure);
+        let text = show(
+            &w,
+            CallEvent::ConnectionLost {
+                name: name("가"),
+                reason: "끊김".into(),
+            },
+        );
+        assert_eq!(text, "가 님과 연결이 끊겼어요: 끊김");
+        let p = &peers(&w)[0];
+        assert_eq!(p.state_text, "연결 끊김");
+        assert!(!p.connected && !p.secure && p.sharing);
+        assert_eq!(call_status(&w), "친구를 기다리는 중...");
+        // 다시 이어지면 같은 칸을 쓴다. 자물쇠는 새로 확인될 때까지 꺼져 있다.
+        show(&w, connected("가"));
+        assert_eq!(peers(&w).len(), 1);
+        assert!(!peers(&w)[0].secure);
+    });
+}
+
+#[test]
+fn a_lock_stays_while_connected() {
+    on_ui(|| {
+        let w = window();
+        show(&w, connected("가"));
+        show(&w, connected("나"));
+        set_peer_secure(&w, "나", true);
+        show(&w, connected("나"));
+        let locks: Vec<_> = peers(&w).iter().map(|p| p.secure).collect();
+        assert_eq!(locks, [false, true]);
+        set_peer_secure(&w, "나", false);
+        set_peer_secure(&w, "없는 사람", true);
+        assert!(peers(&w).iter().all(|p| !p.secure));
+    });
+}
+
+#[test]
+fn host_and_people_sent_out() {
+    on_ui(|| {
+        let w = window();
+        for n in ["가", "나", "다"] {
+            show(&w, connected(n));
+        }
+        let text = show(
+            &w,
+            CallEvent::Host {
+                name: name("나"),
+                me: true,
+            },
+        );
+        assert!(w.get_is_host() && text.contains("내가 방장"));
+        assert_eq!(
+            show(
+                &w,
+                CallEvent::Host {
+                    name: name("가"),
+                    me: false
+                }
+            ),
+            "방장: 가 님"
+        );
+        assert!(!w.get_is_host());
+        let text = show(
+            &w,
+            CallEvent::PeerKicked {
+                name: name("나"),
+                by: name("가"),
+            },
+        );
+        assert_eq!(text, "가 님이 나 님을 내보냈어요");
+        assert_eq!(names(&w), ["가", "다"]);
+        show(&w, CallEvent::PeerBlocked { name: name("다") });
+        assert_eq!(names(&w), ["가"]);
+    });
+}
+
+#[test]
+fn chat_lines() {
+    on_ui(|| {
+        let w = window();
+        show(
+            &w,
+            CallEvent::Chat {
+                name: name("가"),
+                text: "안녕".into(),
+            },
+        );
+        push_chat(&w, "나", "응", true);
+        let lines: Vec<_> = w
+            .get_chat()
+            .iter()
+            .map(|l| (l.who.to_string(), l.text.to_string(), l.mine))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (name("가"), name("안녕"), false),
+                (name("나"), name("응"), true)
+            ]
+        );
+    });
+}
+
+#[test]
+fn sharing_my_screen_and_theirs() {
+    on_ui(|| {
+        let w = window();
+        show(&w, connected("가"));
+        show(&w, connected("나"));
+        let share = |sharing| CallEvent::RemoteShare {
+            name: name("나"),
+            sharing,
+        };
+        assert_eq!(show(&w, share(true)), "나 님이 화면을 공유하고 있어요");
+        assert_eq!(
+            peers(&w).iter().map(|p| p.sharing).collect::<Vec<_>>(),
+            [false, true]
+        );
+        assert_eq!(show(&w, share(false)), "나 님이 화면 공유를 멈췄어요");
+        assert!(!peers(&w)[1].sharing);
+
+        show(
+            &w,
+            CallEvent::ShareStarted {
+                width: 1920,
+                height: 1080,
+            },
+        );
+        assert!(w.get_sharing());
+        assert!(w.get_sharing_text().contains("1920x1080"));
+        show(
+            &w,
+            CallEvent::ShareResized {
+                width: 1280,
+                height: 720,
+            },
+        );
+        assert!(w.get_sharing_text().contains("1280x720"));
+
+        w.set_share_stats("숫자".into());
+        w.set_remote_sharing(true);
+        let stopped = |reason: Option<&str>| CallEvent::ShareStopped {
+            reason: reason.map(Into::into),
+        };
+        assert_eq!(
+            show(&w, stopped(Some("창이 닫힘"))),
+            "화면 공유가 멈췄어요: 창이 닫힘"
+        );
+        assert!(!w.get_sharing());
+        assert_eq!(w.get_sharing_text(), "내 화면을 공유하고 있어요");
+        assert_eq!(w.get_share_stats(), "숫자", "친구 화면의 숫자는 남음");
+        w.set_remote_sharing(false);
+        assert_eq!(show(&w, stopped(None)), "화면 공유를 멈췄어요");
+        assert_eq!(w.get_share_stats(), "");
+    });
+}
+
+#[test]
+fn everything_is_cleared_when_the_call_stops() {
+    on_ui(|| {
+        let w = window();
+        show(&w, connected("가"));
+        show(&w, CallEvent::ChatReady { name: name("가") });
+        show(
+            &w,
+            CallEvent::Host {
+                name: name("나"),
+                me: true,
+            },
+        );
+        show(
+            &w,
+            CallEvent::ShareStarted {
+                width: 2,
+                height: 2,
+            },
+        );
+        w.set_share_starting(true);
+        w.set_remote_sharing(true);
+        w.set_remote_sharer("가".into());
+        w.set_share_stats("숫자".into());
+        w.set_call_phase("in-call".into());
+        let text = show(
+            &w,
+            CallEvent::Stopped {
+                reason: "꺼짐".into(),
+            },
+        );
+        assert_eq!(text, "서버 연결이 끊겨 통화가 끝났어요: 꺼짐");
+        assert_eq!(w.get_call_phase(), "idle");
+        assert!(peers(&w).is_empty());
+        assert!(!w.get_peer_connected() && !w.get_chat_ready() && !w.get_is_host());
+        assert!(!w.get_sharing() && !w.get_share_starting() && !w.get_remote_sharing());
+        assert_eq!(
+            (w.get_remote_sharer(), w.get_share_stats()),
+            Default::default()
+        );
+        assert_eq!(w.get_idle_text(), "통화 전");
+    });
+}
+
+#[test]
+fn chat_text_is_not_written_to_the_log() {
+    let line = log_line(&CallEvent::Chat {
+        name: name("가"),
+        text: "비밀 이야기".into(),
+    });
+    assert_eq!(line, "채팅 받음: 가");
+    let left = CallEvent::PeerLeft { name: name("가") };
+    assert_eq!(log_line(&left), r#"PeerLeft { name: "가" }"#);
+}
+
+// ---- 전화 상황 ----
+
+struct PhoneRig {
+    phone: Phone,
+    w: AppWindow,
+    _lobby: UnboundedReceiver<LobbyEvent>,
+    _rt: tokio::runtime::Runtime,
+    _dir: TempDir,
+}
+
+fn status(name: &str, key: PublicKey, server: Option<&str>) -> FriendStatus {
+    FriendStatus {
+        name: name.into(),
+        key,
+        tag: Tag::of(&key),
+        server: server.map(Into::into),
+    }
+}
+
+fn phone() -> PhoneRig {
+    let (dir, rt, w) = (TempDir::new(), runtime(), window());
+    let me = Arc::new(Identity::generate().unwrap());
+    let (lobby, events) = quiet_lobby(&rt, &me, &Profile::at(&dir.0));
+    let mut s = state(&me.public_key());
+    s.friends = vec![
+        status("가", key(), Some("ws://a")),
+        status("나", key(), None),
+    ];
+    PhoneRig {
+        phone: Phone {
+            window: w.as_weak(),
+            lobby,
+            state: Some(s),
+            incoming: vec![],
+            place: None,
+            by_phone: false,
+            view: CallView::default(),
+            joining: vec![],
+        },
+        w,
+        _lobby: events,
+        _rt: rt,
+        _dir: dir,
+    }
+}
+
+impl PhoneRig {
+    fn actions(&self) -> Vec<String> {
+        pump();
+        self.w
+            .get_friends()
+            .iter()
+            .map(|f| f.action.to_string())
+            .collect()
+    }
+}
+
+#[test]
+fn friend_buttons_follow_the_call() {
+    on_ui(|| {
+        let mut r = phone();
+        r.phone.render();
+        assert_eq!(r.actions(), ["call", "offline"]);
+        r.phone.started("ws://a".into(), "방".into(), true);
+        assert_eq!(r.phone.place, Some((name("ws://a"), name("방"))));
+        assert_eq!(r.actions(), ["invite", "offline"]);
+        assert!(r.phone.alone(), "아직 아무도 부르지 않음");
+        r.phone.ring("가");
+        r.phone.ring("가");
+        assert_eq!(r.phone.view.ringing, ["가"]);
+        assert_eq!(r.actions(), ["ringing", "offline"]);
+        assert!(!r.phone.alone());
+        r.phone.connected("가");
+        r.phone.connected("가");
+        assert_eq!(r.phone.view.members, ["가"]);
+        assert!(r.phone.view.ringing.is_empty() && !r.phone.alone());
+        assert_eq!(r.actions(), ["in-call", "offline"]);
+        r.phone.left("가");
+        assert!(r.phone.alone());
+        r.phone.ended();
+        assert!(!r.phone.alone() && r.phone.place.is_none());
+        assert_eq!(r.phone.view, CallView::default());
+        assert_eq!(r.actions(), ["call", "offline"]);
+    });
+}
+
+#[test]
+fn a_room_opened_by_hand_does_not_end_when_empty() {
+    on_ui(|| {
+        let mut r = phone();
+        r.phone.started("ws://a".into(), "방".into(), false);
+        assert!(!r.phone.alone());
+    });
+}
+
+#[test]
+fn someone_who_never_connects_is_given_up() {
+    on_ui(|| {
+        let mut r = phone();
+        r.phone.started("ws://a".into(), "방".into(), true);
+        r.phone.expect("가");
+        r.phone.expect("가");
+        r.phone.expect("나");
+        assert_eq!(r.phone.joining.len(), 2, "같은 사람은 한 번만 기다림");
+        assert_eq!(r.phone.view.ringing, ["가", "나"]);
+        let left = r.phone.joining[0].1 - Instant::now();
+        assert!(left > JOIN_PATIENCE / 2 && left <= JOIN_PATIENCE);
+        assert!(!r.phone.give_up_waiting(), "아직 기다릴 시간이 남음");
+        assert_eq!(r.actions(), ["ringing", "ringing"]);
+
+        r.phone.joining[0].1 = Instant::now();
+        assert!(r.phone.give_up_waiting());
+        assert_eq!(
+            (r.phone.view.ringing.as_slice(), r.phone.joining.len()),
+            (&[name("나")][..], 1)
+        );
+        assert_eq!(r.actions(), ["invite", "ringing"]);
+        // 연결된 사람은 기다리는 목록에서 빠져 나중에 지워지지 않는다
+        r.phone.connected("나");
+        assert!(r.phone.joining.is_empty() && !r.phone.give_up_waiting());
+        assert_eq!(r.phone.view.members, ["나"]);
+    });
+}
+
+#[test]
+fn nobody_can_be_called_after_the_server_is_lost() {
+    on_ui(|| {
+        let mut r = phone();
+        r.phone.started("ws://a".into(), "방".into(), true);
+        r.phone.connected("나");
+        r.phone.expect("가");
+        r.phone.server_lost();
+        assert_eq!(r.phone.place, Some((String::new(), name("방"))));
+        assert!(r.phone.view.ringing.is_empty() && r.phone.joining.is_empty());
+        assert_eq!(r.phone.view.members, ["나"], "이어진 통화는 남음");
+        assert_eq!(r.actions(), ["invite", "in-call"]);
+    });
+}
+
+#[test]
+fn a_friend_is_called_on_the_server_where_they_are() {
+    on_ui(|| {
+        let mut r = phone();
+        assert_eq!(r.phone.server_of("가").as_deref(), Some("ws://a"));
+        assert_eq!(r.phone.server_of("나"), None);
+        assert_eq!(r.phone.server_of("다"), None);
+        r.phone.state = None;
+        assert_eq!(r.phone.server_of("가"), None);
+        r.phone.render();
+        assert_eq!(
+            r.w.get_friends().row_count(),
+            0,
+            "상태를 받기 전에는 그리지 않음"
+        );
+    });
+}
+
+// ---- 통화 조종 태스크 ----
+
+/// 진짜 통화 조종 태스크, 진짜 엔진, 이 프로세스 안의 서버. 로비 소식만 시험이 넣는다.
+struct Rig {
+    w: AppWindow,
+    commands: UnboundedSender<UiCommand>,
+    lobby: UnboundedSender<LobbyEvent>,
+    /// 진짜 로비가 알리는 상태 (이름을 지우거나 차단한 결과를 본다)
+    real: UnboundedReceiver<LobbyEvent>,
+    state: LobbyState,
+    task: JoinHandle<()>,
+    url: String,
+    me: Arc<Identity>,
+    friend: Arc<Identity>,
+    profile: Profile,
+    rt: tokio::runtime::Runtime,
+    _dir: TempDir,
+}
+
+/// 통화에 들어온 친구.
+struct Friend {
+    handle: CallHandle,
+    events: UnboundedReceiver<CallEvent>,
+}
+
+const AUDIO: AudioMode = AudioMode::Synthetic;
+
+/// 이 프로세스 안에 띄운 시그널링 서버의 주소.
+fn server(rt: &tokio::runtime::Runtime) -> String {
+    rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(jojal_signaling::serve(listener, Default::default()));
+        format!("ws://{addr}")
+    })
+}
+
+impl Rig {
+    fn new() -> Self {
+        let (dir, rt, w) = (TempDir::new(), runtime(), window());
+        let url = server(&rt);
+        let profile = Profile::at(&dir.0);
+        let me = Arc::new(Identity::generate().unwrap());
+        let friend = Arc::new(Identity::generate().unwrap());
+        let mut friends = Friends::default();
+        friends.add("나래", friend.public_key()).unwrap();
+        profile.save_friends(&friends).unwrap();
+        let (lobby, real) = quiet_lobby(&rt, &me, &profile);
+        let (tx, rx) = unbounded_channel();
+        let (events_tx, events) = unbounded_channel();
+        let task = rt.spawn(run(
+            rx,
+            w.as_weak(),
+            me.clone(),
+            profile.clone(),
+            lobby,
+            events,
+        ));
+        let mut s = state(&me.public_key());
+        s.friends = vec![status("나래", friend.public_key(), Some(&url))];
+        let rig = Self {
+            w,
+            commands: tx,
+            lobby: events_tx,
+            real,
+            state: s,
+            task,
+            url,
+            me,
+            friend,
+            profile,
+            rt,
+            _dir: dir,
+        };
+        rig.tell(LobbyEvent::State(Box::new(rig.state.clone())));
+        rig.wait("친구 목록", |w| w.get_friends().row_count() == 1);
+        rig
+    }
+
+    fn send(&self, cmd: UiCommand) {
+        self.commands.send(cmd).unwrap();
+    }
+
+    fn tell(&self, ev: LobbyEvent) {
+        self.lobby.send(ev).unwrap();
+    }
+
+    fn wait(&self, what: &str, ok: impl Fn(&AppWindow) -> bool) {
+        wait_until(what, || ok(&self.w));
+    }
+
+    fn wait_text(&self, text: &str) {
+        wait_until(text, || self.w.get_status_text().contains(text));
+    }
+
+    fn start(&self, room: &str) {
+        self.send(UiCommand::Start {
+            server_url: self.url.clone(),
+            room: room.into(),
+            audio: AUDIO,
+            muted: true,
+        });
+        self.wait("통화 시작", |w| w.get_call_phase() == "in-call");
+    }
+
+    /// 친구가 다른 앱에서 이 방에 들어온다.
+    fn friend_joins(&self, room: &str) -> Friend {
+        let mut friends = Friends::default();
+        friends.add("동동", self.me.public_key()).unwrap();
+        let config = CallConfig {
+            server_url: self.url.clone(),
+            room: room.into(),
+            ice_servers: vec![],
+            audio: AUDIO,
+            share: Default::default(),
+            hide_ip: false,
+        };
+        let (handle, events) = self
+            .rt
+            .block_on(start_call(self.friend.clone(), friends, config))
+            .unwrap();
+        Friend { handle, events }
+    }
+
+    fn talking(&self, room: &str) -> Friend {
+        self.start(room);
+        let friend = self.friend_joins(room);
+        self.wait("연결", |w| w.get_peer_connected() && w.get_chat_ready());
+        friend
+    }
+
+    fn call(&self, id: &str, room: &str) -> IncomingCall {
+        IncomingCall {
+            call: id.into(),
+            name: "나래".into(),
+            key: self.friend.public_key(),
+            others: 0,
+            server: self.url.clone(),
+            room: room.into(),
+        }
+    }
+
+    fn idle(&self) {
+        self.wait("통화 끝", |w| w.get_call_phase() == "idle");
+        self.wait("칸 비움", |w| w.get_peers().row_count() == 0);
+    }
+
+    /// 앱을 닫는다. 태스크가 스스로 끝나야 한다.
+    fn quit(self) {
+        self.send(UiCommand::Quit);
+        let done = async { tokio::time::timeout(Duration::from_secs(30), self.task).await };
+        self.rt
+            .block_on(done)
+            .expect("Quit 뒤에 끝나지 않음")
+            .unwrap();
+    }
+}
+
+impl Friend {
+    fn wait(&mut self, what: &str, ok: impl Fn(&CallEvent) -> bool) {
+        wait_until(what, || {
+            while let Ok(ev) = self.events.try_recv() {
+                if ok(&ev) {
+                    return true;
+                }
+            }
+            false
+        });
+    }
+}
+
+#[test]
+fn a_whole_call_from_start_to_hang_up() {
+    on_ui(|| {
+        let r = Rig::new();
+        let mut friend = r.talking("방");
+        assert_eq!(names(&r.w), ["나래"]);
+        r.wait_text("나래 님과 통화 중");
+        r.wait("친구 단추", |w| {
+            w.get_friends().row_data(0).unwrap().action == "in-call"
+        });
+        r.wait("암호화 확인", |w| {
+            w.get_peers().row_data(0).unwrap().secure
+        });
+
+        // 통화 중에 또 시작을 눌러도 통화는 그대로다
+        r.send(UiCommand::Start {
+            server_url: "ws://127.0.0.1:1".into(),
+            room: "딴 방".into(),
+            audio: AUDIO,
+            muted: false,
+        });
+        r.send(UiCommand::SendChat("안녕".into()));
+        friend.wait(
+            "채팅 도착",
+            |ev| matches!(ev, CallEvent::Chat { text, .. } if text == "안녕"),
+        );
+        friend.handle.send_text("응").unwrap();
+        r.wait("답장", |w| w.get_chat().row_count() == 2);
+        let mine: Vec<_> = r.w.get_chat().iter().map(|l| l.mine).collect();
+        assert_eq!(mine, [true, false]);
+        assert_eq!(r.w.get_call_phase(), "in-call");
+
+        r.send(UiCommand::HangUp);
+        r.wait_text("통화를 끝냈어요");
+        r.idle();
+        friend.wait("나감", |ev| matches!(ev, CallEvent::PeerLeft { .. }));
+        // 통화가 없을 때의 단추는 아무 일도 하지 않는다
+        r.send(UiCommand::SendChat("혼잣말".into()));
+        r.send(UiCommand::SetMuted(true));
+        r.send(UiCommand::StopShare);
+        r.w.set_share_starting(true);
+        r.send(UiCommand::StartShare(CaptureConfig::default()));
+        r.wait("공유 준비 풀림", |w| !w.get_share_starting());
+        assert_eq!(r.w.get_chat().row_count(), 2);
+        assert!(!r.w.get_sharing());
+        r.quit();
+    });
+}
+
+fn pattern() -> CaptureConfig {
+    CaptureConfig {
+        target: CaptureTarget::TestPattern {
+            width: 640,
+            height: 360,
+        },
+        fps: 15,
+        ..CaptureConfig::default()
+    }
+}
+
+#[test]
+fn screens_are_shared_both_ways() {
+    on_ui(|| {
+        let r = Rig::new();
+        let mut friend = r.talking("방");
+        r.w.set_share_starting(true);
+        r.send(UiCommand::StartShare(pattern()));
+        r.wait("내 공유", |w| w.get_sharing() && !w.get_share_starting());
+        friend.wait("친구가 앎", |ev| {
+            matches!(ev, CallEvent::RemoteShare { sharing: true, .. })
+        });
+        r.wait("보내기 숫자", |w| {
+            w.get_share_stats().contains("보내기 → 나래")
+        });
+        r.send(UiCommand::StopShare);
+        r.wait("공유 멈춤", |w| {
+            !w.get_sharing() && w.get_share_stats().is_empty()
+        });
+
+        friend.handle.start_share(pattern()).unwrap();
+        r.wait("친구 화면", |w| {
+            w.get_remote_sharing() && w.get_remote_frame().size().width > 0
+        });
+        assert_eq!(r.w.get_remote_sharer(), "나래");
+        r.wait("받기 숫자", |w| {
+            w.get_share_stats().contains("받기 ← 나래")
+        });
+        friend.handle.stop_share();
+        r.wait("친구 공유 멈춤", |w| {
+            !w.get_remote_sharing() && w.get_remote_sharer().is_empty()
+        });
+        r.quit();
+    });
+}
+
+#[test]
+fn a_share_that_cannot_start_says_why() {
+    on_ui(|| {
+        let r = Rig::new();
+        r.start("방");
+        r.w.set_share_starting(true);
+        let fps = 0;
+        r.send(UiCommand::StartShare(CaptureConfig { fps, ..pattern() }));
+        r.wait_text("화면 공유를 시작하지 못했어요");
+        assert!(!r.w.get_sharing() && !r.w.get_share_starting());
+        r.quit();
+    });
+}
+
+#[test]
+fn starting_without_friends_or_a_server_says_why() {
+    on_ui(|| {
+        let r = Rig::new();
+        let start = |url: &str| UiCommand::Start {
+            server_url: url.into(),
+            room: "방".into(),
+            audio: AUDIO,
+            muted: false,
+        };
+        r.send(start("ws://127.0.0.1:1"));
+        r.wait_text("통화를 시작하지 못했어요");
+        r.profile.save_friends(&Friends::default()).unwrap();
+        r.send(start(&r.url));
+        r.wait_text("친구가 없어요");
+        std::fs::write(r.profile.dir().join("friends.json"), "{깨짐").unwrap();
+        r.send(start(&r.url));
+        r.wait_text("친구 목록을 읽지 못했어요");
+        assert_eq!(r.w.get_call_phase(), "idle");
+        r.quit();
+    });
+}
+
+fn call_friend() -> UiCommand {
+    UiCommand::CallFriend {
+        name: "나래".into(),
+        audio: AUDIO,
+        muted: false,
+    }
+}
+
+fn ring(result: RingResult) -> LobbyEvent {
+    LobbyEvent::Ring {
+        name: "나래".into(),
+        result,
+    }
+}
+
+#[test]
+fn calling_a_friend_until_they_do_not_answer() {
+    on_ui(|| {
+        let r = Rig::new();
+        for (result, text) in [
+            (RingResult::Declined, "받지 않았어요"),
+            (RingResult::Busy, "다른 통화 중이에요"),
+            (RingResult::NoAnswer, "응답하지 않아요"),
+            (RingResult::Offline, "꺼져 있어요"),
+            (RingResult::Unreachable, "이 통화로 부를 수 없어요"),
+        ] {
+            r.send(call_friend());
+            r.wait("거는 중", |w| {
+                w.get_call_phase() == "in-call" && w.get_idle_text() == "나래 님을 부르는 중..."
+            });
+            r.wait("단추", |w| {
+                w.get_friends().row_data(0).unwrap().action == "ringing"
+            });
+            r.tell(ring(result));
+            r.idle();
+            r.wait_text(text);
+        }
+        r.quit();
+    });
+}
+
+#[test]
+fn a_friend_whose_app_is_off_is_not_called() {
+    on_ui(|| {
+        let mut r = Rig::new();
+        r.state.friends[0].server = None;
+        r.tell(LobbyEvent::State(Box::new(r.state.clone())));
+        r.wait("꺼짐", |w| {
+            w.get_friends().row_data(0).unwrap().action == "offline"
+        });
+        r.send(call_friend());
+        r.wait_text("나래 님의 앱이 지금 꺼져 있어요");
+        assert_eq!(r.w.get_call_phase(), "idle");
+        r.quit();
+    });
+}
+
+#[test]
+fn an_answered_call_ends_when_the_friend_leaves() {
+    on_ui(|| {
+        let r = Rig::new();
+        r.tell(LobbyEvent::IncomingCall(r.call("c1", "나래방")));
+        r.wait("알림 줄", |w| w.get_notices().row_count() == 1);
+        assert!(notify::tests::was_shown(
+            "나래 님의 전화",
+            "Jojal에서 받을 수 있어요"
+        ));
+        let answer = |id: &str, accept| UiCommand::AnswerCall {
+            call: id.into(),
+            accept,
+            audio: AUDIO,
+            muted: false,
+        };
+        // 이미 사라진 전화를 눌러도 통화가 시작되지 않는다
+        r.send(answer("없는 전화", true));
+        r.send(answer("c1", true));
+        r.wait("받음", |w| {
+            w.get_call_phase() == "in-call" && w.get_notices().row_count() == 0
+        });
+        r.wait("기다림", |w| {
+            w.get_friends().row_data(0).unwrap().action == "ringing"
+        });
+        let friend = r.friend_joins("나래방");
+        r.wait("연결", |w| w.get_peer_connected());
+
+        // 통화 중에 다른 전화를 거절해도 통화는 이어진다
+        r.tell(LobbyEvent::IncomingCall(r.call("c2", "딴 방")));
+        r.wait("둘째 전화", |w| w.get_notices().row_count() == 1);
+        r.send(answer("c2", false));
+        r.wait("거절", |w| w.get_notices().row_count() == 0);
+        assert!(r.w.get_peer_connected());
+
+        r.rt.block_on(friend.handle.hang_up());
+        r.idle();
+        r.wait_text("나래 님이 나가서 통화가 끝났어요");
+        r.quit();
+    });
+}
+
+#[test]
+fn answering_another_call_leaves_the_first() {
+    on_ui(|| {
+        let r = Rig::new();
+        let mut friend = r.talking("첫방");
+        r.tell(LobbyEvent::IncomingCall(r.call("c1", "둘째방")));
+        r.wait("전화", |w| w.get_notices().row_count() == 1);
+        r.send(UiCommand::AnswerCall {
+            call: "c1".into(),
+            accept: true,
+            audio: AUDIO,
+            muted: true,
+        });
+        friend.wait("첫방에서 나감", |ev| {
+            matches!(ev, CallEvent::PeerLeft { .. })
+        });
+        r.wait("둘째방", |w| {
+            w.get_call_phase() == "in-call" && w.get_peers().row_count() == 0
+        });
+        r.rt.block_on(friend.handle.hang_up());
+        let _friend = r.friend_joins("둘째방");
+        r.wait("다시 연결", |w| w.get_peer_connected());
+        r.quit();
+    });
+}
+
+#[test]
+fn calling_each_other_at_once_meets_in_one_room() {
+    on_ui(|| {
+        let r = Rig::new();
+        // 내가 그 사이 끊었으면 들어가지 않는다
+        r.tell(LobbyEvent::JoinInstead(r.call("c0", "나래방")));
+        r.send(call_friend());
+        r.wait("거는 중", |w| w.get_call_phase() == "in-call");
+        r.tell(LobbyEvent::IncomingCall(r.call("c1", "나래방")));
+        r.wait("전화", |w| w.get_notices().row_count() == 1);
+        r.tell(LobbyEvent::JoinInstead(r.call("c1", "나래방")));
+        let _friend = r.friend_joins("나래방");
+        r.wait("연결", |w| {
+            w.get_peer_connected() && w.get_notices().row_count() == 0
+        });
+        r.quit();
+    });
+}
+
+#[test]
+fn missed_calls_and_news_are_told() {
+    on_ui(|| {
+        let r = Rig::new();
+        r.tell(LobbyEvent::IncomingCall(r.call("c1", "방")));
+        r.wait("전화", |w| w.get_notices().row_count() == 1);
+        let missed = |id: &str| LobbyEvent::CallMissed {
+            call: id.into(),
+            name: "나래".into(),
+        };
+        r.tell(missed("이미 거절한 전화"));
+        r.tell(LobbyEvent::Notice("안내".into()));
+        r.wait_text("안내");
+        assert_eq!(r.w.get_notices().row_count(), 1);
+        r.tell(missed("c1"));
+        r.wait_text("나래 님의 전화를 받지 못했어요");
+        r.wait("알림 줄 비움", |w| w.get_notices().row_count() == 0);
+        assert!(notify::tests::was_shown("받지 못한 전화", "나래 님"));
+
+        r.tell(LobbyEvent::MissedWhileBusy {
+            name: "나래".into(),
+        });
+        r.wait_text("통화 중에 나래 님이 전화했어요");
+        assert!(notify::tests::was_shown("통화 중에 온 전화", "나래 님"));
+        r.tell(LobbyEvent::FriendAdded {
+            name: "다솜".into(),
+            key: key(),
+        });
+        r.wait_text("다솜 님과 친구가 됐어요");
+        assert!(notify::tests::was_shown("친구가 됐어요", "다솜 님"));
+
+        let k = key();
+        let person = Person {
+            key: k,
+            handle: Handle::of(&k, "가온").unwrap(),
+            introduced_by: None,
+        };
+        r.tell(LobbyEvent::Request(person.clone()));
+        r.tell(LobbyEvent::Introduced(person.clone()));
+        let h = &person.handle;
+        assert!(notify::tests::was_shown(
+            "친구 요청",
+            &format!("{h} 님이 친구가 되고 싶어 해요")
+        ));
+        assert!(notify::tests::was_shown(
+            "같은 통화에 있는 사람",
+            &format!("{h} 님과 친구가 되면 서로 들려요")
+        ));
+        r.quit();
+    });
+}
+
+#[test]
+fn a_friend_made_during_a_call_can_join() {
+    on_ui(|| {
+        let r = Rig::new();
+        let (other, friend_key) = (key(), r.friend.public_key());
+        let mut friends = Friends::default();
+        friends.add("다솜", other).unwrap();
+        r.profile.save_friends(&friends).unwrap();
+        r.start("방");
+        let _friend = r.friend_joins("방");
+        r.wait_text("아직 친구가 아닌 사람");
+        r.tell(LobbyEvent::FriendAdded {
+            name: "나래".into(),
+            key: friend_key,
+        });
+        r.wait("연결", |w| w.get_peer_connected());
+        r.quit();
+    });
+}
+
+#[test]
+fn blocking_and_removing_also_end_the_connection() {
+    on_ui(|| {
+        for block in [true, false] {
+            let mut r = Rig::new();
+            let _friend = r.talking("방");
+            r.send(if block {
+                UiCommand::Block("나래".into())
+            } else {
+                UiCommand::RemoveFriend("나래".into())
+            });
+            r.wait("칸에서 빠짐", |w| w.get_peers().row_count() == 0);
+            wait_state(&mut r.real, "친구 목록에서 빠짐", |s| {
+                s.friends.is_empty() && s.blocked.len() == usize::from(block)
+            });
+            r.quit();
+        }
+    });
+}
+
+#[test]
+fn the_host_sends_someone_out() {
+    on_ui(|| {
+        let r = Rig::new();
+        let mut friend = r.talking("방");
+        r.wait("방장", |w| w.get_is_host());
+        r.send(UiCommand::Kick("모르는 이름".into()));
+        r.wait_text("'모르는 이름' 친구를 찾지 못했어요");
+        r.send(UiCommand::Kick("나래".into()));
+        r.wait("내보냄", |w| w.get_peers().row_count() == 0);
+        friend.wait("쫓겨남", |ev| matches!(ev, CallEvent::Stopped { .. }));
+        r.quit();
+    });
+}
+
+#[test]
+fn the_app_starts_with_the_computer_user_name() {
+    on_ui(|| {
+        let (dir, rt, w) = (TempDir::new(), runtime(), window());
+        let me = Arc::new(Identity::generate().unwrap());
+        let profile = Profile::at(&dir.0);
+        // 시험이 집 안 네트워크를 건드리지 않게 한다
+        let mut social = profile.load_social();
+        social.lan = false;
+        profile.save_social(&social).unwrap();
+        let (tx, _lobby, task) =
+            spawn_controller(rt.handle(), w.as_weak(), me.clone(), profile).unwrap();
+        wait_until("내 이름", || !w.get_my_handle().is_empty());
+        assert!(!w.get_nickname_chosen());
+        if let Ok(expected) = Handle::of(&me.public_key(), &friends::default_nickname()) {
+            assert_eq!(w.get_my_handle(), expected.to_string().as_str());
+        }
+        tx.send(UiCommand::Quit).unwrap();
+        rt.block_on(task).unwrap();
+    });
+}
+
+/// 로비까지 진짜인 앱 하나.
+struct App {
+    w: AppWindow,
+    commands: UnboundedSender<UiCommand>,
+    _lobby: LobbyHandle,
+    task: JoinHandle<()>,
+}
+
+impl App {
+    fn open(
+        rt: &tokio::runtime::Runtime,
+        dir: &TempDir,
+        me: &Arc<Identity>,
+        friend: (&str, PublicKey),
+        url: &str,
+    ) -> Self {
+        let profile = Profile::at(&dir.0);
+        let mut social = profile.load_social();
+        (social.nickname, social.lan) = (name("닉네임"), false);
+        social.servers = vec![url.into()];
+        profile.save_social(&social).unwrap();
+        let mut friends = Friends::default();
+        friends.add(friend.0, friend.1).unwrap();
+        profile.save_friends(&friends).unwrap();
+        let w = window();
+        let (commands, _lobby, task) =
+            spawn_controller(rt.handle(), w.as_weak(), me.clone(), profile).unwrap();
+        Self {
+            w,
+            commands,
+            _lobby,
+            task,
+        }
+    }
+
+    fn friend_shows(&self, action: &str) {
+        wait_until(action, || {
+            let friend = self.w.get_friends().row_data(0);
+            friend.is_some_and(|f| f.action == action)
+        });
+    }
+
+    /// 걸려 온 전화가 뜨면 답한다.
+    fn answer(&self, accept: bool) {
+        wait_until("전화", || self.w.get_notices().row_count() == 1);
+        let call = self.w.get_notices().row_data(0).unwrap();
+        assert_eq!(call.kind, "call");
+        let answer = UiCommand::AnswerCall {
+            call: call.id.to_string(),
+            accept,
+            audio: AUDIO,
+            muted: false,
+        };
+        self.commands.send(answer).unwrap();
+    }
+
+    fn ends_with(&self, text: &str) {
+        wait_until(text, || {
+            self.w.get_call_phase() == "idle" && self.w.get_status_text().contains(text)
+        });
+    }
+}
+
+#[test]
+fn two_apps_call_decline_answer_and_hang_up() {
+    on_ui(|| {
+        let (rt, dirs) = (runtime(), [TempDir::new(), TempDir::new()]);
+        let url = server(&rt);
+        let [me, you] = [(); 2].map(|_| Arc::new(Identity::generate().unwrap()));
+        let a = App::open(&rt, &dirs[0], &me, ("나래", you.public_key()), &url);
+        let b = App::open(&rt, &dirs[1], &you, ("동동", me.public_key()), &url);
+        a.friend_shows("call");
+        b.friend_shows("call");
+
+        a.commands.send(call_friend()).unwrap();
+        a.friend_shows("ringing");
+        b.answer(false);
+        a.ends_with("나래 님이 받지 않았어요");
+        assert_eq!(b.w.get_call_phase(), "idle");
+
+        a.commands.send(call_friend()).unwrap();
+        b.answer(true);
+        a.friend_shows("in-call");
+        b.friend_shows("in-call");
+        b.commands.send(UiCommand::HangUp).unwrap();
+        b.ends_with("통화를 끝냈어요");
+        a.ends_with("나래 님이 나가서 통화가 끝났어요");
+
+        // 끊고 나면 다시 전화를 받을 수 있다
+        let back = UiCommand::CallFriend {
+            name: "동동".into(),
+            audio: AUDIO,
+            muted: false,
+        };
+        b.commands.send(back).unwrap();
+        a.answer(false);
+        b.ends_with("동동 님이 받지 않았어요");
+
+        // 앱을 끄면 친구에게 꺼진 것으로 보인다
+        b.commands.send(UiCommand::Quit).unwrap();
+        rt.block_on(b.task).unwrap();
+        a.friend_shows("offline");
+        a.commands.send(UiCommand::Quit).unwrap();
+        rt.block_on(a.task).unwrap();
+    });
+}
+
+#[test]
+fn closing_the_app_hangs_up() {
+    on_ui(|| {
+        let r = Rig::new();
+        let mut friend = r.talking("방");
+        r.quit();
+        friend.wait("나감", |ev| matches!(ev, CallEvent::PeerLeft { .. }));
+    });
+}
