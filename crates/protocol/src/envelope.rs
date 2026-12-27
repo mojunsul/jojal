@@ -24,7 +24,14 @@ pub const MAX_CLOCK_SKEW_MS: u64 = 10 * 60 * 1000;
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SignalBody {
     /// 연결 제안 (SDP offer)
-    Offer { sdp: String },
+    Offer {
+        sdp: String,
+        /// 제안하는 사람이 직접 고른 화면 공유 코덱 (SDP 이름, 예: "VP8"). 자동이면 없음.
+        /// 응답하는 쪽이 이 코덱만 남겨 응답해서, 공유하는 사람이 고른 코덱으로 오가게 한다.
+        /// 옛 버전은 이 칸을 보내지 않고, 받아도 무시한다.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefer: Option<String>,
+    },
     /// 제안에 대한 응답 (SDP answer)
     Answer { sdp: String },
     /// ICE 후보 하나
@@ -184,6 +191,7 @@ mod tests {
             sent_at_ms: now,
             body: SignalBody::Offer {
                 sdp: "v=0\r\na=fingerprint:sha-256 AA:BB\r\n".into(),
+                prefer: None,
             },
         }
     }
