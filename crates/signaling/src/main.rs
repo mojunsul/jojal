@@ -28,6 +28,16 @@ struct Args {
     no_discovery: bool,
 }
 
+impl Args {
+    fn config(&self) -> ServerConfig {
+        ServerConfig {
+            max_connections: self.max_connections,
+            revoked_file: self.revoked.clone(),
+            ..ServerConfig::default()
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -51,11 +61,7 @@ async fn main() -> std::io::Result<()> {
         env!("CARGO_PKG_VERSION"),
         listener.local_addr()?
     );
-    let config = ServerConfig {
-        max_connections: args.max_connections,
-        revoked_file: args.revoked,
-        ..ServerConfig::default()
-    };
+    let config = args.config();
     if !args.no_discovery {
         match UdpSocket::bind((args.listen.ip(), port)).await {
             Ok(udp) => {
@@ -71,5 +77,41 @@ async fn main() -> std::io::Result<()> {
             log::info!("종료");
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_port_is_the_one_the_app_looks_for() {
+        use clap::CommandFactory;
+        let command = Args::command();
+        let listen = command
+            .get_arguments()
+            .find(|a| a.get_id() == "listen")
+            .unwrap();
+        let default = listen.get_default_values()[0].to_str().unwrap();
+        let port = jojal_protocol::discovery::DEFAULT_PORT;
+        assert_eq!(default, format!("0.0.0.0:{port}"));
+    }
+
+    #[test]
+    fn options_are_read() {
+        let a = Args::try_parse_from(["x"]).unwrap();
+        assert_eq!((a.max_connections, a.no_discovery), (256, false));
+        let a = Args::try_parse_from(["x", "--listen", "127.0.0.1:1", "--no-discovery"]).unwrap();
+        assert_eq!((a.listen.port(), a.no_discovery), (1, true));
+        assert!(Args::try_parse_from(["x", "--listen", "8787"]).is_err());
+        let config = Args::try_parse_from(["x", "--max-connections", "3", "--revoked", "a"])
+            .unwrap()
+            .config();
+        assert_eq!(config.max_connections, 3);
+        assert_eq!(config.revoked_file, Some("a".into()));
+        assert!(
+            !config.local_only,
+            "따로 켠 서버는 집 밖에서도 붙을 수 있다"
+        );
     }
 }

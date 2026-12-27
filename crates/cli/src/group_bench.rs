@@ -28,7 +28,7 @@ use jojal_core::Identity;
 use serde::Serialize;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::probe::ProcessProbe;
+use crate::probe::{average, ProcessProbe};
 use crate::share::{QualityArgs, ShareArgs};
 
 const NAMES: [&str; 8] = ["가", "나", "다", "라", "마", "바", "사", "아"];
@@ -291,27 +291,6 @@ pub async fn group_bench(args: GroupBenchArgs) -> Result<()> {
     }
 
     let measured = started.elapsed().as_secs_f64();
-    let avg = |v: &[f64]| {
-        if v.is_empty() {
-            0.0
-        } else {
-            v.iter().sum::<f64>() / v.len() as f64
-        }
-    };
-    let max_gap = logs
-        .iter()
-        .flat_map(|l| {
-            l.audio
-                .lock()
-                .map(|a| {
-                    a.values()
-                        .map(|t| t.max_gap_ms.load(Ordering::Relaxed))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        })
-        .max()
-        .unwrap_or(0);
     let report = Report {
         peers: args.peers,
         sharing,
@@ -319,29 +298,20 @@ pub async fn group_bench(args: GroupBenchArgs) -> Result<()> {
         sharer_upload_avg_mbps: avg(&uploads) / 1e6,
         sharer_upload_max_mbps: uploads.iter().cloned().fold(0.0, f64::max) / 1e6,
         per_viewer_avg_mbps: avg(&per_viewer) / 1e6,
-        min_viewer_fps: if sharing && fps_samples > 0 {
-            (1..n)
-                .map(|i| fps_sum[i] / fps_samples as f64)
-                .fold(f64::MAX, f64::min)
-        } else {
-            0.0
-        },
+        // 0번은 공유하는 사람이라 뺀다
+        min_viewer_fps: lowest_average(&fps_sum[1..], fps_samples),
         video_freezes: freezes_by_viewer.values().sum(),
         min_audio_fps: if min_audio_fps == f64::MAX {
             0.0
         } else {
             min_audio_fps
         },
-        max_audio_gap_ms: max_gap,
+        max_audio_gap_ms: longest_gap(&logs),
         connection_lost: logs
             .iter()
             .map(|l| l.connection_lost.load(Ordering::Relaxed))
             .sum(),
-        cpu_avg_percent: if cpu.is_empty() {
-            f32::NAN
-        } else {
-            cpu.iter().sum::<f32>() / cpu.len() as f32
-        },
+        cpu_avg_percent: average(&cpu),
         memory_start_mb: mem_start,
         memory_end_mb: mem_end,
     };
@@ -389,6 +359,38 @@ pub async fn group_bench(args: GroupBenchArgs) -> Result<()> {
 
 async fn close(handle: CallHandle) {
     let _ = tokio::time::timeout(Duration::from_secs(3), handle.hang_up()).await;
+}
+
+fn avg(v: &[f64]) -> f64 {
+    if v.is_empty() {
+        0.0
+    } else {
+        v.iter().sum::<f64>() / v.len() as f64
+    }
+}
+
+/// 사람마다 더한 값을 잰 횟수로 나눠 가장 낮은 평균. 한 번도 재지 않았으면 0.
+fn lowest_average(sums: &[f64], samples: u32) -> f64 {
+    if samples == 0 {
+        return 0.0;
+    }
+    sums.iter()
+        .map(|s| s / samples as f64)
+        .reduce(f64::min)
+        .unwrap_or(0.0)
+}
+
+/// 누구에게든 소리가 가장 길게 끊긴 시간 (밀리초).
+fn longest_gap(logs: &[Arc<MemberLog>]) -> u64 {
+    let mut longest = 0;
+    for l in logs {
+        if let Ok(audio) = l.audio.lock() {
+            for t in audio.values() {
+                longest = longest.max(t.max_gap_ms.load(Ordering::Relaxed));
+            }
+        }
+    }
+    longest
 }
 
 /// 모든 사람이 받는 소리 줄마다 지금까지 받은 프레임 수.
@@ -466,5 +468,66 @@ async fn follow(mut events: UnboundedReceiver<CallEvent>, log: Arc<MemberLog>) {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn member(from: &str, frames: u64, gap: u64) -> Arc<MemberLog> {
+        let log = MemberLog::default();
+        log.audio.lock().unwrap().insert(
+            from.into(),
+            Arc::new(AudioTrack {
+                frames: AtomicU64::new(frames),
+                max_gap_ms: AtomicU64::new(gap),
+            }),
+        );
+        Arc::new(log)
+    }
+
+    #[test]
+    fn averages() {
+        assert_eq!(avg(&[]), 0.0);
+        assert_eq!(avg(&[1.0, 2.0, 6.0]), 3.0);
+        assert_eq!(lowest_average(&[90.0, 60.0, 75.0], 3), 20.0);
+        assert_eq!(lowest_average(&[90.0], 0), 0.0);
+        assert_eq!(lowest_average(&[], 3), 0.0);
+    }
+
+    #[test]
+    fn audio_is_counted_per_listener_and_speaker() {
+        let logs = [member("나", 7, 20), member("가", 9, 35)];
+        assert_eq!(
+            audio_counts(&logs),
+            HashMap::from([("가←나".into(), 7), ("나←가".into(), 9)])
+        );
+        assert_eq!(longest_gap(&logs), 35);
+        assert_eq!(longest_gap(&[]), 0);
+    }
+
+    #[tokio::test]
+    async fn connections_are_followed() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let connected = |name: &str| CallEvent::Connected {
+            name: name.into(),
+            elapsed: Duration::ZERO,
+        };
+        tx.send(connected("가")).unwrap();
+        tx.send(connected("나")).unwrap();
+        tx.send(CallEvent::ConnectionLost {
+            name: "가".into(),
+            reason: "끊김".into(),
+        })
+        .unwrap();
+        drop(tx);
+        let log = Arc::new(MemberLog::default());
+        follow(rx, log.clone()).await;
+        assert_eq!(
+            log.connected.lock().unwrap().iter().collect::<Vec<_>>(),
+            ["나"]
+        );
+        assert_eq!(log.connection_lost.load(Ordering::Relaxed), 1);
     }
 }

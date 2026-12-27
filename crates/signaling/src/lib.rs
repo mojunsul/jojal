@@ -97,6 +97,13 @@ impl Default for ServerConfig {
     }
 }
 
+impl ServerConfig {
+    /// 이 주소에서 온 접속을 받을지.
+    fn accepts(&self, from: &IpAddr) -> bool {
+        !self.local_only || is_local_network(from)
+    }
+}
+
 /// 방에 있는 피어 한 명.
 struct Member {
     conn_id: u64,
@@ -153,7 +160,7 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> std::io::Resu
         let (stream, addr) = listener.accept().await?;
         // 끝난 접속을 치운다.
         while connections.try_join_next().is_some() {}
-        if shared.config.local_only && !is_local_network(&addr.ip()) {
+        if !shared.config.accepts(&addr.ip()) {
             log::warn!("{addr}: 집 밖에서 온 접속이라 받지 않음");
             continue;
         }
@@ -185,7 +192,7 @@ pub async fn answer_discovery(socket: UdpSocket, port: u16, server_id: String) {
     let mut buf = [0u8; 256];
     loop {
         match socket.recv_from(&mut buf).await {
-            Ok((n, from)) if &buf[..n] == QUERY.as_slice() && is_local_network(&from.ip()) => {
+            Ok((n, from)) if is_question(&buf[..n], &from.ip()) => {
                 let _ = socket.send_to(&answer, from).await;
             }
             Ok(_) => {}
@@ -196,6 +203,11 @@ pub async fn answer_discovery(socket: UdpSocket, port: u16, server_id: String) {
             }
         }
     }
+}
+
+/// 답해도 되는 찾기 질문인지.
+fn is_question(data: &[u8], from: &IpAddr) -> bool {
+    data == QUERY.as_slice() && is_local_network(from)
 }
 
 /// 같은 집(같은 네트워크)에서 쓰는 주소인지. 인터넷 주소면 false.
@@ -801,6 +813,7 @@ fn handle_client_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jojal_protocol::{Envelope, Identity};
 
     #[test]
     fn rate_limit_allows_burst_then_blocks() {
@@ -826,5 +839,553 @@ mod tests {
         for outside in ["8.8.8.8", "172.32.0.1", "100.64.0.1", "2001:db8::1"] {
             assert!(!is_local_network(&outside.parse().unwrap()), "{outside}");
         }
+    }
+
+    fn shared_with(config: ServerConfig) -> Shared {
+        Shared {
+            config,
+            state: Mutex::new(State::default()),
+            connections: AtomicUsize::new(0),
+            next_conn_id: AtomicU64::new(1),
+        }
+    }
+
+    fn shared() -> Shared {
+        shared_with(ServerConfig::default())
+    }
+
+    fn key() -> PublicKey {
+        Identity::generate().unwrap().public_key()
+    }
+
+    type Rx = mpsc::Receiver<ServerMessage>;
+
+    /// 방에 넣고 받을 통로를 돌려준다.
+    fn enter(s: &Shared, room: &str, peer: PublicKey, conn_id: u64) -> (Vec<PublicKey>, Rx) {
+        let (tx, rx) = mpsc::channel(16);
+        (register(s, room, peer, conn_id, tx).unwrap(), rx)
+    }
+
+    fn enter_lobby(s: &Shared, peer: PublicKey, nickname: &str, conn_id: u64) -> Rx {
+        let (tx, rx) = mpsc::channel(16);
+        register_online(s, peer, nickname.into(), conn_id, tx).unwrap();
+        rx
+    }
+
+    fn code(r: &Option<ServerMessage>) -> Option<ErrorCode> {
+        match r {
+            Some(ServerMessage::Error { code, .. }) => Some(*code),
+            _ => None,
+        }
+    }
+
+    /// 방이나 로비에 있는 `me`가 보낸 메시지에 서버가 바로 하는 답.
+    fn say(
+        s: &Shared,
+        place: Place<'_>,
+        me: PublicKey,
+        msg: &ClientMessage,
+    ) -> Option<ServerMessage> {
+        let mut find = RateLimit::new(FIND_RATE, FIND_BURST);
+        handle_client_message(
+            s,
+            place,
+            me,
+            &serde_json::to_string(msg).unwrap(),
+            &mut find,
+        )
+    }
+
+    fn envelope(len: usize) -> Envelope {
+        Envelope {
+            payload: "x".repeat(len),
+            signature: String::new(),
+        }
+    }
+
+    fn temp_file(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("jojal-signaling-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("revoked.txt")
+    }
+
+    #[test]
+    fn rate_limit_refills_with_time_up_to_the_burst() {
+        let mut limit = RateLimit::new(2.0, 3.0);
+        while limit.allow() {}
+        // 1초 지난 것으로 하면 2개, 아주 오래 지나도 3개까지만
+        limit.tokens = 0.0;
+        limit.last = Instant::now() - Duration::from_secs(1);
+        assert_eq!((0..9).filter(|_| limit.allow()).count(), 2);
+        limit.last = Instant::now() - Duration::from_secs(100);
+        assert_eq!((0..9).filter(|_| limit.allow()).count(), 3);
+    }
+
+    #[test]
+    fn server_id_is_random() {
+        let (a, b) = (random_id(), random_id());
+        assert_eq!(a.len(), 22, "16바이트 base64url");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn default_limits_fit_the_app() {
+        let c = ServerConfig::default();
+        // 앱은 초당 16개, 한 번에 80개까지 보낸다 (jojal-core의 SEND_RATE, SEND_BURST)
+        assert!(c.messages_per_second > 16.0 && c.message_burst > 80.0);
+        // ping을 두 번 놓칠 때까지는 끊지 않는다
+        assert!(c.idle_timeout >= c.ping_interval * 2);
+        assert!(!c.local_only);
+    }
+
+    #[test]
+    fn connection_count_goes_down_when_a_connection_ends() {
+        let s = Arc::new(shared());
+        s.connections.fetch_add(2, Ordering::SeqCst);
+        drop(ConnectionGuard(s.clone()));
+        assert_eq!(s.connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn room_lists_people_in_the_order_they_came() {
+        let s = shared();
+        let (a, b, c) = (key(), key(), key());
+        let (seen, mut rx_a) = enter(&s, "방", a, 1);
+        assert!(seen.is_empty());
+        let (seen, mut rx_b) = enter(&s, "방", b, 2);
+        assert_eq!(seen, [a]);
+        let (seen, _rx_c) = enter(&s, "방", c, 3);
+        assert_eq!(seen, [a, b]);
+        assert_eq!(rx_a.try_recv(), Ok(ServerMessage::PeerJoined { peer: b }));
+        assert_eq!(rx_a.try_recv(), Ok(ServerMessage::PeerJoined { peer: c }));
+        assert_eq!(rx_b.try_recv(), Ok(ServerMessage::PeerJoined { peer: c }));
+
+        // a가 나갔다 다시 들어오면 맨 뒤로 간다 (방장은 b)
+        unregister(&s, "방", a, 1);
+        assert_eq!(rx_b.try_recv(), Ok(ServerMessage::PeerLeft { peer: a }));
+        assert_eq!(enter(&s, "방", a, 4).0, [b, c]);
+    }
+
+    #[test]
+    fn room_refuses_the_same_key_and_the_ninth_person() {
+        let s = shared();
+        let keys: Vec<_> = (0..MAX_ROOM_PEERS).map(|_| key()).collect();
+        let _rx: Vec<_> = keys.iter().map(|k| enter(&s, "방", *k, 1)).collect();
+        let refused = |k| {
+            let (tx, _rx) = mpsc::channel(1);
+            register(&s, "방", k, 2, tx).unwrap_err().0
+        };
+        assert_eq!(refused(keys[0]), ErrorCode::AlreadyJoined);
+        assert_eq!(refused(key()), ErrorCode::RoomFull);
+        s.state.lock().unwrap().revoked.insert(keys[1]);
+        assert_eq!(refused(keys[1]), ErrorCode::Revoked);
+    }
+
+    #[test]
+    fn late_goodbye_of_an_old_connection_is_ignored() {
+        let s = shared();
+        let a = key();
+        let _rx = enter(&s, "방", a, 7);
+        unregister(&s, "방", a, 6);
+        unregister(&s, "없는방", a, 7);
+        assert!(s.state.lock().unwrap().rooms["방"].contains_key(&a));
+        // 마지막 사람이 나가면 방도 없어진다
+        unregister(&s, "방", a, 7);
+        assert!(s.state.lock().unwrap().rooms.is_empty());
+    }
+
+    #[test]
+    fn join_is_checked_before_entering() {
+        let id = Identity::generate().unwrap();
+        let peer = id.public_key();
+        let join = |protocol, room: &str, nonce: &str| {
+            let msg = ClientMessage::Join {
+                protocol,
+                room: room.into(),
+                peer,
+                signature: id.sign(&join_signing_bytes(nonce, room, &peer)),
+            };
+            check_join(&serde_json::to_string(&msg).unwrap(), "n")
+        };
+        assert_eq!(
+            join(PROTOCOL_VERSION, "방", "n").unwrap(),
+            ("방".into(), peer)
+        );
+        let code = |r: Result<_, (ErrorCode, String)>| r.unwrap_err().0;
+        assert_eq!(
+            code(join(PROTOCOL_VERSION + 1, "방", "n")),
+            ErrorCode::ProtocolMismatch
+        );
+        assert_eq!(
+            code(join(PROTOCOL_VERSION, "빈 칸", "n")),
+            ErrorCode::BadRoom
+        );
+        // 다른 접속에서 받은 nonce에 한 서명은 다시 쓸 수 없다
+        assert_eq!(
+            code(join(PROTOCOL_VERSION, "방", "old")),
+            ErrorCode::BadSignature
+        );
+        assert_eq!(code(check_join("{", "n")), ErrorCode::BadRequest);
+        let relay = serde_json::to_string(&ClientMessage::Relay {
+            to: peer,
+            envelope: envelope(1),
+        })
+        .unwrap();
+        assert_eq!(code(check_join(&relay, "n")), ErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn going_online_is_checked_before_entering() {
+        let id = Identity::generate().unwrap();
+        let peer = id.public_key();
+        let online = |protocol, nickname: &str, nonce: &str| {
+            let msg = ClientMessage::Online {
+                protocol,
+                peer,
+                nickname: nickname.into(),
+                signature: id.sign(&online_signing_bytes(nonce, nickname, &peer)),
+            };
+            check_online(msg, "n")
+        };
+        // 닉네임은 다듬어서 받는다
+        assert_eq!(
+            online(PROTOCOL_VERSION, " 가  나 ", "n").unwrap(),
+            (peer, "가 나".into())
+        );
+        let code = |r: Result<_, (ErrorCode, String)>| r.unwrap_err().0;
+        assert_eq!(
+            code(online(PROTOCOL_VERSION + 1, "가", "n")),
+            ErrorCode::ProtocolMismatch
+        );
+        assert_eq!(
+            code(online(PROTOCOL_VERSION, "가", "old")),
+            ErrorCode::BadSignature
+        );
+        assert_eq!(
+            code(online(PROTOCOL_VERSION, "a/b", "n")),
+            ErrorCode::BadRequest
+        );
+        let find = ClientMessage::Find {
+            nickname: "가".into(),
+            tag: Tag::of(&peer),
+        };
+        assert_eq!(code(check_online(find, "n")), ErrorCode::BadRequest);
+    }
+
+    #[test]
+    fn fifth_connection_of_a_key_replaces_the_oldest() {
+        let s = shared();
+        let a = key();
+        let mut rx: Vec<Rx> = (1..=MAX_CONNS_PER_KEY as u64)
+            .map(|id| enter_lobby(&s, a, "옛이름", id))
+            .collect();
+        assert!(matches!(
+            rx[0].try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let _new = enter_lobby(&s, a, "새이름", 99);
+        // 통로가 닫히면 그 접속이 끝난다
+        assert!(matches!(
+            rx[0].try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(matches!(
+            rx[1].try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        {
+            let state = s.state.lock().unwrap();
+            let me = &state.lobby[&a];
+            assert_eq!((me.nickname.as_str(), me.conns.len()), ("새이름", 4));
+            assert_eq!(me.tag, Tag::of(&a), "태그는 키에서 계산한다");
+        }
+        for id in [2, 3, 4] {
+            unregister_online(&s, a, id);
+        }
+        assert!(s.state.lock().unwrap().lobby.contains_key(&a));
+        unregister_online(&s, a, 99);
+        assert!(s.state.lock().unwrap().lobby.is_empty());
+    }
+
+    #[test]
+    fn revoked_key_cannot_go_online() {
+        let s = shared();
+        let a = key();
+        s.state.lock().unwrap().revoked.insert(a);
+        let (tx, _rx) = mpsc::channel(1);
+        let e = register_online(&s, a, "가".into(), 1, tx).unwrap_err();
+        assert_eq!(e.0, ErrorCode::Revoked);
+        assert!(s.state.lock().unwrap().lobby.is_empty());
+    }
+
+    #[test]
+    fn revoking_removes_the_key_everywhere_and_is_written_once() {
+        let file = temp_file("once");
+        let s = shared_with(ServerConfig {
+            revoked_file: Some(file.clone()),
+            ..ServerConfig::default()
+        });
+        let lost = Identity::generate().unwrap();
+        let friend = key();
+        let (_, mut rx_lost) = enter(&s, "방", lost.public_key(), 1);
+        let (_, mut rx_friend) = enter(&s, "방", friend, 2);
+        let _alone = enter(&s, "혼자", lost.public_key(), 3);
+        let mut rx_lobby = enter_lobby(&s, lost.public_key(), "가", 4);
+        rx_lost.try_recv().unwrap(); // friend가 들어온 알림
+
+        let cert = Revocation::create(&lost, 1);
+        revoke(&s, &cert).unwrap();
+        revoke(&s, &cert).unwrap();
+        for rx in [&mut rx_lost, &mut rx_lobby] {
+            assert_eq!(code(&rx.try_recv().ok()), Some(ErrorCode::Revoked));
+        }
+        assert_eq!(
+            rx_friend.try_recv(),
+            Ok(ServerMessage::PeerLeft {
+                peer: lost.public_key()
+            })
+        );
+        {
+            let state = s.state.lock().unwrap();
+            assert_eq!(state.rooms.keys().collect::<Vec<_>>(), ["방"]);
+            assert_eq!(state.rooms["방"].keys().collect::<Vec<_>>(), [&friend]);
+            assert!(state.lobby.is_empty());
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 1);
+        assert_eq!(
+            load_revoked(&file).unwrap(),
+            HashSet::from([lost.public_key()])
+        );
+
+        let mut forged = Revocation::create(&Identity::generate().unwrap(), 1);
+        forged.key = friend;
+        assert!(revoke(&s, &forged).is_err());
+        assert!(s.state.lock().unwrap().rooms["방"].contains_key(&friend));
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn broken_lines_in_the_revoked_file_are_skipped() {
+        let file = temp_file("broken");
+        assert!(
+            load_revoked(&file).unwrap().is_empty(),
+            "파일이 없으면 빈 목록"
+        );
+        let id = Identity::generate().unwrap();
+        let cert = Revocation::create(&id, 1).to_text();
+        std::fs::write(&file, format!("깨진 줄\n\n{cert}\n")).unwrap();
+        assert_eq!(
+            load_revoked(&file).unwrap(),
+            HashSet::from([id.public_key()])
+        );
+        // 읽을 수 없는 것과 없는 것은 다르다: 폐기 목록 없이 서버가 뜨면 안 된다
+        assert!(load_revoked(file.parent().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn relay_in_a_room_reaches_only_others_in_that_room() {
+        let s = shared();
+        let (a, b, c) = (key(), key(), key());
+        let (_, mut rx_a) = enter(&s, "방", a, 1);
+        let (_, mut rx_b) = enter(&s, "방", b, 2);
+        let (_, mut rx_c) = enter(&s, "다른방", c, 3);
+        rx_a.try_recv().unwrap(); // b가 들어온 알림
+        let to = |to| ClientMessage::Relay {
+            to,
+            envelope: envelope(MAX_LOBBY_BYTES + 1),
+        };
+        assert_eq!(say(&s, Place::Room("방"), a, &to(b)), None);
+        assert_eq!(
+            rx_b.try_recv(),
+            Ok(ServerMessage::Relay {
+                from: a,
+                envelope: envelope(MAX_LOBBY_BYTES + 1)
+            })
+        );
+        for nobody in [a, c] {
+            let r = say(&s, Place::Room("방"), a, &to(nobody));
+            assert_eq!(code(&r), Some(ErrorCode::UnknownPeer));
+        }
+        assert!(rx_a.try_recv().is_err() && rx_c.try_recv().is_err());
+    }
+
+    #[test]
+    fn relay_in_the_lobby_reaches_every_connection_but_has_a_size_limit() {
+        let s = shared();
+        let (a, b) = (key(), key());
+        let mut rx = [enter_lobby(&s, b, "나", 1), enter_lobby(&s, b, "나", 2)];
+        let msg = |len| ClientMessage::Relay {
+            to: b,
+            envelope: envelope(len),
+        };
+        assert_eq!(say(&s, Place::Lobby, a, &msg(MAX_LOBBY_BYTES)), None);
+        for rx in &mut rx {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(ServerMessage::Relay { from, .. }) if from == a
+            ));
+        }
+        let r = say(&s, Place::Lobby, a, &msg(MAX_LOBBY_BYTES + 1));
+        assert_eq!(code(&r), Some(ErrorCode::BadRequest));
+        assert!(rx[0].try_recv().is_err());
+    }
+
+    #[test]
+    fn find_needs_the_lobby_and_returns_at_most_eight_keys() {
+        let s = shared();
+        let me = key();
+        let tag = Tag::of(&me);
+        // 태그가 겹치는 키를 실제로 만들기는 어려우므로 로비에 바로 넣는다
+        for i in 0..MAX_FOUND + 2 {
+            s.state.lock().unwrap().lobby.insert(
+                key(),
+                Online {
+                    nickname: "가".into(),
+                    tag,
+                    conns: vec![(i as u64, mpsc::channel(1).0)],
+                },
+            );
+        }
+        let find = |nickname: &str, tag| ClientMessage::Find {
+            nickname: nickname.into(),
+            tag,
+        };
+        let found = |msg: &ClientMessage| match say(&s, Place::Lobby, me, msg) {
+            Some(ServerMessage::Found { keys, .. }) => keys.len(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(found(&find("가", tag)), MAX_FOUND);
+        assert_eq!(found(&find("나", tag)), 0);
+        assert_eq!(found(&find("가", Tag::of(&key()))), 0);
+        let r = say(&s, Place::Room("방"), me, &find("가", tag));
+        assert_eq!(code(&r), Some(ErrorCode::BadRequest));
+    }
+
+    #[test]
+    fn finding_too_often_is_refused() {
+        let s = shared();
+        let me = key();
+        let text = serde_json::to_string(&ClientMessage::Find {
+            nickname: "가".into(),
+            tag: Tag::of(&me),
+        })
+        .unwrap();
+        let mut limit = RateLimit::new(0.0, 1.0);
+        let mut find = || handle_client_message(&s, Place::Lobby, me, &text, &mut limit);
+        assert!(matches!(find(), Some(ServerMessage::Found { .. })));
+        assert_eq!(code(&find()), Some(ErrorCode::RateLimited));
+    }
+
+    #[test]
+    fn other_messages_after_entering() {
+        let s = shared();
+        let id = Identity::generate().unwrap();
+        let me = id.public_key();
+        let join = ClientMessage::Join {
+            protocol: PROTOCOL_VERSION,
+            room: "방".into(),
+            peer: me,
+            signature: String::new(),
+        };
+        let again = say(&s, Place::Room("방"), me, &join);
+        assert_eq!(code(&again), Some(ErrorCode::BadRequest));
+        let mut find = RateLimit::new(1.0, 1.0);
+        let junk = handle_client_message(&s, Place::Lobby, me, "{", &mut find);
+        assert_eq!(code(&junk), Some(ErrorCode::BadRequest));
+        // 들어와 있는 채로도 폐기 증명서를 낼 수 있다
+        let mut revocation = Revocation::create(&id, 1);
+        let r = say(
+            &s,
+            Place::Lobby,
+            key(),
+            &ClientMessage::Revoke {
+                revocation: revocation.clone(),
+            },
+        );
+        assert_eq!(r, Some(ServerMessage::Revoked { key: me }));
+        revocation.key = key();
+        let r = say(&s, Place::Lobby, me, &ClientMessage::Revoke { revocation });
+        assert_eq!(code(&r), Some(ErrorCode::BadSignature));
+    }
+
+    #[test]
+    fn server_in_the_app_serves_only_the_home_network() {
+        let home = "192.168.0.10".parse().unwrap();
+        let outside = "203.0.113.5".parse().unwrap();
+        let open = ServerConfig::default();
+        assert!(open.accepts(&home) && open.accepts(&outside));
+        let local = ServerConfig {
+            local_only: true,
+            ..ServerConfig::default()
+        };
+        assert!(local.accepts(&home) && !local.accepts(&outside));
+        // 찾기 질문은 서버를 어떻게 켰든 집 안에서 온 것만 답한다
+        assert!(is_question(QUERY.as_slice(), &home));
+        assert!(!is_question(QUERY.as_slice(), &outside));
+        assert!(!is_question(b"hello", &home));
+    }
+
+    type Client = WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+    /// 이 컴퓨터 안에서 이어진 (앱 쪽, 서버 쪽 소켓). 서버 쪽은 아직 웹소켓 인사를 하지 않았다.
+    async fn dial() -> (impl std::future::Future<Output = Client>, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let client = async move {
+            let stream = tokio_tungstenite::MaybeTlsStream::Plain(stream);
+            tokio_tungstenite::client_async(format!("ws://{addr}"), stream)
+                .await
+                .unwrap()
+                .0
+        };
+        (client, listener.accept().await.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn only_text_is_read_from_the_app() {
+        let (client, stream) = dial().await;
+        let (mut client, server) = tokio::join!(client, tokio_tungstenite::accept_async(stream));
+        let mut server = server.unwrap();
+        client.send(Message::Ping(vec![1].into())).await.unwrap();
+        client.send(Message::text("가")).await.unwrap();
+        assert_eq!(next_text(&mut server).await, Ok(Some("가".into())));
+        client.send(Message::Binary(vec![1].into())).await.unwrap();
+        client.send(Message::text("나")).await.unwrap();
+        assert!(next_text(&mut server).await.is_err());
+        client.close(None).await.unwrap();
+        assert_eq!(next_text(&mut server).await, Ok(Some("나".into())));
+        assert_eq!(next_text(&mut server).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn full_server_says_why() {
+        let (client, stream) = dial().await;
+        let (mut client, ()) = tokio::join!(client, reject_full(stream));
+        let Some(Ok(Message::Text(text))) = client.next().await else {
+            panic!("까닭을 알려 줘야 함");
+        };
+        let reply = serde_json::from_str(text.as_str()).ok();
+        assert_eq!(code(&reply), Some(ErrorCode::ServerFull));
+    }
+
+    #[tokio::test]
+    async fn only_real_questions_are_answered() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let task = tokio::spawn(answer_discovery(server, 7, "id".into()));
+        let ask = || UdpSocket::bind("127.0.0.1:0");
+        let (stranger, app) = (ask().await.unwrap(), ask().await.unwrap());
+        stranger.send_to(b"hello", addr).await.unwrap();
+        app.send_to(QUERY.as_slice(), addr).await.unwrap();
+        let mut buf = [0u8; 256];
+        let n = app.recv(&mut buf).await.unwrap();
+        assert_eq!(Answer::from_bytes(&buf[..n]), Some(Answer::new(7, "id")));
+        // 먼저 온 엉뚱한 패킷에 답했다면 이미 와 있다
+        assert!(stranger.try_recv(&mut buf).is_err());
+        task.abort();
     }
 }

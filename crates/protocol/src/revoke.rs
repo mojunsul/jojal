@@ -122,4 +122,13 @@ mod tests {
             Err(RevocationError::BadFormat)
         );
     }
+
+    #[test]
+    fn certificate_without_its_prefix_is_also_read() {
+        let id = Identity::generate().unwrap();
+        let r = Revocation::create(&id, 5);
+        let text = r.to_text();
+        let json = text.strip_prefix("jojal-revoke:").unwrap();
+        assert_eq!(Revocation::from_text(json).unwrap(), r);
+    }
 }
