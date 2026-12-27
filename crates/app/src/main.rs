@@ -1,6 +1,6 @@
 //! `jojal-app`: Jojal 데스크톱 앱 (2단계 프로토타입).
 //!
-//! - 통화 화면: 친구 추가, 서버·방 입력, 통화 시작/끊기, 음소거, 채팅
+//! - 통화 화면: 닉네임#태그로 친구 추가, 전화 걸고 받기, 통화 중 초대, 음소거, 채팅
 //! - 화면 공유: 창이나 화면을 골라 공유하고, 상대가 공유한 화면을 본다 (M3)
 //! - 1080p 영상 표시 시험: 시험 영상(또는 압축 후 되돌려 받은 영상)을 화면에 띄우고
 //!   표시 fps, 끊김, 지연, CPU, 메모리를 잰다. 3단계 화면 공유 전에 Slint가 영상을
@@ -14,6 +14,8 @@
 //! ```
 
 mod call;
+mod friends;
+mod notify;
 mod settings;
 mod share;
 mod stats;
@@ -28,8 +30,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use jojal_core::call::{list_audio_devices, AudioMode};
-use jojal_core::profile::{Friends, Profile};
-use jojal_core::PublicKey;
+use jojal_core::profile::Profile;
 use slint::{ComponentHandle, Model, ModelRc, RenderingState, SharedString, VecModel};
 
 use crate::call::UiCommand;
@@ -158,7 +159,6 @@ fn run(args: Args) -> Result<i32> {
     let window = AppWindow::new().context("창을 만들지 못했어요")?;
     window.set_my_key(identity.public_key().to_string().into());
     window.set_chat(ModelRc::new(VecModel::<ChatLine>::default()));
-    show_friends(&window, &profile.load_friends().unwrap_or_default());
 
     let saved = AppSettings::load(profile.dir());
     window.set_server_url(saved.server_url.clone().into());
@@ -229,16 +229,21 @@ fn run(args: Args) -> Result<i32> {
         });
     }
 
-    // 통화 조종
-    let commands = call::spawn_controller(
-        rt.handle(),
-        window.as_weak(),
-        identity.clone(),
-        profile.clone(),
-    );
-    wire_call(&window, &commands, &profile);
-    share::wire(&window, &commands, rt.handle());
-    wire_friends(&window, &profile, identity.public_key());
+    // 통화 조종과 로비 (친구, 전화). 성능을 잴 때는 네트워크를 쓰지 않는다.
+    let controller = if args.bench {
+        None
+    } else {
+        let (commands, lobby, task) = call::spawn_controller(
+            rt.handle(),
+            window.as_weak(),
+            identity.clone(),
+            profile.clone(),
+        )?;
+        wire_call(&window, &commands, &profile);
+        share::wire(&window, &commands, rt.handle());
+        friends::wire(&window, &lobby, &commands);
+        Some((commands, task))
+    };
 
     // 영상 시험
     let slot = FrameSlot::new(window.as_weak(), stats.clone());
@@ -317,7 +322,11 @@ fn run(args: Args) -> Result<i32> {
 
     window.run().context("화면 실행 실패")?;
     runner.borrow_mut().take();
-    drop(commands);
+    if let Some((commands, task)) = controller {
+        // 통화를 끊고 친구들에게 꺼진다고 알릴 시간을 준다.
+        let _ = commands.send(UiCommand::Quit);
+        let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(3), task).await });
+    }
     rt.shutdown_timeout(Duration::from_secs(2));
     Ok(0)
 }
@@ -347,56 +356,44 @@ fn select_renderer(wanted: Renderer) -> Result<Renderer> {
     }
 }
 
-fn show_friends(window: &AppWindow, friends: &Friends) {
-    let items: Vec<FriendItem> = friends
-        .friends
-        .iter()
-        .map(|f| FriendItem {
-            name: f.name.as_str().into(),
-            short_key: format!("{}…", f.key.short()).into(),
-        })
-        .collect();
-    window.set_friends(ModelRc::new(VecModel::from(items)));
-}
-
-fn wire_friends(window: &AppWindow, profile: &Profile, me: PublicKey) {
-    let weak = window.as_weak();
-    let p = profile.clone();
-    window.on_add_friend(move |name, key| {
-        let Some(w) = weak.upgrade() else { return };
-        let result = (|| -> Result<Friends> {
-            let key: PublicKey = key.trim().parse().map_err(|_| {
-                anyhow::anyhow!("공개키 형식이 틀렸어요. 친구가 보낸 43자를 그대로 넣어 주세요")
-            })?;
-            if key == me {
-                bail!("내 공개키는 친구로 추가할 수 없어요");
-            }
-            let mut friends = p.load_friends()?;
-            friends.add(&name, key)?;
-            p.save_friends(&friends)?;
-            Ok(friends)
-        })();
-        match result {
-            Ok(friends) => {
-                w.set_friend_error("".into());
-                show_friends(&w, &friends);
-            }
-            Err(e) => w.set_friend_error(format!("{e:#}").into()),
-        }
+/// 고른 장치로 소리 설정을 만들고, 다음에 켤 때를 위해 저장한다.
+fn read_audio(w: &AppWindow, dir: &std::path::Path) -> AudioMode {
+    let (mic_i, spk_i, tone) = (w.get_mic_index(), w.get_speaker_index(), w.get_tone_mode());
+    let device = |i: i32| u16::try_from(i - 1).ok();
+    let (mic_name, spk_name) = DEVICES.with(|d| {
+        let d = d.borrow();
+        let name = |v: &[String], i: i32| {
+            usize::try_from(i - 1)
+                .ok()
+                .and_then(|i| v.get(i).cloned())
+                .unwrap_or_default()
+        };
+        (name(&d.microphones, mic_i), name(&d.speakers, spk_i))
     });
-
-    let weak = window.as_weak();
-    let p = profile.clone();
-    window.on_remove_friend(move |name| {
-        let Some(w) = weak.upgrade() else { return };
-        if let Ok(mut friends) = p.load_friends() {
-            if friends.remove(&name) && p.save_friends(&friends).is_ok() {
-                show_friends(&w, &friends);
-            }
+    AppSettings {
+        server_url: w.get_server_url().trim().to_owned(),
+        room: w.get_room().trim().to_owned(),
+        microphone: mic_name,
+        speaker: spk_name,
+        tone_mode: tone,
+    }
+    .save(dir);
+    if let Some(model) = w.get_chat().as_any().downcast_ref::<VecModel<ChatLine>>() {
+        if w.get_call_phase() == "idle" {
+            model.set_vec(Vec::new());
         }
-    });
-
-    window.on_copy_key(|| log::debug!("공개키를 복사함"));
+    }
+    if tone {
+        AudioMode::Tone {
+            hz: 440,
+            speaker: device(spk_i),
+        }
+    } else {
+        AudioMode::Device {
+            mic: device(mic_i),
+            speaker: device(spk_i),
+        }
+    }
 }
 
 fn wire_call(
@@ -415,44 +412,36 @@ fn wire_call(
             w.set_status_text("서버 주소와 방 이름을 넣어 주세요".into());
             return;
         }
-        let (mic_i, spk_i, tone) = (w.get_mic_index(), w.get_speaker_index(), w.get_tone_mode());
-        let device = |i: i32| u16::try_from(i - 1).ok();
-        let (mic_name, spk_name) = DEVICES.with(|d| {
-            let d = d.borrow();
-            let name = |v: &[String], i: i32| {
-                usize::try_from(i - 1)
-                    .ok()
-                    .and_then(|i| v.get(i).cloned())
-                    .unwrap_or_default()
-            };
-            (name(&d.microphones, mic_i), name(&d.speakers, spk_i))
-        });
-        AppSettings {
-            server_url: server_url.clone(),
-            room: room.clone(),
-            microphone: mic_name,
-            speaker: spk_name,
-            tone_mode: tone,
-        }
-        .save(&dir);
-        let audio = if tone {
-            AudioMode::Tone {
-                hz: 440,
-                speaker: device(spk_i),
-            }
-        } else {
-            AudioMode::Device {
-                mic: device(mic_i),
-                speaker: device(spk_i),
-            }
-        };
-        if let Some(model) = w.get_chat().as_any().downcast_ref::<VecModel<ChatLine>>() {
-            model.set_vec(Vec::new());
-        }
+        let audio = read_audio(&w, &dir);
         let _ = tx.send(UiCommand::Start {
             server_url,
             room,
             audio,
+            muted: w.get_muted(),
+        });
+    });
+
+    let weak = window.as_weak();
+    let tx = commands.clone();
+    let dir = profile.dir().to_path_buf();
+    window.on_call_friend(move |name| {
+        let Some(w) = weak.upgrade() else { return };
+        let _ = tx.send(UiCommand::CallFriend {
+            name: name.to_string(),
+            audio: read_audio(&w, &dir),
+            muted: w.get_muted(),
+        });
+    });
+
+    let weak = window.as_weak();
+    let tx = commands.clone();
+    let dir = profile.dir().to_path_buf();
+    window.on_answer_call(move |call, accept| {
+        let Some(w) = weak.upgrade() else { return };
+        let _ = tx.send(UiCommand::AnswerCall {
+            call: call.to_string(),
+            accept,
+            audio: read_audio(&w, &dir),
             muted: w.get_muted(),
         });
     });
