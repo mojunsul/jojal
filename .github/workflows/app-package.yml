@@ -1,0 +1,138 @@
+name: 앱 묶기
+
+# 더블클릭으로 여는 앱(Mac의 Jojal.app, Windows의 Jojal.exe)을 만든다.
+# - PR, 손으로 돌림: 이 실행 화면의 Artifacts에서만 받을 수 있다. 공개 릴리스는 건드리지 않는다.
+#   PR은 묶는 방법이 바뀔 때만 저절로 돈다. 다른 PR의 앱은 Actions 탭 > 앱 묶기 > Run workflow에서 브랜치를 골라 만든다.
+# - main: 릴리스 app-latest의 파일을 새 판으로 바꾼다.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/app/**"
+      - "crates/core/**"
+      - "crates/protocol/**"
+      - "crates/signaling/**"
+      - "vendor/**"
+      - "packaging/**"
+      - "Cargo.*"
+      - ".cargo/**"
+      - ".github/workflows/app-package.yml"
+  pull_request:
+    paths:
+      - "packaging/**"
+      - "crates/app/Cargo.toml"
+      - "crates/app/build.rs"
+      - "crates/app/assets/**"
+      - "crates/app/src/desktop.rs"
+      - ".github/workflows/app-package.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-package-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONUTF8: "1"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Mac, os: macos-latest, target: aarch64-apple-darwin, file: Jojal-mac.zip }
+          - { name: Windows, os: windows-latest, target: x86_64-pc-windows-msvc, file: Jojal-windows.zip }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: 앱에 적을 판 정하기
+        env:
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: echo "JOJAL_BUILD=$(git log -1 --format=%cd --date=format:%Y-%m-%d) ${SHA:0:7}" >> "$GITHUB_ENV"
+      - name: 빌드
+        run: cargo build --release --locked -p jojal-app
+      - name: 오픈소스 라이선스 모으기
+        run: python3 packaging/licenses.py ${{ matrix.target }} target/THIRD-PARTY-LICENSES.txt
+      - name: 묶기 (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          packaging/mac/package.sh
+          ditto -c -k --keepParent target/Jojal.app Jojal-mac.zip
+      - name: 묶기 (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          mkdir -p target/zip/Jojal
+          cp target/release/jojal-app.exe target/zip/Jojal/Jojal.exe
+          cp target/THIRD-PARTY-LICENSES.txt target/zip/Jojal/
+          cd target/zip && 7z a -tzip ../../Jojal-windows.zip Jojal
+      - name: 받은 사람처럼 풀어서 열어 보기 (Mac)
+        if: runner.os == 'macOS'
+        run: packaging/mac/test-app.sh Jojal-mac.zip
+      - name: 받은 사람처럼 풀어서 열어 보기 (Windows)
+        if: runner.os == 'Windows'
+        run: python3 packaging/windows/test-app.py Jojal-windows.zip
+      - name: 크기와 SHA-256
+        run: |
+          sum=$(python3 -c "import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())" ${{ matrix.file }})
+          ls -l ${{ matrix.file }}
+          echo "- \`${{ matrix.file }}\` ($JOJAL_BUILD) SHA-256: \`$sum\`" | tee -a "$GITHUB_STEP_SUMMARY"
+      # archive: false라서 GitHub이 한 번 더 압축하지 않고 이 zip 그대로 내려받게 된다.
+      - uses: actions/upload-artifact@v7
+        with:
+          path: ${{ matrix.file }}
+          archive: false
+          if-no-files-found: error
+
+  publish:
+    name: 릴리스에 올리기
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: app-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+          skip-decompress: true
+      - name: 올리기
+        run: |
+          cd dist
+          sha256sum Jojal-mac.zip Jojal-windows.zip | tee SHA256SUMS.txt
+          cat > ../notes.md <<EOF
+          main에 들어간 가장 새 앱입니다. main이 바뀌면 자동으로 새 판으로 바뀝니다. (커밋 $GITHUB_SHA)
+
+          - Mac (Apple 실리콘): \`Jojal-mac.zip\`
+          - Windows (64비트): \`Jojal-windows.zip\`
+
+          처음 여는 방법: [README의 "앱 받아서 열기"](https://github.com/$GH_REPO#앱-받아서-열기-mac-windows)
+
+          SHA-256 (받은 파일이 여기 올린 그대로인지 확인할 때)
+          \`\`\`
+          $(cat SHA256SUMS.txt)
+          \`\`\`
+          EOF
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --latest=false --title "Jojal 앱 (시험판)" --notes-file ../notes.md
+          fi
+          gh release upload "$TAG" Jojal-mac.zip Jojal-windows.zip SHA256SUMS.txt --clobber
+          gh release edit "$TAG" --title "Jojal 앱 (시험판)" --notes-file ../notes.md
+          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null ||
+            echo "::warning::태그를 옮기지 못함 (받는 파일에는 영향 없음)"

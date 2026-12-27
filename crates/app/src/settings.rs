@@ -28,6 +28,18 @@ impl AppSettings {
             .unwrap_or_default()
     }
 
+    /// 처음 여는 시험용 사람은 원래 사람의 서버 주소와 방 이름을 그대로 쓴다.
+    /// 마이크 하나를 둘이 쓰면 소리가 겹치므로 시험음을 켜 둔다.
+    pub fn seed_test_person(base: &Path, dir: &Path) {
+        if !dir.join(FILE).exists() {
+            Self {
+                tone_mode: true,
+                ..Self::load(base)
+            }
+            .save(dir);
+        }
+    }
+
     /// 저장한다. 실패해도 통화에는 지장이 없으므로 로그만 남긴다.
     pub fn save(&self, dir: &Path) {
         let result = fs::create_dir_all(dir).and_then(|_| {
@@ -58,6 +70,19 @@ mod tests {
         };
         s.save(&dir);
         assert_eq!(AppSettings::load(&dir), s);
+
+        let test = dir.join("test-2");
+        let base = AppSettings {
+            tone_mode: false,
+            ..s.clone()
+        };
+        base.save(&dir);
+        AppSettings::seed_test_person(&dir, &test);
+        assert_eq!(AppSettings::load(&test), s);
+        // 두 번째부터는 시험용 사람이 고른 설정을 건드리지 않는다
+        base.save(&test);
+        AppSettings::seed_test_person(&dir, &test);
+        assert_eq!(AppSettings::load(&test), base);
         let _ = fs::remove_dir_all(&dir);
     }
 }
