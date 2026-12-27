@@ -110,6 +110,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+          skip-decompress: true
       - name: 올리기
         run: |
           cd dist
