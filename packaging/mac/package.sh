@@ -24,6 +24,7 @@ sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" -e "s/@MIN_MACOS@/$min_mac
   packaging/mac/Info.plist > "$app/Contents/Info.plist"
 
 # 임시(ad-hoc) 서명. 개발자 인증서 없이 "이 앱이 바뀌지 않았다"만 보인다.
+# 릴리스에 올리는 앱은 CI가 이어서 sign.sh로 고정 인증서로 다시 서명한다.
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 echo "만들었어요: $PWD/$app"

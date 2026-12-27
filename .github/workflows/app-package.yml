@@ -42,6 +42,8 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    outputs:
+      mac-signature: ${{ steps.sign.outputs.signature }}
     strategy:
       fail-fast: false
       matrix:
@@ -53,6 +55,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      - name: 서명 시험 (Mac)
+        if: runner.os == 'macOS'
+        run: packaging/mac/test-sign.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -67,9 +72,17 @@ jobs:
         run: python3 packaging/licenses.py ${{ matrix.target }} target/THIRD-PARTY-LICENSES.txt
       - name: 묶기 (Mac)
         if: runner.os == 'macOS'
-        run: |
-          packaging/mac/package.sh
-          ditto -c -k --keepParent target/Jojal.app Jojal-mac.zip
+        run: packaging/mac/package.sh
+      # 키는 이 단계에만 넘긴다. 포크의 PR에는 secret이 오지 않아 임시 서명이 된다.
+      - name: 서명 (Mac)
+        id: sign
+        if: runner.os == 'macOS'
+        env:
+          MAC_SIGNING_KEY: ${{ secrets.MAC_SIGNING_KEY }}
+        run: packaging/mac/sign.sh target/Jojal.app
+      - name: 압축 (Mac)
+        if: runner.os == 'macOS'
+        run: ditto -c -k --keepParent target/Jojal.app Jojal-mac.zip
       - name: 묶기 (Windows)
         if: runner.os == 'Windows'
         run: |
@@ -117,6 +130,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: app-latest
+      MAC_SIGNATURE: ${{ needs.build.outputs.mac-signature }}
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -132,6 +146,8 @@ jobs:
 
           - Mac (Apple 실리콘): \`Jojal-mac.zip\`
           - Windows (64비트): \`Jojal-windows.zip\`
+
+          Mac 서명: ${MAC_SIGNATURE:-알 수 없음}
 
           처음 여는 방법: [README의 "앱 받아서 열기"](https://github.com/$GH_REPO#앱-받아서-열기-mac-windows)
 
