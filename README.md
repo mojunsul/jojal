@@ -38,6 +38,21 @@ spikes/libwebrtc-p2p/      1단계 첫 확인: LiveKit 서버 없이 libwebrtc P
 앱(`crates/app`)은 화면을 그리는 일만 하고 나머지는 모두 `jojal-core`가 맡기 때문에,
 UI를 바꾸거나 모바일로 옮겨도 코어는 그대로 씁니다. 화면 모양은 `crates/app/ui/app.slint` 한 파일에 있습니다.
 
+## 앱 빌드하고 켜기 (Mac, Windows)
+
+[rustup.rs](https://rustup.rs)로 Rust를 설치합니다(1.95 이상, 오래됐으면 `rustup update`). 그다음:
+
+```sh
+git clone https://github.com/mojunsul/jojal.git
+cd jojal
+cargo build --release      # 앱만 빌드
+cargo run --release        # 앱 켜기 (바뀐 코드가 있으면 빌드까지)
+```
+
+옵션 없이 쓰면 **앱(`jojal-app`)만** 빌드합니다. 시그널링 서버와 터미널 도구(`jojal`)는 빌드하지 않습니다.
+처음에는 libwebrtc 미리 빌드된 파일(100~260MB)을 내려받아서 몇 분 걸립니다.
+실행 파일은 `target/release/jojal-app`(Windows는 `jojal-app.exe`)입니다. Linux는 [따로 준비할 것](#linux에서-빌드할-때)이 있습니다.
+
 ## 1단계: 터미널에서 1:1 음성 통화해 보기
 
 같은 공유기(같은 집, 같은 와이파이)에 있는 컴퓨터 두 대로 시험합니다.
@@ -45,23 +60,21 @@ UI를 바꾸거나 모바일로 옮겨도 코어는 그대로 씁니다. 화면 
 
 ### 준비 (두 컴퓨터 모두)
 
-1. Rust를 설치합니다: [rustup.rs](https://rustup.rs)
-2. 저장소를 받아 빌드합니다. 처음에는 libwebrtc 미리 빌드된 파일(100~260MB)을 내려받아서 몇 분 걸립니다.
+터미널 도구는 앱과 따로 빌드합니다. Rust 설치와 저장소 받기는 [위](#앱-빌드하고-켜기-mac-windows)와 같습니다.
 
-   ```sh
-   git clone https://github.com/mojunsul/jojal.git
-   cd jojal
-   cargo build --release -p jojal-cli -p jojal-signaling
-   ```
+```sh
+cargo build --release -p jojal-cli
+```
 
-   실행 파일은 `target/release/jojal`(Windows는 `jojal.exe`)입니다. 아래에서는 `jojal`로 줄여 씁니다.
-   macOS, Windows는 추가 준비가 없습니다. Linux는 [아래](#linux에서-빌드할-때)를 보세요.
+실행 파일은 `target/release/jojal`(Windows는 `jojal.exe`)입니다. 아래에서는 `jojal`로 줄여 씁니다.
+macOS, Windows는 추가 준비가 없습니다. Linux는 [아래](#linux에서-빌드할-때)를 보세요.
 
 ### 1. 시그널링 서버 켜기 (한 대에서만)
 
 둘 중 한 컴퓨터에서 서버를 켭니다. 서버는 서로를 찾아 주는 일만 하고, 통화 음성은 거치지 않습니다.
 
 ```sh
+cargo build --release -p jojal-signaling
 target/release/jojal-signaling          # 기본: 0.0.0.0:8787
 ```
 
@@ -140,7 +153,7 @@ Same local network only for now; calls between homes need the signaling server o
 ```sh
 sudo apt-get install libglib2.0-dev libx11-dev libxext-dev
 wget https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 21
-CC=clang-21 CXX=clang++-21 cargo build --release -p jojal-cli -p jojal-signaling
+CC=clang-21 CXX=clang++-21 cargo build --release -p jojal-cli
 ```
 
 시그널링 서버만 빌드할 때는 libwebrtc가 필요 없어서 이 준비 없이 `cargo build --release -p jojal-signaling`로 됩니다.
@@ -153,18 +166,12 @@ UI를 Slint로 확정할지 정합니다(끊기면 Flutter로 같은 화면을 �
 
 ### 빌드
 
-Slint가 Rust 1.95 이상을 요구합니다. 오래된 Rust면 먼저 `rustup update`를 실행하세요.
-
-```sh
-cargo build --release -p jojal-app
-```
-
-실행 파일은 `target/release/jojal-app`(Windows는 `jojal-app.exe`)입니다.
+[앱 빌드하고 켜기](#앱-빌드하고-켜기-mac-windows)대로 `cargo build --release`를 실행합니다.
 신원 키와 친구 목록은 CLI(`jojal`)와 같은 폴더를 쓰므로, 1단계에서 추가한 친구가 그대로 보입니다.
 
 ### 앱으로 통화하기
 
-1. 1단계처럼 한 컴퓨터에서 시그널링 서버를 켭니다: `target/release/jojal-signaling`
+1. 시그널링 서버가 켜져 있어야 합니다([켜는 법](#1-시그널링-서버-켜기-한-대에서만)).
 2. 앱을 켭니다: `target/release/jojal-app`
 3. 왼쪽에서 친구를 확인합니다. 없으면 상대 공개키와 이름을 넣고 **추가**. 내 공개키는 **복사** 버튼으로 복사해 상대에게 보냅니다.
 4. 서버 주소(예: `ws://192.168.0.10:8787`)와 방 이름을 넣고 **통화 시작**.
@@ -258,7 +265,8 @@ Slint는 GPL-3.0 또는 무료 로열티 프리 라이선스 중 하나를 골�
 ### 준비
 
 ```sh
-cargo build --release -p jojal-cli -p jojal-signaling -p jojal-app
+cargo build --release                  # 앱
+cargo build --release -p jojal-cli     # 터미널에서 재 볼 때만
 ```
 
 **Mac은 화면 기록 권한이 필요합니다.** 처음 공유하거나 `jojal sources`를 실행하면 권한을 물어봅니다.
@@ -295,7 +303,7 @@ target/release/jojal share-bench --share-source screen --seconds 20 --share-code
 
 ### 2. 두 대로 화면 공유하기 (Mac ↔ Windows)
 
-1. 한 대(예: Mac)에서 시그널링 서버를 켭니다: `target/release/jojal-signaling`
+1. 시그널링 서버가 켜져 있어야 합니다([켜는 법](#1-시그널링-서버-켜기-한-대에서만)).
 2. 두 대 모두 앱을 켜고(`target/release/jojal-app`) 같은 서버 주소, 같은 방 이름으로 **통화 시작**.
    마이크가 없는 Windows는 **마이크 대신 시험음 보내기**를 켭니다.
 3. 연결되면 Mac에서 아래 조작 줄의 대상을 고르고 **화면 공유**를 누릅니다.
@@ -366,7 +374,7 @@ M3가 끝나는 조건은 **1080p 30fps를 3Mbps 이하로 보내기**와 **공�
 
 ### 1. 세 명 이상으로 통화하기
 
-1. 한 대에서 시그널링 서버를 켭니다: `target/release/jojal-signaling`
+1. 시그널링 서버가 켜져 있어야 합니다([켜는 법](#1-시그널링-서버-켜기-한-대에서만)).
 2. 모든 기기가 서로를 친구로 추가합니다 (`jojal friend add 이름 공개키`, 앱은 왼쪽 친구 칸).
    기기가 두 대뿐이면 한 대에서 `--home`으로 신원을 하나 더 만들어 세 번째 사람으로 씁니다.
    ```sh
@@ -503,7 +511,8 @@ target/release/jojal call --server ws://192.168.0.10:8787 --room 우리방 --upl
 Rust stable이 필요합니다 ([rustup](https://rustup.rs)으로 설치). Rust 1.85 이상, 앱(`jojal-app`)은 1.95 이상.
 
 ```sh
-cargo build --workspace     # 빌드
+cargo build                 # 앱만 빌드 (Cargo.toml의 default-members)
+cargo build --workspace     # 전부 빌드 (서버, 터미널 도구까지)
 cargo test --workspace      # 테스트 (두 피어가 로컬 시그널링 서버를 거쳐 통화하는 테스트 포함)
 cargo fmt --all             # 포맷
 cargo clippy --workspace --all-targets -- -D warnings   # 린트
