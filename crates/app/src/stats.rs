@@ -325,23 +325,176 @@ mod tests {
     }
 
     #[test]
-    fn slow_frames_count_as_stutters() {
-        let stats = VideoStats::new();
-        stats.reset();
-        for id in 0..3 {
-            stats.on_shown(meta(id));
-            std::thread::sleep(Duration::from_millis(if id == 1 { 80 } else { 5 }));
-        }
-        let s = stats.summary(30);
-        assert_eq!(s.presented, 3);
-        assert_eq!(s.stutters, 1, "{s:?}");
-    }
-
-    #[test]
     fn percentiles_of_simple_list() {
         let p = Percentiles::of(&[1.0, 2.0, 3.0, 4.0, 100.0]);
         assert_eq!(p.p50, 3.0);
         assert_eq!(p.max, 100.0);
         assert!((p.avg - 22.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn without_a_render_hook_shown_means_presented() {
+        let stats = VideoStats::new();
+        assert!(!stats.has_render_hook());
+        stats.on_shown(meta(1));
+        assert_eq!(stats.summary(30).presented, 1);
+        assert!(!stats.summary(30).measured_at_render);
+
+        let stats = VideoStats::new();
+        stats.set_render_hook(true);
+        stats.on_rendered();
+        stats.on_shown(meta(1));
+        assert_eq!(stats.summary(30).presented, 0, "아직 그려지지 않음");
+        stats.on_rendered();
+        assert_eq!(stats.summary(30).presented, 1);
+        assert!(stats.summary(30).measured_at_render);
+    }
+
+    #[test]
+    fn summary_reports_what_was_collected() {
+        let stats = VideoStats::new();
+        let captured_at = Instant::now() - Duration::from_millis(500);
+        for id in 1..=3 {
+            stats.on_produced(&FrameMeta {
+                captured_at,
+                ..meta(id)
+            });
+        }
+        stats.on_dropped();
+        stats.on_dropped();
+        stats.on_shown(FrameMeta {
+            captured_at,
+            ..meta(3)
+        });
+        stats.add_process_sample(40.0, 100.0);
+        stats.add_process_sample(60.0, 300.0);
+        std::thread::sleep(Duration::from_millis(20));
+        let s = stats.summary(60);
+        assert_eq!((s.produced, s.presented, s.dropped), (3, 1, 2));
+        assert_eq!((s.width, s.height, s.target_fps), (1920, 1080, 60));
+        assert!(s.seconds >= 0.02);
+        assert!((s.produced_fps * s.seconds - 3.0).abs() < 0.01);
+        assert!((s.presented_fps * s.seconds - 1.0).abs() < 0.01);
+        assert!((s.convert_ms.avg - 0.5).abs() < 0.001);
+        assert!(s.latency_ms.avg >= 500.0 && s.latency_ms.avg < 60_000.0);
+        assert_eq!((s.cpu_percent.avg, s.cpu_percent.max), (50.0, 60.0));
+        assert_eq!((s.rss_mb.avg, s.rss_mb.max), (200.0, 300.0));
+    }
+
+    #[test]
+    fn gaps_and_delays_are_in_milliseconds() {
+        let stats = VideoStats::new();
+        let start = Instant::now();
+        // 100fps를 바라볼 때는 15ms보다 길면 끊김이다
+        for (id, at) in [(0, 0), (1, 10), (2, 24), (3, 40), (4, 80)] {
+            let captured_at = start + Duration::from_millis(at);
+            let mut s = stats.lock();
+            s.shown = Some(FrameMeta {
+                captured_at,
+                ..meta(id)
+            });
+            VideoStats::present(&mut s, captured_at + Duration::from_millis(7));
+        }
+        let s = stats.summary(100);
+        assert_eq!((s.presented, s.stutters), (5, 2));
+        assert!((s.interval_ms.avg - 20.0).abs() < 0.01);
+        assert!((s.interval_ms.max - 40.0).abs() < 0.01);
+        assert!((s.latency_ms.max - 7.0).abs() < 0.01);
+        // 목표가 0으로 와도 나누다 멈추지 않는다
+        assert_eq!(stats.summary(0).stutters, 0);
+    }
+
+    #[test]
+    fn reset_forgets_the_warm_up_but_not_the_frame_on_screen() {
+        let stats = VideoStats::new();
+        stats.set_render_hook(true);
+        stats.on_produced(&meta(1));
+        stats.on_dropped();
+        stats.on_shown(meta(1));
+        stats.on_rendered();
+        stats.reset();
+        let s = stats.summary(30);
+        assert_eq!((s.produced, s.presented, s.dropped), (0, 0, 0));
+        assert!(stats.has_render_hook());
+        stats.on_rendered();
+        assert_eq!(stats.summary(30).presented, 1);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(stats.summary(30).seconds >= 0.02, "비운 때부터 잰다");
+    }
+
+    fn summary(presented: u64, fps: f32, stutters: u64, p95: f32) -> Summary {
+        Summary {
+            seconds: 10.0,
+            width: 1920,
+            height: 1080,
+            target_fps: 30,
+            produced_fps: 30.04,
+            presented_fps: fps,
+            produced: presented + 7,
+            presented,
+            dropped: 7,
+            stutters,
+            interval_ms: Percentiles {
+                p95,
+                max: 91.0,
+                ..Percentiles::default()
+            },
+            latency_ms: Percentiles {
+                avg: 12.0,
+                p95: 13.0,
+                ..Percentiles::default()
+            },
+            convert_ms: Percentiles {
+                avg: 1.25,
+                ..Percentiles::default()
+            },
+            cpu_percent: Percentiles {
+                avg: 42.0,
+                ..Percentiles::default()
+            },
+            rss_mb: Percentiles {
+                max: 87.0,
+                ..Percentiles::default()
+            },
+            measured_at_render: true,
+        }
+    }
+
+    #[test]
+    fn smooth_needs_all_three_conditions() {
+        assert!(summary(300, 28.5, 2, 50.0).smooth());
+        assert!(!summary(300, 28.4, 0, 33.0).smooth(), "95%보다 적게 표시");
+        assert!(!summary(300, 30.0, 3, 33.0).smooth(), "끊김이 1%");
+        assert!(!summary(300, 30.0, 0, 50.1).smooth(), "간격이 1.5배보다 김");
+        assert!(!summary(0, 30.0, 1, 33.0).smooth());
+    }
+
+    #[test]
+    fn overlay_shows_the_numbers() {
+        assert_eq!(
+            summary(300, 29.96, 4, 40.0).overlay("GPU", "시험 영상"),
+            "시험 영상 · GPU\n\
+             1920x1080 목표 30fps\n\
+             표시 30.0fps  (만듦 30.0, 버림 7)\n\
+             간격 p95 40.0ms  최대 91.0ms  끊김 4\n\
+             지연 평균 12.0ms  p95 13.0ms\n\
+             변환 1.25ms  CPU 42%  메모리 87MB"
+        );
+    }
+
+    #[test]
+    fn percentiles_pick_the_right_place() {
+        let values: Vec<f32> = (0..=100).rev().map(|v| v as f32).collect();
+        let p = Percentiles::of(&values);
+        assert_eq!((p.p50, p.p95, p.p99, p.max), (50.0, 95.0, 99.0, 100.0));
+        let none = Percentiles::of(&[]);
+        assert_eq!((none.avg, none.max), (0.0, 0.0));
+    }
+
+    #[test]
+    fn reads_memory_of_this_process_in_megabytes() {
+        let (cpu, rss) = ProcessProbe::new().sample().unwrap();
+        assert!(cpu >= 0.0);
+        assert!((5.0..10_000.0).contains(&rss), "{rss}MB");
     }
 }

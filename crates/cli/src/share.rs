@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use jojal_core::call::RemoteVideo;
 use jojal_core::capture::{
-    has_system_picker, list_sources, CaptureConfig, CaptureEvent, CaptureTarget, ScreenCapture,
-    SourceKind, DEFAULT_FPS,
+    can_capture_screen_without_list, has_system_picker, list_sources, CaptureConfig, CaptureEvent,
+    CaptureTarget, ScreenCapture, SourceKind, DEFAULT_FPS,
 };
 use jojal_core::quality::{encoder_info, ShareCodec, ShareQuality, ShareSettings};
 use jojal_core::video::{rgba_len, write_rgba, I420Buffer, VideoBuffer};
 
-use crate::probe::ProcessProbe;
+use crate::probe::{average, ProcessProbe};
 
 /// 무엇을 공유할지 고르는 옵션 (`capture-test`와 `call --share`가 같이 쓴다).
 #[derive(clap::Args, Debug, Clone)]
@@ -27,7 +27,7 @@ pub struct ShareArgs {
     #[arg(long = "share-id")]
     pub id: Option<u64>,
 
-    /// 1초에 찍을 장 수 (1~60). 글자·문서 공유는 30이면 충분하고 60은 업로드가 1.5~2배 든다
+    /// 1초에 찍을 장 수 (1~60). 기본 60, 글자·문서 공유는 30이면 충분하고 업로드가 절반쯤 든다
     #[arg(long = "share-fps", default_value_t = DEFAULT_FPS,
           value_parser = clap::value_parser!(u32).range(1..=60))]
     pub fps: u32,
@@ -92,10 +92,11 @@ pub struct QualityArgs {
     #[arg(long = "share-quality", value_enum, default_value_t = QualityArg::Balanced)]
     pub quality: QualityArg,
 
-    /// 화면 공유 최대 비트레이트 (kbps)
-    #[arg(long = "share-max-kbps", default_value_t = 3000,
+    /// 화면 공유 최대 비트레이트 (kbps). 비워 두면 화면 크기와 fps에 맞춰 정해요
+    /// (1080p 30fps 3000kbps 기준, 1000~6000kbps)
+    #[arg(long = "share-max-kbps",
           value_parser = clap::value_parser!(u64).range(100..=50_000))]
-    pub max_kbps: u64,
+    pub max_kbps: Option<u64>,
     /// 내 업로드 속도 (Mbps). 모르면 비워 두세요 (통화 중에 잰 값을 써요).
     /// 화면 공유를 누가 대신 보낼지(포워딩) 정할 때 써요.
     #[arg(long = "upload-mbps", value_parser = clap::value_parser!(u64).range(1..=10_000))]
@@ -133,7 +134,11 @@ impl QualityArgs {
                 QualityArg::Sharp => ShareQuality::Sharp,
                 QualityArg::Smooth => ShareQuality::Smooth,
             },
-            max_bitrate_bps: self.max_kbps * 1000,
+            max_bitrate_bps: self
+                .max_kbps
+                .map(|k| k * 1000)
+                .unwrap_or(jojal_core::quality::DEFAULT_MAX_BITRATE_BPS),
+            max_bitrate_auto: self.max_kbps.is_none(),
             upload_bps: self.upload_mbps.map(|m| m * 1_000_000),
             ..ShareSettings::default()
         }
@@ -181,7 +186,13 @@ pub fn sources() -> Result<()> {
     for kind in [SourceKind::Screen, SourceKind::Window] {
         println!("{}:", kind.label());
         match list_sources(kind) {
-            Ok(list) if list.is_empty() => println!("  (없음)"),
+            Ok(list) if list.is_empty() => {
+                if kind == SourceKind::Screen && can_capture_screen_without_list() {
+                    println!("  (목록은 비어 있지만 번호 없이 공유하면 첫 번째 화면을 찍어요)");
+                } else {
+                    println!("  (없음)");
+                }
+            }
             Ok(list) => {
                 for s in list {
                     if s.title.is_empty() {
@@ -260,11 +271,7 @@ pub fn capture_test(args: CaptureTestArgs) -> Result<()> {
     let c = capture.counters();
     capture.stop();
 
-    let avg_cpu = if cpu.is_empty() {
-        f32::NAN
-    } else {
-        cpu.iter().sum::<f32>() / cpu.len() as f32
-    };
+    let avg_cpu = average(&cpu);
     println!(
         "찍은 장 수: {} ({:.1}fps)",
         c.frames,
@@ -383,11 +390,188 @@ mod tests {
     use super::*;
 
     #[test]
+    fn share_fps_defaults_to_60() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            share: ShareArgs,
+        }
+        let cli = <Cli as clap::Parser>::try_parse_from(["jojal"]).unwrap();
+        assert_eq!(cli.share.fps, 60);
+        let cli = <Cli as clap::Parser>::try_parse_from(["jojal", "--share-fps", "30"]).unwrap();
+        assert_eq!(cli.share.fps, 30);
+    }
+
+    #[test]
     fn sizes_parse() {
         assert_eq!(parse_size("1920x1080"), Ok((1920, 1080)));
         assert_eq!(parse_size("1280×720"), Ok((1280, 720)));
-        assert!(parse_size("10x10").is_err());
-        assert!(parse_size("abc").is_err());
+        assert_eq!(parse_size(" 64 X 64 "), Ok((64, 64)));
+        assert_eq!(parse_size("7680x4320"), Ok((7680, 4320)));
+        for bad in [
+            "63x64",
+            "64x63",
+            "7681x4320",
+            "7680x4321",
+            "abc",
+            "ax64",
+            "64xa",
+        ] {
+            assert!(parse_size(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[derive(clap::Parser)]
+    struct Opts {
+        #[command(flatten)]
+        share: ShareArgs,
+        #[command(flatten)]
+        quality: QualityArgs,
+    }
+
+    fn opts(args: &str) -> Result<Opts, clap::Error> {
+        clap::Parser::try_parse_from(std::iter::once("x").chain(args.split_whitespace()))
+    }
+
+    fn capture(args: &str) -> CaptureConfig {
+        opts(args).unwrap().share.to_config()
+    }
+
+    fn settings(args: &str) -> ShareSettings {
+        opts(args).unwrap().quality.to_settings()
+    }
+
+    #[test]
+    fn share_options_become_a_capture_config() {
+        let c = capture("--share-source screen --share-id 3 --share-fps 60 --share-no-cursor");
+        assert_eq!(c.target, CaptureTarget::Screen(Some(3)));
+        assert_eq!(
+            (c.fps, c.max_size, c.include_cursor),
+            (60, (1920, 1080), false)
+        );
+        assert!(capture("").include_cursor);
+        assert_eq!(
+            capture("--share-source window").target,
+            CaptureTarget::Window(None)
+        );
+        assert_eq!(
+            capture("--share-source picker").target,
+            CaptureTarget::Picker
+        );
+        // 영상 크기는 짝수여야 한다
+        assert_eq!(
+            capture("--share-source test --share-max 641x361").target,
+            CaptureTarget::TestPattern {
+                width: 640,
+                height: 360
+            }
+        );
+        let by_default = if cfg!(target_os = "macos") && has_system_picker() {
+            CaptureTarget::Picker
+        } else {
+            CaptureTarget::Window(None)
+        };
+        assert_eq!(capture("").target, by_default);
+        for bad in ["--share-fps 0", "--share-fps 61", "--share-max 10x10"] {
+            assert!(opts(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn quality_options_become_share_settings() {
+        assert_eq!(settings(""), ShareSettings::default());
+        let s = settings("--share-max-kbps 1500 --upload-mbps 20");
+        assert_eq!(
+            (s.max_bitrate_bps, s.upload_bps),
+            (1_500_000, Some(20_000_000))
+        );
+        for (name, codec) in [
+            ("auto", ShareCodec::Auto),
+            ("h264", ShareCodec::H264),
+            ("vp8", ShareCodec::Vp8),
+            ("vp9", ShareCodec::Vp9),
+            ("av1", ShareCodec::Av1),
+        ] {
+            assert_eq!(settings(&format!("--share-codec {name}")).codec, codec);
+        }
+        for (name, quality) in [
+            ("balanced", ShareQuality::Balanced),
+            ("sharp", ShareQuality::Sharp),
+            ("smooth", ShareQuality::Smooth),
+        ] {
+            assert_eq!(
+                settings(&format!("--share-quality {name}")).quality,
+                quality
+            );
+        }
+        assert!(opts("--share-max-kbps 99").is_err());
+        assert!(opts("--upload-mbps 0").is_err());
+    }
+
+    #[test]
+    fn received_frames_are_reported() {
+        let c = ReceiveCounter::default();
+        assert!(!c.has_frames());
+        assert_eq!(c.report(), None);
+        c.on_frame(640, 360);
+        assert!(c.has_frames());
+        let first = c.report().unwrap();
+        assert!(
+            first.starts_with("640x360 ") && first.ends_with("(모두 1장)"),
+            "{first}"
+        );
+        // 10초 전에 1장이었던 것으로 하면 그 뒤 104장은 10.4fps (시험이 느리면 조금 적게)
+        *c.last_report.lock().unwrap() = Some((Instant::now() - Duration::from_secs(10), 1));
+        for _ in 0..104 {
+            c.on_frame(1280, 720);
+        }
+        let line = c.report().unwrap();
+        let fps: f64 = line
+            .strip_prefix("1280x720 ")
+            .and_then(|l| l.split_once("fps"))
+            .and_then(|(n, _)| n.parse().ok())
+            .unwrap();
+        assert!((5.0..=10.4).contains(&fps), "{line}");
+        assert!(line.ends_with("(모두 105장)"), "{line}");
+        assert_eq!(c.last_report.lock().unwrap().unwrap().1, 105);
+    }
+
+    #[test]
+    fn bmp_header_and_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.bmp");
+        // 위 절반은 검정, 아래 절반은 빨강인 6x4 그림
+        let mut frame = I420Buffer::new_black(6, 4);
+        {
+            let (sy, su, sv) = frame.strides();
+            let (y, u, v) = frame.data_mut();
+            y[2 * sy as usize..].fill(63);
+            u[su as usize..].fill(102);
+            v[sv as usize..].fill(240);
+        }
+        save_bmp(&frame, &path).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let int = |at: usize| i32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        let row = 20; // 6*3=18을 4의 배수로
+        assert_eq!(int(2) as usize, 54 + row * 4, "파일 크기");
+        assert_eq!((int(10), int(14)), (54, 40), "그림 시작, 머리 크기");
+        assert_eq!((int(18), int(22)), (6, -4), "음수 높이 = 위 줄부터");
+        assert_eq!(int(34) as usize, row * 4);
+        let pixel = |x: usize, y: usize| {
+            let at = 54 + y * row + x * 3;
+            [data[at], data[at + 1], data[at + 2]] // 파랑, 초록, 빨강
+        };
+        assert!(pixel(0, 0).iter().all(|c| *c < 8), "{:?}", pixel(0, 0));
+        for x in [0, 5] {
+            let [b, g, r] = pixel(x, 3);
+            assert!(r > 200 && g < 60 && b < 60, "{:?}", [b, g, r]);
+        }
+    }
+
+    #[test]
+    fn bmp_to_a_bad_path_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(save_bmp(&I420Buffer::new_black(2, 2), dir.path()).is_err());
     }
 
     #[test]

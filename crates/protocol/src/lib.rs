@@ -61,4 +61,19 @@ mod tests {
         assert!(!is_valid_room_name("a/b"));
         assert!(!is_valid_room_name(&"a".repeat(65)));
     }
+
+    #[test]
+    fn room_name_length_limits() {
+        assert!(is_valid_room_name("a"));
+        assert!(is_valid_room_name(&"가".repeat(MAX_ROOM_NAME_CHARS)));
+        assert!(!is_valid_room_name(&"가".repeat(MAX_ROOM_NAME_CHARS + 1)));
+    }
+
+    #[test]
+    fn limits_shared_by_server_and_app_do_not_change_by_accident() {
+        // 서버와 앱이 서로 다른 판이어도 같은 값을 써야 한다.
+        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(MAX_MESSAGE_BYTES, 65_536);
+        assert_eq!(MAX_ROOM_PEERS, 8);
+    }
 }

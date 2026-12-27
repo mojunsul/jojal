@@ -311,4 +311,66 @@ mod tests {
         assert!(k.set_peer_key("friend", 16, &good).is_err());
         assert!(k.set_peer_key("friend", 0, "abcd").is_err());
     }
+
+    #[test]
+    fn states_are_told_apart() {
+        use EncryptionState as S;
+        use MediaEncryption as M;
+        for (state, shown) in [
+            (S::Ok, Some(M::Ok)),
+            (S::KeyRatcheted, Some(M::Ok)),
+            (S::MissingKey, Some(M::MissingKey)),
+            (S::DecryptionFailed, Some(M::Failed)),
+            (S::InternalError, Some(M::Failed)),
+            (S::New, None),
+            (S::EncryptionFailed, None),
+        ] {
+            assert_eq!(M::from_state(state), shown, "{state:?}");
+        }
+        assert_eq!(M::Unknown.label(), "확인 전");
+        assert_eq!(M::Ok.label(), "종단 간 암호화됨");
+        assert_eq!(M::MissingKey.label(), "키 기다리는 중");
+        assert_eq!(M::Failed.label(), "풀기 실패");
+    }
+
+    #[test]
+    fn leaving_friend_is_forgotten() {
+        let keys = MediaKeys::new("나".into()).unwrap();
+        assert_eq!(keys.state_of("가"), MediaEncryption::Unknown);
+        for who in ["가", "나"] {
+            keys.states
+                .lock()
+                .unwrap()
+                .insert(who.into(), MediaEncryption::Ok);
+        }
+        assert_eq!(keys.state_of("가"), MediaEncryption::Ok);
+        keys.forget("가");
+        assert_eq!(keys.state_of("가"), MediaEncryption::Unknown);
+        assert_eq!(keys.state_of("나"), MediaEncryption::Ok);
+    }
+
+    #[test]
+    fn old_keys_are_not_kept() {
+        let mut keys = MediaKeys::new("나".into()).unwrap();
+        let t0 = Instant::now();
+        assert_eq!((keys.due(), keys.upcoming()), (None, None));
+        let (_, first) = keys.current();
+        let (i1, k1) = keys.rotate(t0).unwrap();
+        // 바꾸기 전에 또 바뀌면 다음 번호를 쓰고, 건너뛴 키는 버린다
+        let (i2, k2) = keys.rotate(t0).unwrap();
+        assert_eq!((i1, i2), (1, 2));
+        assert!(first != k1 && k1 != k2, "키는 매번 새로 만든다");
+        assert_eq!(keys.upcoming(), Some((2, k2)));
+        assert_eq!(keys.due(), Some(t0 + SWITCH_DELAY));
+        let held = |k: &MediaKeys| {
+            let mut v: Vec<_> = k.mine.keys().copied().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(held(&keys), [0, 2]);
+        assert_eq!(keys.take_due(t0 + SWITCH_DELAY), Some(2));
+        assert_eq!(held(&keys), [2]);
+        assert_eq!(keys.current(), (2, k2));
+        assert_eq!(keys.take_due(t0 + SWITCH_DELAY * 2), None);
+    }
 }

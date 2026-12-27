@@ -325,6 +325,11 @@ impl CallHandle {
     /// 연결 전에 시작해도 되고, 연결되면 상대에게 바로 보인다.
     /// 캡처 객체를 만드는 동안 잠깐 막힐 수 있으니 UI 스레드가 아닌 곳에서 부르는 것이 좋다.
     pub fn start_share(&self, config: CaptureConfig) -> Result<()> {
+        log::info!(
+            "화면 공유 시작: {}, {}fps",
+            config.target.label(),
+            config.fps
+        );
         let tx = self.commands.clone();
         let fps = config.fps;
         self.share.start(config, move |ev| {
@@ -443,6 +448,11 @@ const PLAN_WARMUP: Duration = Duration::from_secs(15);
 pub struct AudioDevices {
     pub microphones: Vec<String>,
     pub speakers: Vec<String>,
+}
+
+/// 대역폭이 모자라기 시작한 시각. 계속 모자라면 처음 시각을 남기고, 넉넉해지면 지운다.
+fn limited_since(limited: bool, since: Option<Instant>, now: Instant) -> Option<Instant> {
+    limited.then(|| since.unwrap_or(now))
 }
 
 /// 마이크와 스피커 목록을 읽는다.
@@ -565,79 +575,27 @@ pub async fn start_call(
             }
         };
 
-    let mut rtc_config = RtcConfiguration::default();
-    rtc_config.ice_servers = config
-        .ice_servers
-        .iter()
-        .map(|s| IceServer {
-            urls: s.urls.clone(),
-            username: s.username.clone(),
-            password: s.password.clone(),
-        })
-        .collect();
-    if config.hide_ip {
-        // 내 기기는 TURN 중계 후보만 모은다. 친구에게 내 공인·사설 IP가 담긴 후보가 가지 않는다.
-        rtc_config.ice_transport_type = IceTransportsType::Relay;
-    }
-
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (pc_tx, pc_rx) = mpsc::unbounded_channel();
     let share = LocalShare::new();
     let encoders = encoder_info_from(&factory);
     log::info!("영상 인코더: {encoders:?}");
-    let keys = MediaKeys::new(identity.public_key().to_string())?;
-    let engine = Engine {
-        hide_ip: config.hide_ip,
-        keys,
-        rekey: false,
-        factory,
-        rtc_config,
-        audio,
-        me: identity.public_key(),
-        signaling: joined.client,
+    let engine = Engine::new(
+        &identity,
         friends,
-        present: HashSet::new(),
-        order: Vec::new(),
-        announced_host: None,
-        banned: HashSet::new(),
-        quit: None,
-        sessions: HashMap::new(),
-        pending: HashMap::new(),
-        held: HashMap::new(),
-        server_lost: false,
-        generation: 0,
-        retry: HashMap::new(),
-        muted: false,
-        share: share.clone(),
-        sharing: false,
-        share_fps: crate::capture::DEFAULT_FPS,
-        share_settings: config.share.clone(),
-        encoders: encoders.clone(),
-        uplink: UplinkMeter::new(config.share.upload_bps),
-        announced_uplink: None,
-        peer_uplinks: HashMap::new(),
-        peer_turn: HashMap::new(),
-        announced_turn: Vec::new(),
-        share_size: None,
-        remote_sharing: HashSet::new(),
-        planner: Planner::new(),
-        share_started: None,
-        remote_plans: HashMap::new(),
-        forward: None,
-        forward_sink: Arc::new(forward::ForwardSink::default()),
-        last_keyframe: None,
-        probing: None,
-        probed: HashSet::new(),
-        last_probe: None,
-        limited_since: None,
-        capacity_forward: false,
-        retired: Vec::new(),
-        closing: false,
-        tone_task,
-        pc_tx,
-        events: events_tx,
-    };
+        &config,
+        EngineParts {
+            factory,
+            audio,
+            signaling: joined.client,
+            share: share.clone(),
+            encoders: encoders.clone(),
+            tone_task,
+            pc_tx,
+            events: events_tx,
+        },
+    )?;
     let task = tokio::spawn(engine.run(joined.peers, joined.events, cmd_rx, pc_rx));
     Ok((
         CallHandle {
@@ -832,6 +790,8 @@ struct Engine {
     last_probe: Option<(PublicKey, Instant)>,
     /// 화면을 보내는 연결이 대역폭 때문에 화질을 낮추기 시작한 시각
     limited_since: Option<Instant>,
+    /// 공유 시작 때 건 비트레이트 바닥을 풀 때
+    start_floor: crate::quality::StartFloor,
     /// 업로드가 모자라서 포워딩 중 (이번 공유 동안 이어 간다)
     capacity_forward: bool,
     /// 다 쓴 암호화 객체와 넘기던 트랙. libwebrtc가 아직 쓸 수 있어 통화가 끝날 때 버린다.
@@ -842,9 +802,104 @@ struct Engine {
     tone_task: Option<JoinHandle<()>>,
     pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
     events: mpsc::UnboundedSender<CallEvent>,
+    /// 시험에서 본다: 채널이 열려 있지 않아도 누구에게 무엇을 보내려 했는지
+    #[cfg(test)]
+    control_log: std::sync::Mutex<Vec<(PublicKey, ControlMessage)>>,
+}
+
+/// 엔진이 쓰는 것 중 바깥에서 만들어 넘기는 것.
+struct EngineParts {
+    factory: PeerConnectionFactory,
+    audio: EngineAudio,
+    signaling: SignalingClient,
+    share: Arc<LocalShare>,
+    encoders: EncoderInfo,
+    tone_task: Option<JoinHandle<()>>,
+    pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
+    events: mpsc::UnboundedSender<CallEvent>,
+}
+
+fn rtc_config(config: &CallConfig) -> RtcConfiguration {
+    let mut rtc_config = RtcConfiguration::default();
+    rtc_config.ice_servers = config
+        .ice_servers
+        .iter()
+        .map(|s| IceServer {
+            urls: s.urls.clone(),
+            username: s.username.clone(),
+            password: s.password.clone(),
+        })
+        .collect();
+    if config.hide_ip {
+        // 내 기기는 TURN 중계 후보만 모은다. 친구에게 내 공인·사설 IP가 담긴 후보가 가지 않는다.
+        rtc_config.ice_transport_type = IceTransportsType::Relay;
+    }
+    rtc_config
 }
 
 impl Engine {
+    fn new(
+        identity: &Identity,
+        friends: Friends,
+        config: &CallConfig,
+        parts: EngineParts,
+    ) -> Result<Self> {
+        Ok(Self {
+            hide_ip: config.hide_ip,
+            keys: MediaKeys::new(identity.public_key().to_string())?,
+            rekey: false,
+            factory: parts.factory,
+            rtc_config: rtc_config(config),
+            audio: parts.audio,
+            me: identity.public_key(),
+            signaling: parts.signaling,
+            friends,
+            present: HashSet::new(),
+            order: Vec::new(),
+            announced_host: None,
+            banned: HashSet::new(),
+            quit: None,
+            sessions: HashMap::new(),
+            pending: HashMap::new(),
+            held: HashMap::new(),
+            server_lost: false,
+            generation: 0,
+            retry: HashMap::new(),
+            muted: false,
+            share: parts.share,
+            sharing: false,
+            share_fps: crate::capture::DEFAULT_FPS,
+            share_settings: config.share.clone(),
+            encoders: parts.encoders,
+            uplink: UplinkMeter::new(config.share.upload_bps),
+            announced_uplink: None,
+            peer_uplinks: HashMap::new(),
+            peer_turn: HashMap::new(),
+            announced_turn: Vec::new(),
+            share_size: None,
+            remote_sharing: HashSet::new(),
+            planner: Planner::new(),
+            share_started: None,
+            remote_plans: HashMap::new(),
+            forward: None,
+            forward_sink: Arc::new(forward::ForwardSink::default()),
+            last_keyframe: None,
+            probing: None,
+            probed: HashSet::new(),
+            last_probe: None,
+            limited_since: None,
+            start_floor: Default::default(),
+            capacity_forward: false,
+            retired: Vec::new(),
+            closing: false,
+            #[cfg(test)]
+            control_log: Default::default(),
+            tone_task: parts.tone_task,
+            pc_tx: parts.pc_tx,
+            events: parts.events,
+        })
+    }
+
     async fn run(
         mut self,
         peers: Vec<PublicKey>,
@@ -1648,14 +1703,9 @@ impl Engine {
             // TURN(서버 PC)을 거치면 720p, 1.5Mbps까지만 보낸다 (#61).
             let height = self.share_size.map(|(_, h)| h).unwrap_or(0) as f64;
             let scale = (height / TURN_MAX_HEIGHT as f64).max(1.0);
-            (
-                self.share_settings
-                    .max_bitrate_bps
-                    .min(TURN_MAX_BITRATE_BPS),
-                scale,
-            )
+            (self.share_max_bitrate().min(TURN_MAX_BITRATE_BPS), scale)
         } else {
-            (self.share_settings.max_bitrate_bps, 1.0)
+            (self.share_max_bitrate(), 1.0)
         };
         for enc in &mut params.encodings {
             enc.max_bitrate = Some(max_bitrate);
@@ -1668,11 +1718,58 @@ impl Engine {
         }
     }
 
-    /// TURN으로 이어진 친구들의 화면 공유 크기 상한을 다시 맞춘다 (화면 크기가 바뀌었을 때).
-    fn apply_turn_caps(&self) {
-        for s in self.sessions.values().filter(|s| s.relayed) {
-            self.apply_video_params(&s.peer);
+    /// 공유를 시작할 때 혼잡 제어 추정을 다시 정한다.
+    ///
+    /// 통화 중 공유를 껐다 켜면 그 사이 소리만 보내 추정이 아주 낮아져 있어서, 그대로 두면
+    /// libwebrtc가 fps를 크게 깎고 늦게 되돌린다. 잰 업로드가 있으면 그 값으로 시작한다.
+    fn reset_share_start_bitrate(&mut self) {
+        let now = Instant::now();
+        let measured = self
+            .uplink
+            .current(now)
+            .and_then(|u| (u.basis != crate::relay::UplinkBasis::Rough).then_some(u.bps));
+        let viewers = self.sessions.values().filter(|s| s.connected).count();
+        let cap = self.share_max_bitrate();
+        for s in self.sessions.values() {
+            let start = crate::quality::share_start_bitrate(
+                measured,
+                viewers,
+                cap,
+                s.relayed.then_some(TURN_MAX_BITRATE_BPS),
+                self.share_settings.start_bitrate_bps,
+            );
+            log::info!(
+                "{}에게 공유 시작 비트레이트 {:.2}Mbps",
+                self.name(&s.peer),
+                start as f64 / 1e6
+            );
+            if let Err(e) = s.pc.set_bitrate(BitrateSettings {
+                min_bitrate_bps: Some(start),
+                start_bitrate_bps: Some(start),
+                max_bitrate_bps: None,
+            }) {
+                log::debug!("시작 비트레이트 설정 실패: {e:?}");
+            }
         }
+        self.start_floor.begin(now);
+    }
+
+    /// 공유 시작 때 건 비트레이트 바닥을 푼다 (그 뒤로는 혼잡 제어가 정한다).
+    fn lift_start_floor(&mut self) {
+        if !self.start_floor.take_expired(Instant::now()) {
+            return;
+        }
+        for s in self.sessions.values() {
+            if let Err(e) = s.pc.set_bitrate(BitrateSettings::default()) {
+                log::debug!("비트레이트 바닥 풀기 실패: {e:?}");
+            }
+        }
+    }
+
+    /// 지금 공유하는 화면 크기와 fps에서 친구 한 명에게 보낼 비트레이트 상한 (bps).
+    fn share_max_bitrate(&self) -> u64 {
+        self.share_settings
+            .max_bitrate_for(self.share_size, self.share_fps)
     }
 
     fn apply_video_params_all(&self) {
@@ -1722,6 +1819,7 @@ impl Engine {
         }
         if sharing {
             self.share_started = Some(Instant::now());
+            self.reset_share_start_bitrate();
         } else {
             self.share_started = None;
             self.planner.reset();
@@ -1740,12 +1838,13 @@ impl Engine {
         match ev {
             CaptureEvent::Started { width, height } => {
                 self.share_size = Some((width, height));
-                self.apply_turn_caps();
+                // 비트레이트 상한이 화면 크기를 따르고, TURN 쪽은 크기도 줄이므로 모두 다시 맞춘다.
+                self.apply_video_params_all();
                 self.emit(CallEvent::ShareStarted { width, height })
             }
             CaptureEvent::Resized { width, height } => {
                 self.share_size = Some((width, height));
-                self.apply_turn_caps();
+                self.apply_video_params_all();
                 self.emit(CallEvent::ShareResized { width, height })
             }
             CaptureEvent::Failed(reason) => {
@@ -1758,6 +1857,8 @@ impl Engine {
 
     /// 제어 채널이 열려 있으면 메시지를 보낸다 (안 열렸으면 열릴 때 지금 상태를 보낸다).
     fn send_control(&self, peer: &PublicKey, msg: &ControlMessage) {
+        #[cfg(test)]
+        self.control_log.lock().unwrap().push((*peer, msg.clone()));
         let Some(dc) = self
             .sessions
             .get(peer)
@@ -2215,6 +2316,7 @@ impl Engine {
 
     /// 연결마다 업로드 숫자를 읽어 내 업로드를 다시 재고, 바뀌었으면 알린다.
     async fn measure_uplink(&mut self) {
+        self.lift_start_floor();
         let links: Vec<(PublicKey, PeerConnection)> = self
             .sessions
             .values()
@@ -2227,7 +2329,7 @@ impl Engine {
                 continue;
             };
             let mut route_changed = false;
-            let max = self.share_settings.max_bitrate_bps;
+            let max = self.share_max_bitrate();
             if let Some(s) = self.sessions.get_mut(&peer) {
                 let cap = if s.relayed {
                     max.min(TURN_MAX_BITRATE_BPS)
@@ -2261,12 +2363,17 @@ impl Engine {
         }
         // 화면을 보내는 연결 중 하나라도 대역폭이 모자라면 그때부터 잰다.
         let limited = self.sharing && samples.iter().any(|s| s.video_limited);
-        match (limited, self.limited_since) {
-            (true, None) => self.limited_since = Some(Instant::now()),
-            (false, Some(_)) => self.limited_since = None,
+        let now = Instant::now();
+        let since = limited_since(limited, self.limited_since, now);
+        match (self.limited_since, since) {
+            (None, Some(_)) => log::info!("대역폭 때문에 화면 공유 화질을 낮추기 시작함"),
+            (Some(t), None) => log::info!(
+                "대역폭 때문에 낮춘 화면 공유 화질이 돌아옴 ({:.0}초 동안 낮춤)",
+                now.duration_since(t).as_secs_f64()
+            ),
             _ => {}
         }
-        let now = Instant::now();
+        self.limited_since = since;
         self.uplink.update(now, &samples);
         if let Some(up) = self.uplink.current(now) {
             let due = match &self.announced_uplink {
@@ -2318,7 +2425,7 @@ impl Engine {
         if viewers.is_empty() {
             return;
         }
-        let need = self.share_settings.max_bitrate_bps;
+        let need = self.share_max_bitrate();
         // 업로드를 직접 정하지 않았으면, 실제로 대역폭이 모자라 화질을 낮추는 것이 몇 초 이어질 때만
         // 업로드가 모자라다고 본다. 혼잡 제어의 추정값은 보내는 양을 따라 올라가서, 넉넉한 회선에서도
         // 시청자 수만큼 넉넉하게 나오지 않기 때문이다. 한 번 그래서 포워딩을 쓰면 이번 공유 동안은 이어 간다.
@@ -2526,32 +2633,4 @@ async fn add_candidate(pc: &PeerConnection, mid: &str, mline_index: i32, candida
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn relay_candidates_are_recognized() {
-        let relay = "candidate:1 1 udp 41885439 203.0.113.5 50000 typ relay raddr 0.0.0.0 rport 0";
-        let host = "candidate:2 1 udp 2122260223 192.168.0.10 54321 typ host generation 0";
-        let srflx = "candidate:3 1 udp 1686052607 198.51.100.7 6000 typ srflx raddr 192.168.0.10 rport 54321";
-        assert!(is_relay_candidate(relay));
-        assert!(!is_relay_candidate(host));
-        assert!(!is_relay_candidate(srflx));
-        assert!(!is_relay_candidate("garbage"));
-    }
-
-    #[test]
-    fn turn_server_is_required_to_hide_ip() {
-        let stun = IceServerConfig {
-            urls: vec!["stun:example.com:3478".into()],
-            ..Default::default()
-        };
-        let turn = IceServerConfig {
-            urls: vec!["turn:example.com:3478?transport=udp".into()],
-            ..Default::default()
-        };
-        assert!(!has_turn_server(&[]));
-        assert!(!has_turn_server(std::slice::from_ref(&stun)));
-        assert!(has_turn_server(&[stun, turn]));
-    }
-}
+mod tests;

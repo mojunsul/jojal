@@ -18,7 +18,7 @@ use jojal_core::Identity;
 use serde::Serialize;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-use crate::probe::ProcessProbe;
+use crate::probe::{average, ProcessProbe};
 use crate::share::{QualityArgs, ShareArgs};
 
 #[derive(clap::Args, Debug)]
@@ -66,11 +66,15 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
     }
     let capture = args.share.to_config();
     let settings = args.quality.to_settings();
+    let cap = match args.quality.max_kbps {
+        Some(k) => format!("최대 {k}kbps"),
+        None => "화면 크기에 맞춘 최대 비트레이트".to_owned(),
+    };
     println!(
-        "컴퓨터 안에서 {}을(를) {}fps, 최대 {}kbps로 공유해 {}초 재요",
+        "컴퓨터 안에서 {}을(를) {}fps, {}로 공유해 {}초 재요",
         capture.target.label(),
         capture.fps,
-        args.quality.max_kbps,
+        cap,
         args.seconds
     );
     if capture.target == CaptureTarget::Picker {
@@ -104,8 +108,12 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
         config(settings.clone()),
     )
     .await?;
-    let (receiver, receiver_events) =
-        start_call(b_id.clone(), friends("보내는쪽", &a_id)?, config(settings)).await?;
+    let (receiver, receiver_events) = start_call(
+        b_id.clone(),
+        friends("보내는쪽", &a_id)?,
+        config(settings.clone()),
+    )
+    .await?;
     println!("영상 인코더: {:?}", sender.video_encoders());
 
     let mut sender_events = sender_events;
@@ -136,7 +144,6 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
     let mut cpu = Vec::new();
     let mut mem = 0f32;
     let mut sends: Vec<CallStats> = Vec::new();
-    let mut limited = Vec::new();
     let mut last_recv = CallStats::default();
     let total = Duration::from_secs(args.seconds);
     while started.elapsed() < total {
@@ -164,11 +171,6 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
         if let Some(line) = r.recv_line() {
             println!("[받기]   {line}");
         }
-        if let Some(v) = &s.video_send {
-            if !v.limited_by.is_empty() && !limited.contains(&v.limited_by) {
-                limited.push(v.limited_by.clone());
-            }
-        }
         sends.push(s);
         last_recv = r;
     }
@@ -177,35 +179,15 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
     let received_frames = *received_rx.borrow() - frames_at_start;
     sender.stop_share();
 
-    let sends: Vec<_> = sends.iter().filter_map(|s| s.video_send.clone()).collect();
-    if sends.is_empty() {
-        bail!("보내는 통계가 없어요 (화면이 찍히지 않았을 수 있어요)");
-    }
-    let avg = |f: &dyn Fn(&jojal_core::quality::VideoSendStats) -> f64| {
-        sends.iter().map(f).sum::<f64>() / sends.len() as f64
-    };
-    let last = sends.last().cloned().unwrap_or_default();
-    let recv = last_recv.video_recv.unwrap_or_default();
+    let summary = summarize(&sends, &last_recv, received_frames, measured)?;
     let report = Report {
         source: capture.target.label(),
-        seconds: measured,
-        width: last.width,
-        height: last.height,
-        send_fps: avg(&|s| s.fps),
-        send_mbps: avg(&|s| s.bitrate_bps) / 1e6,
-        max_mbps: args.quality.max_kbps as f64 / 1000.0,
-        codec: last.codec.clone(),
-        encoder: last.encoder.clone(),
-        hardware_encoder: last.hardware,
-        decoder: recv.decoder,
-        received_fps: received_frames as f64 / measured,
-        limited_by: limited,
-        cpu_percent: if cpu.is_empty() {
-            f32::NAN
-        } else {
-            cpu.iter().sum::<f32>() / cpu.len() as f32
-        },
+        max_mbps: settings.max_bitrate_for(Some((summary.width, summary.height)), capture.fps)
+            as f64
+            / 1e6,
+        cpu_percent: average(&cpu),
         memory_mb: mem,
+        ..summary
     };
     println!();
     println!("== 결과 ({:.0}초) ==", report.seconds);
@@ -249,6 +231,44 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
     Ok(())
 }
 
+/// 2초마다 읽은 통계를 결과로 줄인다. 속도는 평균, 크기와 인코더는 마지막 값을 쓴다.
+fn summarize(
+    sends: &[CallStats],
+    last_recv: &CallStats,
+    received_frames: u64,
+    seconds: f64,
+) -> Result<Report> {
+    let sends: Vec<_> = sends.iter().filter_map(|s| s.video_send.as_ref()).collect();
+    let Some(last) = sends.last() else {
+        bail!("보내는 통계가 없어요 (화면이 찍히지 않았을 수 있어요)");
+    };
+    let count = sends.len() as f64;
+    let mut limited_by: Vec<String> = Vec::new();
+    for s in &sends {
+        if !s.limited_by.is_empty() && !limited_by.contains(&s.limited_by) {
+            limited_by.push(s.limited_by.clone());
+        }
+    }
+    Ok(Report {
+        seconds,
+        width: last.width,
+        height: last.height,
+        send_fps: sends.iter().map(|s| s.fps).sum::<f64>() / count,
+        send_mbps: sends.iter().map(|s| s.bitrate_bps).sum::<f64>() / count / 1e6,
+        codec: last.codec.clone(),
+        encoder: last.encoder.clone(),
+        hardware_encoder: last.hardware,
+        decoder: last_recv
+            .video_recv
+            .as_ref()
+            .map(|r| r.decoder.clone())
+            .unwrap_or_default(),
+        received_fps: received_frames as f64 / seconds,
+        limited_by,
+        ..Report::default()
+    })
+}
+
 async fn close(handle: CallHandle) {
     let _ = tokio::time::timeout(Duration::from_secs(3), handle.hang_up()).await;
 }
@@ -283,5 +303,82 @@ async fn receive(mut events: UnboundedReceiver<CallEvent>, count: tokio::sync::w
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jojal_core::quality::{VideoRecvStats, VideoSendStats};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    fn sent(fps: f64, mbps: f64, limited_by: &str, width: u32) -> CallStats {
+        CallStats {
+            video_send: Some(VideoSendStats {
+                fps,
+                bitrate_bps: mbps * 1e6,
+                limited_by: limited_by.into(),
+                width,
+                height: 720,
+                codec: "VP8".into(),
+                encoder: format!("인코더{width}"),
+                hardware: true,
+                ..VideoSendStats::default()
+            }),
+            ..CallStats::default()
+        }
+    }
+
+    #[test]
+    fn summary_averages_rates_and_keeps_the_last_shape() {
+        let sends = [
+            CallStats::default(), // 아직 영상 통계가 없던 때는 세지 않는다
+            sent(30.0, 3.0, "bandwidth", 1920),
+            sent(10.0, 1.0, "bandwidth", 640),
+            sent(20.0, 2.0, "", 1280),
+            sent(20.0, 2.0, "cpu", 1280),
+        ];
+        let recv = CallStats {
+            video_recv: Some(VideoRecvStats {
+                decoder: "디코더".into(),
+                ..VideoRecvStats::default()
+            }),
+            ..CallStats::default()
+        };
+        let r = summarize(&sends, &recv, 100, 4.0).unwrap();
+        assert_eq!((r.send_fps, r.send_mbps, r.received_fps), (20.0, 2.0, 25.0));
+        assert_eq!((r.width, r.height, r.seconds), (1280, 720, 4.0));
+        assert_eq!(
+            (r.codec.as_str(), r.encoder.as_str()),
+            ("VP8", "인코더1280")
+        );
+        assert!(r.hardware_encoder);
+        assert_eq!(r.decoder, "디코더");
+        assert_eq!(r.limited_by, ["bandwidth", "cpu"], "까닭은 한 번씩만");
+    }
+
+    #[test]
+    fn nothing_sent_is_an_error_not_a_zero_result() {
+        assert!(summarize(&[CallStats::default()], &CallStats::default(), 0, 4.0).is_err());
+    }
+
+    #[tokio::test]
+    async fn waits_until_connected_or_the_call_ends() {
+        let (tx, mut rx) = unbounded_channel();
+        tx.send(CallEvent::WaitingForFriend).unwrap();
+        tx.send(CallEvent::Connected {
+            name: "가".into(),
+            elapsed: Duration::ZERO,
+        })
+        .unwrap();
+        tx.send(CallEvent::Stopped {
+            reason: "꺼짐".into(),
+        })
+        .unwrap();
+        wait_connected(&mut rx).await.unwrap();
+        let e = wait_connected(&mut rx).await.unwrap_err();
+        assert!(e.to_string().contains("꺼짐"), "{e}");
+        drop(tx);
+        assert!(wait_connected(&mut rx).await.is_err());
     }
 }

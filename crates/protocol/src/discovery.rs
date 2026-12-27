@@ -68,4 +68,23 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn query_starts_with_its_name_and_is_padded_with_zeros() {
+        assert!(QUERY.starts_with(b"jojal-find-v1\0"));
+        assert!(QUERY[14..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn answers_of_other_versions_or_too_long_are_ignored() {
+        let ok = Answer::new(1, "s".repeat(64));
+        assert_eq!(Answer::from_bytes(&ok.to_bytes()), Some(ok));
+        let long = Answer::new(1, "s".repeat(65));
+        assert_eq!(Answer::from_bytes(&long.to_bytes()), None);
+        let newer = Answer {
+            jojal: 2,
+            ..Answer::new(1, "s")
+        };
+        assert_eq!(Answer::from_bytes(&newer.to_bytes()), None);
+    }
 }
