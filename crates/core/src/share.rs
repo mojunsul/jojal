@@ -257,4 +257,109 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn every_control_message_keeps_its_wire_name() {
+        use ControlMessage as C;
+        // 옛 버전과 이야기하려면 이름과 칸이 바뀌면 안 된다
+        for (message, json) in [
+            (
+                C::Key {
+                    index: 3,
+                    key: "ab".into(),
+                },
+                r#"{"type":"key","index":3,"key":"ab"}"#,
+            ),
+            (C::Kick { key: "k".into() }, r#"{"type":"kick","key":"k"}"#),
+            (
+                C::Relay {
+                    epoch: 1,
+                    forwarder: None,
+                    via: vec![],
+                    short: true,
+                },
+                r#"{"type":"relay","epoch":1,"forwarder":null,"via":[],"short":true}"#,
+            ),
+            (C::KeyFrame, r#"{"type":"key_frame"}"#),
+            (
+                C::Forwarding {
+                    epoch: 2,
+                    refused: vec!["k".into()],
+                },
+                r#"{"type":"forwarding","epoch":2,"refused":["k"]}"#,
+            ),
+            (C::ProbeRequest, r#"{"type":"probe_request"}"#),
+            (C::Bye, r#"{"type":"bye"}"#),
+            (
+                C::ProbeStart { bytes: 5 },
+                r#"{"type":"probe_start","bytes":5}"#,
+            ),
+            (
+                C::ProbeResult { bps: 6 },
+                r#"{"type":"probe_result","bps":6}"#,
+            ),
+        ] {
+            assert_eq!(String::from_utf8(message.encode()).unwrap(), json);
+            assert_eq!(C::decode(json.as_bytes()), Some(message));
+        }
+    }
+
+    #[test]
+    fn control_message_size_limit_is_exact() {
+        let mut data = ControlMessage::Bye.encode();
+        data.resize(MAX_CONTROL_BYTES, b' ');
+        assert_eq!(ControlMessage::decode(&data), Some(ControlMessage::Bye));
+        data.push(b' ');
+        assert_eq!(ControlMessage::decode(&data), None);
+        assert_eq!(MAX_CONTROL_BYTES, 4096);
+    }
+
+    fn pattern(fps: u32) -> CaptureConfig {
+        CaptureConfig {
+            target: crate::capture::CaptureTarget::TestPattern {
+                width: 64,
+                height: 64,
+            },
+            fps,
+            ..CaptureConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn sharing_starts_restarts_and_stops() {
+        let share = LocalShare::new();
+        assert!(!share.is_sharing());
+        assert_eq!(share.counters(), None);
+        assert!(!share.stop(), "공유 중이 아니면 멈출 것도 없다");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        share
+            .start(pattern(60), move |e| {
+                let _ = tx.send(e);
+            })
+            .unwrap();
+        assert!(share.is_sharing());
+        let wait = std::time::Duration::from_secs(10);
+        assert_eq!(
+            rx.recv_timeout(wait).unwrap(),
+            CaptureEvent::Started {
+                width: 64,
+                height: 64
+            }
+        );
+        // 시작을 알린 바로 뒤에 장 수를 센다
+        while share.counters().unwrap().frames == 0 {
+            std::thread::yield_now();
+        }
+
+        // 다시 시작하면 앞의 캡처는 끝난다 (알림 통로가 닫힘)
+        share.start(pattern(1), |_| {}).unwrap();
+        assert!(rx.recv_timeout(wait).is_err());
+        assert!(share.is_sharing());
+        assert!(share.stop());
+        assert!(!share.is_sharing());
+        // 시작하지 못하면 공유 중으로 남지 않는다
+        assert!(share.start(pattern(0), |_| {}).is_err());
+        assert!(!share.is_sharing());
+    }
 }

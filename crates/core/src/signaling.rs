@@ -235,16 +235,6 @@ impl SignalingClient {
         })
     }
 
-    /// 내 공개키.
-    pub fn me(&self) -> PublicKey {
-        self.inner.identity.public_key()
-    }
-
-    /// 이번 실행의 세션 값.
-    pub fn session(&self) -> &str {
-        &self.inner.session
-    }
-
     /// `to`에게 시그널을 서명해서 보낸다.
     pub fn send(&self, to: PublicKey, body: SignalBody) -> Result<()> {
         let inner = &self.inner;
@@ -262,6 +252,28 @@ impl SignalingClient {
             .out
             .send(ClientMessage::Relay { to, envelope })
             .map_err(|_| anyhow!("시그널링 연결이 끊김"))
+    }
+
+    /// 서버 없이, 보낸 메시지를 바로 꺼내 볼 수 있는 클라이언트.
+    #[cfg(test)]
+    pub(crate) fn detached(
+        identity: Arc<Identity>,
+        room: &str,
+    ) -> (Self, mpsc::UnboundedReceiver<ClientMessage>) {
+        let (out, sent) = mpsc::unbounded_channel();
+        let inner = Inner {
+            identity,
+            room: room.to_owned(),
+            session: random_hex().unwrap(),
+            seq: AtomicU64::new(0),
+            out,
+        };
+        (
+            Self {
+                inner: Arc::new(inner),
+            },
+            sent,
+        )
     }
 }
 
@@ -347,5 +359,161 @@ mod tests {
         assert!(wait > Duration::from_millis(90) && wait <= Duration::from_millis(100));
         // 0.1초 지나면 하나 더 보낼 수 있다.
         assert!(p.wait(start + Duration::from_millis(101)).is_zero());
+    }
+
+    #[test]
+    fn pacer_does_not_save_up_more_than_the_burst() {
+        let start = Instant::now();
+        let mut p = Pacer::new(10.0, 3.0);
+        p.last = start;
+        let later = start + Duration::from_secs(60);
+        for _ in 0..3 {
+            assert!(p.wait(later).is_zero());
+            p.take(later);
+        }
+        assert_eq!(p.wait(later), Duration::from_millis(100));
+        // 반만 찼으면 반만 기다린다
+        assert_eq!(
+            p.wait(later + Duration::from_millis(50)),
+            Duration::from_millis(50)
+        );
+    }
+
+    #[test]
+    fn random_values_and_the_clock() {
+        let (a, b) = (random_hex().unwrap(), random_hex().unwrap());
+        assert_eq!(a.len(), 24);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+        // 2020년 뒤의 밀리초
+        assert!((1_577_836_800_000..10_000_000_000_000).contains(&now_ms()));
+    }
+
+    type Incoming = Result<Message, tokio_tungstenite::tungstenite::Error>;
+
+    async fn read(messages: Vec<Incoming>) -> Result<ServerMessage> {
+        recv(&mut futures_util::stream::iter(messages)).await
+    }
+
+    #[tokio::test]
+    async fn server_reply_is_read_past_pings() {
+        let peer = Identity::generate().unwrap().public_key();
+        let text = serde_json::to_string(&ServerMessage::PeerLeft { peer }).unwrap();
+        let got = read(vec![
+            Ok(Message::Ping(vec![1].into())),
+            Ok(Message::text(text)),
+        ])
+        .await;
+        assert_eq!(got.unwrap(), ServerMessage::PeerLeft { peer });
+        for end in [
+            vec![],
+            vec![Ok(Message::Close(None))],
+            vec![Ok(Message::text("{"))],
+            vec![Err(tokio_tungstenite::tungstenite::Error::ConnectionClosed)],
+        ] {
+            assert!(read(end).await.is_err());
+        }
+    }
+
+    #[test]
+    fn signals_are_signed_numbered_and_meant_for_one_person() {
+        let me = Arc::new(Identity::generate().unwrap());
+        let you = Identity::generate().unwrap().public_key();
+        let (client, mut sent) = SignalingClient::detached(me.clone(), "방");
+        let mut guard = ReplayGuard::new(you, "방");
+        for expected in 1..=2 {
+            client.send(you, SignalBody::Bye).unwrap();
+            let ClientMessage::Relay { to, envelope } = sent.try_recv().unwrap() else {
+                panic!("전달 메시지여야 함");
+            };
+            assert_eq!(to, you);
+            let s = guard.open(&envelope, &me.public_key(), now_ms()).unwrap();
+            assert_eq!(s.seq, expected);
+            assert_eq!(s.session, client.inner.session);
+            assert_eq!(s.body, SignalBody::Bye);
+        }
+        drop(sent);
+        assert!(client.send(you, SignalBody::Bye).is_err());
+    }
+
+    #[tokio::test]
+    async fn bad_room_name_is_refused_before_connecting() {
+        let me = Arc::new(Identity::generate().unwrap());
+        // 접속했다면 주소가 틀렸다는 다른 오류가 난다
+        let e = match SignalingClient::connect("주소 아님", "빈 칸", me).await {
+            Ok(_) => panic!("들어가면 안 됨"),
+            Err(e) => e,
+        };
+        assert!(e.to_string().contains("방 이름"), "{e}");
+    }
+
+    /// 접속 하나에 정해진 말을 하는 가짜 서버. 첫 말은 접속하자마자, 다음 말은 하나 받을 때마다 한다.
+    async fn fake_server(says: Vec<ServerMessage>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            for m in says {
+                let text = serde_json::to_string(&m).unwrap();
+                let _ = ws.send(Message::text(text)).await;
+                let _ = ws.next().await;
+            }
+        });
+        url
+    }
+
+    fn challenge(protocol: u32) -> ServerMessage {
+        ServerMessage::Challenge {
+            protocol,
+            nonce: "n".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn server_of_another_version_is_refused() {
+        let url = fake_server(vec![challenge(PROTOCOL_VERSION)]).await;
+        assert_eq!(open(&url).await.unwrap().1, "n");
+        let url = fake_server(vec![challenge(PROTOCOL_VERSION + 1)]).await;
+        let e = open(&url).await.unwrap_err().to_string();
+        assert!(e.contains("업데이트"), "{e}");
+        let url = fake_server(vec![ServerMessage::PeerLeft {
+            peer: Identity::generate().unwrap().public_key(),
+        }])
+        .await;
+        assert!(open(&url).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn revocation_counts_only_when_the_server_took_that_key() {
+        let lost = Identity::generate().unwrap();
+        let other = Identity::generate().unwrap().public_key();
+        let revocation = Revocation::create(&lost, now_ms());
+        let hello = challenge(PROTOCOL_VERSION);
+        let took = |key| ServerMessage::Revoked { key };
+        let url = fake_server(vec![hello.clone(), took(revocation.key)]).await;
+        submit_revocation(&url, &revocation).await.unwrap();
+        let url = fake_server(vec![hello.clone(), took(other)]).await;
+        assert!(submit_revocation(&url, &revocation).await.is_err());
+        let refused = ServerMessage::Error {
+            code: ErrorCode::BadSignature,
+            message: "서명이 틀림".into(),
+        };
+        let url = fake_server(vec![hello, refused]).await;
+        let e = submit_revocation(&url, &revocation).await.unwrap_err();
+        assert!(e.to_string().contains("서명이 틀림"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn revoked_key_cannot_enter_a_room_any_more() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(jojal_signaling::serve(listener, Default::default()));
+        let lost = Arc::new(Identity::generate().unwrap());
+        let joined = SignalingClient::connect(&url, "room", lost.clone()).await;
+        assert!(joined.is_ok());
+        let revocation = Revocation::create(&lost, now_ms());
+        submit_revocation(&url, &revocation).await.unwrap();
+        assert!(SignalingClient::connect(&url, "room", lost).await.is_err());
     }
 }

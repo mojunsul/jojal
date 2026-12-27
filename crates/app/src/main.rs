@@ -24,6 +24,8 @@ mod notify;
 mod settings;
 mod share;
 mod stats;
+#[cfg(test)]
+mod testing;
 mod video;
 
 use std::cell::RefCell;
@@ -34,7 +36,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use jojal_core::call::{list_audio_devices, AudioMode};
+use jojal_core::call::{list_audio_devices, AudioDevices, AudioMode};
 use jojal_core::profile::Profile;
 use slint::{ComponentHandle, Model, ModelRc, RenderingState, SharedString, VecModel};
 
@@ -244,29 +246,7 @@ fn run(args: Args, home: &Home) -> Result<i32> {
         let saved = saved.clone();
         rt.spawn_blocking(move || {
             let devices = list_audio_devices().unwrap_or_default();
-            let _ = weak.upgrade_in_event_loop(move |w| {
-                let with_default = |names: &[String]| {
-                    let mut v: Vec<SharedString> = vec!["기본 장치".into()];
-                    v.extend(names.iter().map(|n| SharedString::from(n.as_str())));
-                    v
-                };
-                let pick = |names: &[String], wanted: &str| {
-                    names
-                        .iter()
-                        .position(|n| n == wanted)
-                        .map(|i| i as i32 + 1)
-                        .unwrap_or(0)
-                };
-                w.set_microphones(ModelRc::new(VecModel::from(with_default(
-                    &devices.microphones,
-                ))));
-                w.set_speakers(ModelRc::new(VecModel::from(with_default(
-                    &devices.speakers,
-                ))));
-                w.set_mic_index(pick(&devices.microphones, &saved.microphone));
-                w.set_speaker_index(pick(&devices.speakers, &saved.speaker));
-                DEVICES.with(|d| *d.borrow_mut() = devices);
-            });
+            let _ = weak.upgrade_in_event_loop(move |w| show_devices(&w, devices, &saved));
         });
     }
 
@@ -394,7 +374,7 @@ fn run(args: Args, home: &Home) -> Result<i32> {
 
 thread_local! {
     /// 장치 목록 (UI 스레드 전용). 콤보 박스 번호를 장치 번호로 바꿀 때 쓴다.
-    static DEVICES: RefCell<jojal_core::call::AudioDevices> = RefCell::default();
+    static DEVICES: RefCell<AudioDevices> = RefCell::default();
 }
 
 /// 그리기 방식을 고른다. GPU가 안 되면 CPU 그리기로 바꾼다.
@@ -415,6 +395,27 @@ fn select_renderer(wanted: Renderer) -> Result<Renderer> {
         }
         Err(e) => bail!("화면을 열 수 없어요: {e}"),
     }
+}
+
+/// 장치 목록을 보여 주고, 지난번에 고른 장치를 다시 고른다. 없어졌으면 기본 장치.
+fn show_devices(w: &AppWindow, devices: AudioDevices, saved: &AppSettings) {
+    let with_default = |names: &[String]| {
+        let mut v: Vec<SharedString> = vec!["기본 장치".into()];
+        v.extend(names.iter().map(|n| SharedString::from(n.as_str())));
+        ModelRc::new(VecModel::from(v))
+    };
+    let pick = |names: &[String], wanted: &str| {
+        names
+            .iter()
+            .position(|n| n == wanted)
+            .map(|i| i as i32 + 1)
+            .unwrap_or(0)
+    };
+    w.set_microphones(with_default(&devices.microphones));
+    w.set_speakers(with_default(&devices.speakers));
+    w.set_mic_index(pick(&devices.microphones, &saved.microphone));
+    w.set_speaker_index(pick(&devices.speakers, &saved.speaker));
+    DEVICES.with(|d| *d.borrow_mut() = devices);
 }
 
 /// 고른 장치로 소리 설정을 만들고, 다음에 켤 때를 위해 저장한다.
@@ -706,4 +707,243 @@ fn print_report(r: &BenchReport) {
             "끊김 있음"
         }
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::*;
+    use crate::testing::{on_ui, window, TempDir};
+
+    #[test]
+    fn sizes_are_even_and_in_range() {
+        assert_eq!(parse_size("1920x1080"), Ok((1920, 1080)));
+        assert_eq!(parse_size(" 64 X 64 "), Ok((64, 64)));
+        assert_eq!(parse_size("7680x4320"), Ok((7680, 4320)));
+        for bad in [
+            "1920",
+            "ax2",
+            "2xb",
+            "62x64",
+            "64x62",
+            "7682x4320",
+            "7680x4322",
+            "1921x1080",
+            "1920x1081",
+        ] {
+            assert!(parse_size(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn command_line() {
+        use clap::CommandFactory;
+        Args::command().debug_assert();
+        let a = Args::parse_from(["jojal-app"]);
+        assert_eq!((a.renderer, a.source), (Renderer::Gpu, Source::Synthetic));
+        assert_eq!((a.size, a.fps, a.seconds), ((1920, 1080), 30, 15));
+        let fails = |args: &[&str]| Args::try_parse_from([&["jojal-app"], args].concat()).is_err();
+        assert!(fails(&["--bench", "--test-person"]));
+        assert!(fails(&["--fps", "0"]) && fails(&["--fps", "241"]));
+        assert!(!fails(&["--renderer", "software", "--source", "loopback"]));
+    }
+
+    #[test]
+    fn renderers() {
+        assert_eq!(Renderer::Gpu.slint_name(), "femtovg");
+        assert_eq!(Renderer::Software.slint_name(), "software");
+        assert!(Renderer::Gpu.is_gpu() && !Renderer::Software.is_gpu());
+        assert!(Renderer::Gpu.label().starts_with("GPU"));
+        assert!(Renderer::Software.label().starts_with("CPU"));
+    }
+
+    #[test]
+    fn home_is_a_full_path_and_a_test_person_gets_a_name() {
+        let dir = TempDir::new();
+        let path = dir.0.to_str().unwrap();
+        let home = open_home(&Args::parse_from(["jojal-app", "--home", path])).unwrap();
+        assert_eq!((home.dir(), home.person), (dir.0.clone(), 1));
+        assert!(std::path::absolute("x").unwrap().is_absolute());
+
+        let me = Profile::at(&dir.0);
+        let mut social = me.load_social();
+        social.nickname = "동동".into();
+        social.servers = vec!["ws://10.0.0.2:8787".into()];
+        social.lan = false;
+        me.save_social(&social).unwrap();
+
+        let test = open_home(&Args::parse_from([
+            "jojal-app",
+            "--home",
+            path,
+            "--test-person",
+        ]));
+        let test = test.unwrap();
+        assert_eq!(test.person, 2);
+        let profile = Profile::at(test.dir());
+        name_test_person(&test, &profile).unwrap();
+        let mut named = profile.load_social();
+        assert_eq!(named.nickname, "시험용 2");
+        assert_eq!((&named.servers, named.lan), (&social.servers, false));
+
+        // 스스로 바꾼 닉네임과 서버는 다음에 열어도 그대로다
+        named.nickname = "바꿈".into();
+        named.servers.clear();
+        profile.save_social(&named).unwrap();
+        name_test_person(&test, &profile).unwrap();
+        assert_eq!(profile.load_social().nickname, "바꿈");
+        assert!(profile.load_social().servers.is_empty());
+    }
+
+    fn devices() -> AudioDevices {
+        AudioDevices {
+            microphones: vec!["마이크 가".into(), "마이크 나".into()],
+            speakers: vec!["스피커 가".into(), "스피커 나".into()],
+        }
+    }
+
+    #[test]
+    fn last_devices_are_chosen_again() {
+        on_ui(|| {
+            let w = window();
+            let mut saved = AppSettings {
+                microphone: "마이크 나".into(),
+                speaker: "빠진 스피커".into(),
+                ..AppSettings::default()
+            };
+            show_devices(&w, devices(), &saved);
+            let names: Vec<_> = w.get_microphones().iter().collect();
+            assert_eq!(names, ["기본 장치", "마이크 가", "마이크 나"]);
+            assert_eq!(w.get_speakers().row_count(), 3);
+            assert_eq!((w.get_mic_index(), w.get_speaker_index()), (2, 0));
+            saved.microphone.clear();
+            saved.speaker = "스피커 가".into();
+            show_devices(&w, devices(), &saved);
+            assert_eq!((w.get_mic_index(), w.get_speaker_index()), (0, 1));
+        });
+    }
+
+    #[test]
+    fn audio_choice_is_used_and_remembered() {
+        on_ui(|| {
+            let (w, dir) = (window(), TempDir::new());
+            show_devices(&w, devices(), &AppSettings::default());
+            w.set_server_url(" ws://a ".into());
+            w.set_room(" 우리방 ".into());
+            let device = |mic, speaker| AudioMode::Device { mic, speaker };
+            assert_eq!(read_audio(&w, &dir.0), device(None, None));
+            assert_eq!(AppSettings::load(&dir.0).microphone, "");
+
+            w.set_mic_index(2);
+            w.set_speaker_index(1);
+            assert_eq!(read_audio(&w, &dir.0), device(Some(1), Some(0)));
+            let mut want = AppSettings {
+                server_url: "ws://a".into(),
+                room: "우리방".into(),
+                microphone: "마이크 나".into(),
+                speaker: "스피커 가".into(),
+                tone_mode: false,
+            };
+            assert_eq!(AppSettings::load(&dir.0), want);
+
+            w.set_tone_mode(true);
+            let tone = AudioMode::Tone {
+                hz: 440,
+                speaker: Some(0),
+            };
+            assert_eq!(read_audio(&w, &dir.0), tone);
+            want.tone_mode = true;
+            assert_eq!(AppSettings::load(&dir.0), want);
+        });
+    }
+
+    #[test]
+    fn a_new_call_starts_with_an_empty_chat() {
+        on_ui(|| {
+            let (w, dir) = (window(), TempDir::new());
+            let chat = w.get_chat();
+            let model = chat.as_any().downcast_ref::<VecModel<ChatLine>>().unwrap();
+            model.push(ChatLine::default());
+            w.set_call_phase("in-call".into());
+            read_audio(&w, &dir.0);
+            assert_eq!(model.row_count(), 1, "통화 중 친구를 더 부를 때는 남음");
+            w.set_call_phase("idle".into());
+            read_audio(&w, &dir.0);
+            assert_eq!(model.row_count(), 0);
+        });
+    }
+
+    #[test]
+    fn call_buttons_send_commands() {
+        on_ui(|| {
+            let (w, dir) = (window(), TempDir::new());
+            let (tx, mut commands) = unbounded_channel();
+            wire_call(&w, &tx, &Profile::at(&dir.0));
+            let tone = AudioMode::Tone {
+                hz: 440,
+                speaker: None,
+            };
+            w.set_tone_mode(true);
+            w.set_muted(true);
+
+            for (server, room) in [("ws://a", " "), ("", "방")] {
+                w.set_server_url(server.into());
+                w.set_room(room.into());
+                w.invoke_start_call();
+                assert!(commands.try_recv().is_err());
+                assert_eq!(w.get_status_text(), "서버 주소와 방 이름을 넣어 주세요");
+            }
+            w.set_server_url("ws://a ".into());
+            w.invoke_start_call();
+            assert!(matches!(commands.try_recv(),
+                Ok(UiCommand::Start { server_url, room, audio, muted: true })
+                if server_url == "ws://a" && room == "방" && audio == tone));
+
+            w.invoke_call_friend("나래".into());
+            assert!(matches!(commands.try_recv(),
+                Ok(UiCommand::CallFriend { name, audio, muted: true })
+                if name == "나래" && audio == tone));
+            w.set_muted(false);
+            w.invoke_answer_call("c1".into(), true);
+            assert!(matches!(commands.try_recv(),
+                Ok(UiCommand::AnswerCall { call, accept: true, audio, muted: false })
+                if call == "c1" && audio == tone));
+
+            w.invoke_hang_up();
+            assert!(matches!(commands.try_recv(), Ok(UiCommand::HangUp)));
+            w.invoke_set_muted(true);
+            assert!(matches!(commands.try_recv(), Ok(UiCommand::SetMuted(true))));
+            w.invoke_send_chat("  ".into());
+            assert!(commands.try_recv().is_err(), "빈 채팅은 보내지 않음");
+            w.invoke_send_chat(" 안녕 ".into());
+            assert!(matches!(commands.try_recv(), Ok(UiCommand::SendChat(t)) if t == "안녕"));
+        });
+    }
+
+    #[test]
+    fn window_says_who_it_is() {
+        on_ui(|| {
+            let dir = TempDir::new();
+            let w = window();
+            let before = w.get_status_text();
+            let me = Home::open(dir.0.clone(), false).unwrap();
+            wire_desktop(&w, &me);
+            assert_eq!(w.get_build_label(), desktop::build_label().as_str());
+            assert_eq!(
+                (w.get_person_label(), w.get_status_text()),
+                ("".into(), before)
+            );
+
+            // 같은 폴더로 한 번 더 켬
+            wire_desktop(&w, &Home::open(dir.0.clone(), false).unwrap());
+            assert!(w.get_status_text().contains("이미 켜져 있어요"));
+
+            let w = window();
+            wire_desktop(&w, &Home::open(dir.0.clone(), true).unwrap());
+            assert_eq!(w.get_person_label(), "시험용 2");
+            show_status(&w.as_weak(), "한마디".into());
+            assert_eq!(w.get_status_text(), "한마디");
+        });
+    }
 }

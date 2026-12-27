@@ -461,4 +461,118 @@ mod tests {
         assert!(friends.remove("민수"));
         assert!(!friends.contains(&key));
     }
+
+    fn key() -> PublicKey {
+        Identity::generate().unwrap().public_key()
+    }
+
+    #[test]
+    fn names_are_trimmed_and_unique() {
+        let (a, b) = (key(), key());
+        let mut f = Friends::default();
+        assert!(f.add("  ", a).is_err());
+        f.add(" 민수 ", a).unwrap();
+        assert_eq!(f.get(&a).unwrap().name, "민수");
+        assert!(f.add("민수", b).is_err());
+        assert_eq!(f.friends.len(), 1);
+        assert!(!f.remove("영희"));
+        assert!(!f.unblock("영희"));
+        assert_eq!(f.display_name(&b), format!("모르는 키 {}", b.short()));
+    }
+
+    #[test]
+    fn same_nickname_gets_its_tag() {
+        let (a, b, c) = (key(), key(), key());
+        let mut f = Friends::default();
+        let handle = |k: &PublicKey| Handle::of(k, "민수").unwrap();
+        assert_eq!(f.add_handle(&handle(&a), a).unwrap(), "민수");
+        let second = f.add_handle(&handle(&b), b).unwrap();
+        assert_eq!(second, handle(&b).to_string());
+        assert!(second.starts_with("민수#"));
+        assert_eq!(f.display_name(&b), second);
+        // 이미 친구인 키는 이름이 달라도 다시 넣지 않는다
+        assert!(f.add_handle(&Handle::of(&a, "영희").unwrap(), a).is_err());
+        f.block_key("민수", c);
+        assert!(f.add_handle(&handle(&c), c).is_err());
+        f.block_key("민수", a);
+        assert!(
+            f.get(&a).is_none() && f.contains(&b),
+            "차단한 사람만 빠진다"
+        );
+    }
+
+    #[test]
+    fn blocked_key_is_never_a_friend() {
+        let (a, b) = (key(), key());
+        let mut f = Friends::default();
+        f.block_key("모르는 사람", a);
+        f.block_key("또", a);
+        assert_eq!(f.blocked.len(), 1);
+        assert!(!f.is_blocked(&b));
+        // 파일을 손으로 고쳐 친구와 차단에 다 있어도 차단이 이긴다
+        f.friends.push(Friend {
+            name: "가".into(),
+            key: a,
+        });
+        assert!(f.get(&a).is_some() && !f.contains(&a));
+    }
+
+    #[test]
+    fn revoking_a_stranger_blocks_it_under_its_key() {
+        let lost = Identity::generate().unwrap();
+        let mut f = Friends::default();
+        assert_eq!(f.apply_revocation(&Revocation::create(&lost, 1)), None);
+        let short = lost.public_key().short();
+        assert_eq!(f.blocked[0].name, format!("폐기된 키 {short}"));
+    }
+
+    #[test]
+    fn social_settings_round_trip_and_survive_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        // 없는 폴더에 저장해도 만들어서 넣는다
+        let p = Profile::at(dir.path().join("a").join("b"));
+        assert_eq!(p.dir(), dir.path().join("a").join("b"));
+        assert_eq!(p.load_social(), Social::default());
+        assert!(Social::default().lan, "기본은 같은 네트워크에서 찾기");
+        let k = key();
+        let social = Social {
+            nickname: "가".into(),
+            servers: vec!["ws://a:1".into()],
+            lan: false,
+            sent: vec![SentRequest {
+                handle: Handle::of(&k, "나").unwrap(),
+                key: Some(k),
+            }],
+            declined: vec![k],
+        };
+        p.save_social(&social).unwrap();
+        assert_eq!(p.load_social(), social);
+        let file = p.dir().join(SOCIAL_FILE);
+        // 옛 버전이 쓴 파일에 없는 칸은 기본값
+        fs::write(&file, r#"{"nickname":"가"}"#).unwrap();
+        assert_eq!(p.load_social().nickname, "가");
+        assert!(p.load_social().lan);
+        fs::write(&file, "{").unwrap();
+        assert_eq!(p.load_social(), Social::default());
+    }
+
+    #[test]
+    fn broken_key_or_friend_file_is_an_error_not_a_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Profile::at(dir.path());
+        fs::write(dir.path().join(IDENTITY_FILE), "깨짐").unwrap();
+        fs::write(dir.path().join(FRIENDS_FILE), "{").unwrap();
+        assert!(p.load_or_create_identity().is_err());
+        assert!(p.load_friends().is_err());
+        assert_eq!(
+            fs::read_to_string(dir.path().join(IDENTITY_FILE)).unwrap(),
+            "깨짐",
+            "새 키로 덮어쓰지 않는다"
+        );
+        // 쓸 수 없는 곳이면 저장했다고 하지 않는다
+        let bad = Profile::at(dir.path().join(FRIENDS_FILE));
+        assert!(bad.save_friends(&Friends::default()).is_err());
+        assert!(bad.save_social(&Social::default()).is_err());
+        assert!(bad.load_or_create_identity().is_err());
+    }
 }

@@ -827,4 +827,322 @@ mod tests {
         assert!(worth_announcing(Some(&a), &Uplink { basis: Rough, ..a }));
         assert!(worth_announcing(Some(&a), &Uplink { relayed: true, ..a }));
     }
+
+    #[test]
+    fn uplink_line_is_readable() {
+        let u = |basis, relayed| Uplink {
+            bps: 12_340_000,
+            basis,
+            relayed,
+        };
+        assert_eq!(u(Rough, false).line(), "12.3Mbps (대략)");
+        assert_eq!(u(Measured, true).line(), "12.3Mbps (잰 값), TURN 중계");
+        assert_eq!(u(Set, false).line(), "12.3Mbps (직접 정함)");
+    }
+
+    #[test]
+    fn two_viewers_are_enough_to_forward() {
+        let viewers = [v("a", 20, Measured), v("b", 50, Measured)];
+        assert_eq!(
+            plan(4 * MBPS, 3 * MBPS, &viewers),
+            fwd("b", &["a"], false),
+            "두 줄은 못 보낸다"
+        );
+    }
+
+    #[test]
+    fn helper_for_a_turn_viewer_must_reach_them_directly() {
+        // 업로드는 넉넉하고, 큰 b는 TURN 시청자 t와 직접 이어지지 않았다
+        let mut b = v("b", 50, Measured);
+        b.turn_peers = vec!["t".into()];
+        let viewers = [v("a", 20, Measured), b, turn("t", 10)];
+        assert_eq!(
+            plan(100 * MBPS, 3 * MBPS, &viewers),
+            fwd("a", &["t"], false)
+        );
+    }
+
+    #[test]
+    fn short_when_the_sharer_cannot_cover_unreachable_viewers() {
+        // 공유하는 사람은 한 줄(3.75Mbps)만 보낼 수 있는데 포워더와 x에게 한 줄씩 보내야 한다
+        let mut x = v("x", 1, Measured);
+        x.turn_peers = vec!["f".into()];
+        let viewers = [v("f", 50, Measured), x, v("y", 1, Measured)];
+        assert_eq!(plan(4 * MBPS, 3 * MBPS, &viewers), fwd("f", &["y"], true));
+        assert_eq!(plan(8 * MBPS, 3 * MBPS, &viewers), fwd("f", &["y"], false));
+    }
+
+    #[test]
+    fn forwarder_that_fits_exactly_is_not_short() {
+        // 두 줄에 꼭 맞는 7.5Mbps
+        let mut f = v("f", 0, Measured);
+        f.uplink.as_mut().unwrap().bps = 7_500_000;
+        let viewers = [f.clone(), v("a", 1, Measured), v("b", 1, Measured)];
+        assert_eq!(
+            plan(4 * MBPS, 3 * MBPS, &viewers),
+            fwd("f", &["a", "b"], false)
+        );
+        f.uplink.as_mut().unwrap().bps = 7_499_999;
+        let viewers = [f, v("a", 1, Measured), v("b", 1, Measured)];
+        assert_eq!(
+            plan(4 * MBPS, 3 * MBPS, &viewers),
+            fwd("f", &["a", "b"], true)
+        );
+    }
+
+    #[test]
+    fn waiting_starts_over_when_the_better_plan_changes() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut p = Planner::new();
+        let update = |p: &mut Planner<String>, now, b, c| {
+            let viewers = [
+                v("a", 20, Measured),
+                v("b", b, Measured),
+                v("c", c, Measured),
+            ];
+            p.update(now, 4 * MBPS, 3 * MBPS, &viewers)
+                .map(|(_, plan)| plan.forwarder().cloned().unwrap())
+        };
+        assert_eq!(update(&mut p, t0, 1, 1).as_deref(), Some("a"));
+        assert_eq!(update(&mut p, at(1), 90, 1), None);
+        assert_eq!(update(&mut p, at(8), 1, 90), None);
+        assert_eq!(update(&mut p, at(12), 1, 90), None, "c는 4초째다");
+        assert_eq!(update(&mut p, at(18), 1, 90).as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn forwarder_with_exactly_one_line_is_not_replaced_in_a_hurry() {
+        let t0 = Instant::now();
+        let mut p = Planner::new();
+        let mut viewers = [v("a", 0, Measured), v("b", 10, Measured)];
+        p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+        viewers[1].uplink.as_mut().unwrap().bps = 3_750_000;
+        viewers[0].uplink.as_mut().unwrap().bps = 50 * MBPS;
+        assert!(p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).is_none());
+    }
+
+    #[test]
+    fn better_grounded_or_larger_value_is_kept() {
+        let t0 = Instant::now();
+        let rough = |bps| (bps, 0.0);
+        let measured = |bps| (bps, MEASURED_MIN_SEND_BPS);
+        for (first, second, kept) in [
+            (rough(3e6), rough(2e6), (3_000_000, Rough)),
+            (rough(2e6), rough(3e6), (3_000_000, Rough)),
+            (rough(3e6), measured(2e6), (2_000_000, Measured)),
+            (measured(2e6), rough(3e6), (2_000_000, Measured)),
+            (measured(3e6), measured(2e6), (3_000_000, Measured)),
+            (measured(2e6), measured(3e6), (3_000_000, Measured)),
+        ] {
+            let mut m = UplinkMeter::new(None);
+            for (available_bps, sent_bps) in [first, second] {
+                m.update(
+                    t0,
+                    &[LinkSample {
+                        available_bps,
+                        sent_bps,
+                        ..LinkSample::default()
+                    }],
+                );
+            }
+            let u = m.current(t0).unwrap();
+            assert_eq!((u.bps, u.basis), kept, "{first:?} {second:?}");
+        }
+    }
+
+    #[test]
+    fn meter_adds_links_and_uses_what_was_really_sent() {
+        let t0 = Instant::now();
+        let link = |available_bps, sent_bps| LinkSample {
+            available_bps,
+            sent_bps,
+            ..LinkSample::default()
+        };
+        let read = |links: &[LinkSample]| {
+            let mut m = UplinkMeter::new(None);
+            m.update(t0, links);
+            m.current(t0).map(|u| (u.bps, u.basis))
+        };
+        // 혼잡 제어가 아직 모르는(0) 연결은 보낸 양을 센다
+        assert_eq!(
+            read(&[link(300_000.0, 100_000.0), link(0.0, 50_000.0)]),
+            Some((350_000, Rough))
+        );
+        // 두 연결이 보낸 양을 더해 문턱(200kbps)을 본다
+        assert_eq!(
+            read(&[link(3e6, 120_000.0), link(2e6, 80_000.0)]),
+            Some((5_000_000, Measured))
+        );
+        assert_eq!(
+            read(&[link(3e6, 120_000.0), link(2e6, 79_000.0)]),
+            Some((5_000_000, Rough))
+        );
+        assert_eq!(read(&[link(0.0, 0.0)]), None);
+        assert_eq!(read(&[]), None);
+    }
+
+    #[test]
+    fn measured_value_is_only_rough_after_two_minutes() {
+        let t0 = Instant::now();
+        let mut m = UplinkMeter::new(None);
+        m.probed(t0, 0.0);
+        assert!(m.current(t0).is_none(), "0으로 잰 것은 버린다");
+        m.probed(t0, 16e6);
+        let at = |s| m.current(t0 + Duration::from_secs(s)).unwrap();
+        assert_eq!((at(30).bps, at(30).basis), (8 * MBPS, Measured));
+        assert_eq!((at(120).bps, at(120).basis), (MBPS, Measured));
+        assert_eq!(at(121).basis, Rough);
+    }
+
+    #[test]
+    fn no_links_forget_turn_but_keep_the_peak() {
+        let t0 = Instant::now();
+        let mut m = UplinkMeter::new(None);
+        let link = LinkSample {
+            available_bps: 5e6,
+            sent_bps: 1e6,
+            relayed: true,
+            video_limited: false,
+        };
+        m.update(t0, &[link]);
+        assert!(m.current(t0).unwrap().relayed);
+        m.update(t0, &[]);
+        let u = m.current(t0).unwrap();
+        assert_eq!((u.bps, u.relayed), (5 * MBPS, false));
+    }
+
+    #[test]
+    fn twenty_percent_is_the_limit_for_announcing() {
+        let up = |bps| Uplink {
+            bps,
+            basis: Rough,
+            relayed: false,
+        };
+        assert!(!worth_announcing(Some(&up(1000)), &up(1200)));
+        assert!(worth_announcing(Some(&up(1000)), &up(1201)));
+        assert!(!worth_announcing(Some(&up(1000)), &up(800)));
+        assert!(worth_announcing(Some(&up(1000)), &up(799)));
+        assert!(!worth_announcing(Some(&up(0)), &up(0)));
+        assert!(worth_announcing(Some(&up(0)), &up(1)));
+    }
+
+    #[test]
+    fn upload_that_fits_exactly_is_enough() {
+        // 한 명에게 3Mbps × 1.25 = 3.75Mbps. 두 명이면 7.5Mbps
+        let viewers = [v("a", 20, Measured), v("b", 30, Measured)];
+        assert_eq!(plan(7_500_000, 3 * MBPS, &viewers), RelayPlan::Direct);
+        assert_eq!(plan(7_499_999, 3 * MBPS, &viewers), fwd("b", &["a"], false));
+        assert_eq!(plan::<String>(0, 3 * MBPS, &[]), RelayPlan::Direct);
+        assert_eq!(RelayPlan::<String>::Direct.forwarder(), None);
+    }
+
+    #[test]
+    fn same_upload_picks_the_same_person_everywhere() {
+        // 업로드가 같으면 키가 앞선 사람: 참가자마다 다르게 정하면 안 된다
+        let mut viewers = vec![
+            v("b", 20, Measured),
+            v("a", 20, Measured),
+            v("c", 20, Measured),
+        ];
+        assert_eq!(
+            plan(4 * MBPS, 3 * MBPS, &viewers),
+            fwd("a", &["b", "c"], false)
+        );
+        viewers.reverse();
+        assert_eq!(
+            plan(4 * MBPS, 3 * MBPS, &viewers),
+            fwd("a", &["b", "c"], false)
+        );
+    }
+
+    #[test]
+    fn sharer_keeps_as_many_viewers_as_fit() {
+        let viewers = [
+            v("a", 1, Measured),
+            v("b", 1, Measured),
+            v("c", 1, Measured),
+            v("z", 50, Measured),
+        ];
+        // 두 줄이 들어가면 포워더 말고 한 명 더, 세 줄이면 두 명 더 직접
+        assert_eq!(
+            plan(8 * MBPS, 3 * MBPS, &viewers),
+            fwd("z", &["b", "c"], false)
+        );
+        assert_eq!(plan(12 * MBPS, 3 * MBPS, &viewers), fwd("z", &["c"], false));
+        // 포워더에게 보낼 한 줄도 모자라면 모자란 것으로 알린다
+        assert_eq!(
+            plan(3 * MBPS, 3 * MBPS, &viewers),
+            fwd("z", &["a", "b", "c"], true)
+        );
+    }
+
+    #[test]
+    fn unreachable_viewer_uses_up_the_sharers_room() {
+        // 두 줄이 들어가는 공유자: 하나는 포워더 z, 하나는 z와 직접 못 잇는 c
+        let mut c = v("c", 1, Measured);
+        c.turn_peers = vec!["z".into()];
+        let viewers = [v("a", 1, Measured), c, v("z", 50, Measured)];
+        assert_eq!(plan(8 * MBPS, 3 * MBPS, &viewers), fwd("z", &["a"], false));
+    }
+
+    #[test]
+    fn planner_can_be_read_and_reset() {
+        let t0 = Instant::now();
+        let mut p = Planner::new();
+        assert!(p.current().is_none());
+        let viewers = [v("a", 10, Measured), v("b", 30, Measured)];
+        let (epoch, first) = p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+        assert_eq!(p.current(), Some((epoch, &first)));
+        p.reset();
+        assert!(p.current().is_none());
+        // 다시 공유하면 번호가 이어진다 (옛 계획과 헷갈리지 않게)
+        let (again, _) = p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+        assert!(again > epoch);
+    }
+
+    #[test]
+    fn planner_starts_forwarding_at_once_when_upload_drops() {
+        let t0 = Instant::now();
+        let mut p = Planner::new();
+        let viewers = [v("a", 10, Measured), v("b", 30, Measured)];
+        let (_, first) = p.update(t0, 20 * MBPS, 3 * MBPS, &viewers).unwrap();
+        assert_eq!(first, RelayPlan::Direct);
+        let (_, next) = p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+        assert_eq!(next, fwd("b", &["a"], false));
+    }
+
+    #[test]
+    fn planner_replaces_a_forwarder_that_cannot_send_one_line() {
+        let t0 = Instant::now();
+        let mut p = Planner::new();
+        let mut viewers = [v("a", 10, Measured), v("b", 30, Measured)];
+        p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+        // 한 줄에 드는 3.75Mbps보다 적어지면 10초를 기다리지 않는다
+        viewers[1].uplink.as_mut().unwrap().bps = 3_749_999;
+        let (_, next) = p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+        assert_eq!(next, fwd("a", &["b"], false));
+        // 업로드를 아예 알리지 않게 된 때도 마찬가지
+        viewers[0].uplink = None;
+        viewers[1].uplink.as_mut().unwrap().bps = 30 * MBPS;
+        let (_, next) = p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+        assert_eq!(next, fwd("b", &["a"], false));
+    }
+
+    #[test]
+    fn planner_needs_thirty_percent_more_to_switch() {
+        let t0 = Instant::now();
+        let later = t0 + SWITCH_AFTER;
+        let forwarder_after = |b_mbps: u64| {
+            let mut p = Planner::new();
+            let mut viewers = [v("a", 10, Measured), v("b", 5, Measured)];
+            p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).unwrap();
+            viewers[1] = v("b", b_mbps, Measured);
+            assert!(p.update(t0, 4 * MBPS, 3 * MBPS, &viewers).is_none());
+            p.update(later, 4 * MBPS, 3 * MBPS, &viewers);
+            p.current().unwrap().1.forwarder().unwrap().clone()
+        };
+        assert_eq!(forwarder_after(12), "a");
+        assert_eq!(forwarder_after(13), "b");
+    }
 }

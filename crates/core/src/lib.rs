@@ -33,19 +33,9 @@ pub use jojal_protocol::{Handle, Identity, PublicKey, Revocation};
 /// 한 통화에 들어올 수 있는 최대 인원.
 pub const MAX_PARTICIPANTS: usize = jojal_protocol::MAX_ROOM_PEERS;
 
-/// 이 빌드의 버전 문자열.
-pub fn version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn version_is_not_empty() {
-        assert!(!version().is_empty());
-    }
 
     #[test]
     fn max_participants_matches_design() {
