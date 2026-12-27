@@ -28,7 +28,7 @@ use jojal_protocol::handle::{clean_nickname, same_nickname};
 use jojal_protocol::identity::random_bytes;
 use jojal_protocol::lobby::MAX_LOBBY_BYTES;
 use jojal_protocol::wire::{
-    join_signing_bytes, online_signing_bytes, ClientMessage, ErrorCode, ServerMessage,
+    join_signing_bytes, online_signing_bytes, ClientMessage, ErrorCode, IceServer, ServerMessage,
 };
 use jojal_protocol::{
     is_valid_room_name, PublicKey, Revocation, Tag, MAX_MESSAGE_BYTES, MAX_ROOM_PEERS,
@@ -43,9 +43,12 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
 
+mod here;
 mod ice;
 mod limits;
 
+pub use here::ask;
+use here::Here;
 pub use ice::IceConfig;
 use limits::{visitor, Limits, Seat};
 
@@ -77,6 +80,8 @@ pub struct ServerConfig {
     pub max_revoked: usize,
     /// 방에 들어온 앱에 알려 줄 STUN/TURN 서버
     pub ice: IceConfig,
+    /// 집의 공인 주소가 바뀌었는지 보는 간격 (`ice.turn_port`가 있을 때만)
+    pub address_check: Duration,
     /// 이 서버를 가리키는 임의 값. 서버 여러 곳에 붙던 옛 앱이 같은 서버를 가려낼 때 쓴다.
     pub server_id: String,
 }
@@ -119,6 +124,7 @@ impl Default for ServerConfig {
             send_timeout: Duration::from_secs(10),
             max_revoked: 10_000,
             ice: IceConfig::default(),
+            address_check: Duration::from_secs(300),
             server_id: random_id(),
         }
     }
@@ -156,6 +162,16 @@ struct Shared {
     connections: AtomicUsize,
     next_conn_id: AtomicU64,
     limits: Limits,
+    here: Here,
+}
+
+impl Shared {
+    /// 방에 들어온 앱에 알려 줄 STUN/TURN 서버.
+    fn ice_for(&self, seat: &Seat, peer: &PublicKey) -> Vec<IceServer> {
+        let here = *self.here.lock().expect("주소 잠금");
+        let ice = &self.config.ice;
+        ice.servers(here, &ice.name(seat.address(), peer), unix_now())
+    }
 }
 
 /// 이미 열어 둔 `listener`로 서버를 돌린다. 오류가 나지 않는 한 끝나지 않는다.
@@ -176,8 +192,15 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> std::io::Resu
         state: Mutex::new(state),
         connections: AtomicUsize::new(0),
         next_conn_id: AtomicU64::new(1),
+        here: Here::default(),
     });
     let mut connections = JoinSet::new();
+    let mut watching = JoinSet::new();
+    if shared.config.ice.turn_port.is_some() {
+        let config = &shared.config;
+        let (stun, every) = (config.ice.stun.clone(), config.address_check);
+        watching.spawn(here::watch(stun, every, shared.here.clone()));
+    }
     loop {
         let (stream, addr) = listener.accept().await?;
         // 끝난 접속을 치운다.
@@ -402,7 +425,7 @@ async fn handle_connection(
     let welcome = ServerMessage::Welcome {
         room: room.clone(),
         peers: existing,
-        ice: shared.config.ice.servers(&peer, unix_now()),
+        ice: shared.ice_for(&seat, &peer),
     };
     let result = async {
         send(&mut ws, &welcome).await.map_err(|e| e.to_string())?;
@@ -924,6 +947,7 @@ mod tests {
             state: Mutex::new(State::default()),
             connections: AtomicUsize::new(0),
             next_conn_id: AtomicU64::new(1),
+            here: Here::default(),
         }
     }
 

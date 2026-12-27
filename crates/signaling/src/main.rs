@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
-use jojal_signaling::{serve, IceConfig, ServerConfig};
+use jojal_signaling::{ask, serve, IceConfig, ServerConfig};
 use tokio::net::TcpListener;
 
 /// Jojal 시그널링 서버. 같은 방의 피어끼리 연결 정보를 전달한다 (통화 음성은 거치지 않음).
@@ -51,6 +51,10 @@ struct Args {
     )]
     turn: Vec<String>,
 
+    /// 이 컴퓨터에서 도는 TURN의 포트. 바깥에서 보이는 주소는 --stun의 서버에 물어 알아낸다
+    #[arg(long, env = "JOJAL_ICE_TURN_PORT", value_name = "포트")]
+    turn_port: Option<u16>,
+
     /// coturn의 static-auth-secret과 같은 값. 다른 사용자에게 보이지 않게 환경 변수로 주는 것이 좋다
     #[arg(
         long,
@@ -59,6 +63,10 @@ struct Args {
         default_value = ""
     )]
     turn_secret: String,
+
+    /// 서버를 켜지 않고, STUN 서버에 물어본 내 주소만 보여 준다 (jojal-server가 상태를 볼 때 쓴다)
+    #[arg(long, value_name = "stun:주소:포트")]
+    ask: Option<String>,
 }
 
 /// 비어 있는 설정(`JOJAL_ICE_STUN=`)은 없는 것으로 본다.
@@ -76,6 +84,7 @@ impl Args {
             ice: IceConfig {
                 stun: filled(&self.stun),
                 turn: filled(&self.turn),
+                turn_port: self.turn_port,
                 turn_secret: self.turn_secret.clone(),
             },
             ..ServerConfig::default()
@@ -87,6 +96,13 @@ impl Args {
 async fn main() -> std::io::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
+    if let Some(stun) = &args.ask {
+        let Some(address) = ask(stun).await else {
+            std::process::exit(1);
+        };
+        println!("{address}");
+        return Ok(());
+    }
 
     let listener = match TcpListener::bind(args.listen).await {
         Ok(l) => l,
@@ -140,6 +156,10 @@ mod tests {
         assert_eq!(ice.stun, ["stun:a:1", "stun:b:2"]);
         assert!(ice.turn.is_empty(), "빈 값은 없는 것이다");
         assert!(!config.cloudflare_tunnel, "터널 헤더는 켰을 때만 믿는다");
+        assert_eq!(ice.turn_port, None);
+        let turn = Args::try_parse_from(["x", "--turn-port", "3478", "--turn-secret", "a"]);
+        let ice = turn.unwrap().config().ice;
+        assert_eq!((ice.turn_port, &ice.turn_secret[..]), (Some(3478), "a"));
         let tunnel = Args::try_parse_from(["x", "--cloudflare-tunnel"]).unwrap();
         assert!(tunnel.config().cloudflare_tunnel);
     }

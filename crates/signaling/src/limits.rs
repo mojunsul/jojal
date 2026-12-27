@@ -132,6 +132,11 @@ impl Limits {
 }
 
 impl Seat {
+    /// 상한을 세는 주소. 집 안에서 왔으면 `None`.
+    pub(crate) fn address(&self) -> Option<IpAddr> {
+        self.unit
+    }
+
     /// 이 주소가 지금 키를 폐기해도 되는지. 되면 한 번 쓴 것으로 친다.
     pub(crate) fn may_revoke(&self, now: Instant) -> bool {
         let Some(ip) = self.unit else {
