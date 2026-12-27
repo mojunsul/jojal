@@ -363,9 +363,10 @@ async fn run(
                             continue;
                         };
                         // 캡처 객체를 만드는 동안 잠깐 막힐 수 있다 (권한 확인 등).
+                        let target = config.target.label();
                         let result = tokio::task::block_in_place(|| handle.start_share(config));
                         if let Err(e) = &result {
-                            log::warn!("화면 공유를 시작하지 못함: {e:#}");
+                            log::warn!("화면 공유를 시작하지 못함 ({target}): {e:#}");
                         }
                         ui(&window, move |w| {
                             w.set_share_starting(false);

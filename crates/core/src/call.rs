@@ -325,6 +325,11 @@ impl CallHandle {
     /// 연결 전에 시작해도 되고, 연결되면 상대에게 바로 보인다.
     /// 캡처 객체를 만드는 동안 잠깐 막힐 수 있으니 UI 스레드가 아닌 곳에서 부르는 것이 좋다.
     pub fn start_share(&self, config: CaptureConfig) -> Result<()> {
+        log::info!(
+            "화면 공유 시작: {}, {}fps",
+            config.target.label(),
+            config.fps
+        );
         let tx = self.commands.clone();
         let fps = config.fps;
         self.share.start(config, move |ev| {
