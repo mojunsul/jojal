@@ -28,8 +28,8 @@
 crates/
   protocol/    jojal-protocol: 신원 키(ed25519)와 시그널링 메시지 형식. 서버와 클라이언트가 함께 씀
   core/        jojal-core: 통화 엔진(libwebrtc), 시그널링 클라이언트, 신원·친구 목록 저장
-  cli/         jojal-cli: 터미널에서 1:1 음성 통화 (실행 파일 이름 `jojal`)
-  app/         jojal-app: Slint 데스크톱 앱. 통화 화면과 1080p 영상 표시 측정 (2단계)
+  cli/         jojal-cli: 터미널에서 1:1 음성 통화와 화면 공유, 캡처·화면 공유 측정 (실행 파일 이름 `jojal`)
+  app/         jojal-app: Slint 데스크톱 앱. 통화 화면, 화면 공유, 1080p 영상 표시 측정
   signaling/   jojal-signaling: 서버 PC에서 돌릴 시그널링 서버 (libwebrtc 없이 가볍게 빌드됨)
 spikes/libwebrtc-p2p/      1단계 첫 확인: LiveKit 서버 없이 libwebrtc P2P가 되는지 본 실험
 .github/workflows/ci.yml   macOS, Windows, Linux 빌드·테스트와 의존성 취약점 검사
@@ -179,8 +179,8 @@ cargo build --release -p jojal-app
 
 ### 1080p 영상 표시 재기
 
-앱 아래쪽 **1080p 시험** 버튼을 누르면 가운데에 1080p 30fps 시험 영상이 뜨고, 왼쪽 위에 숫자가 1초마다 바뀝니다.
-옆의 목록에서 영상 종류를 고를 수 있습니다.
+앱의 **정보** 창에서 1080p 영상 표시 시험을 **켜기**로 켜면 가운데에 1080p 30fps 시험 영상이 뜨고, 왼쪽 위에 숫자가 1초마다 바뀝니다.
+옆의 목록에서 영상 종류를 고를 수 있습니다. (M3에서 아래 조작 줄을 화면 공유가 쓰게 되어 정보 창으로 옮겼습니다.)
 
 - **시험 영상 (화면 표시만):** 영상을 만들어 RGBA로 바꾼 뒤 바로 화면에 넣습니다. **UI가 그리는 성능**만 봅니다.
 - **압축해서 되돌려 받기:** 같은 영상을 이 컴퓨터 안의 연결 두 개로 실제로 압축(VP8 등)해 보내고 받아서 풉니다.
@@ -242,6 +242,115 @@ sudo apt-get install libxkbcommon-dev libxkbcommon-x11-0 libfontconfig1-dev libe
 Slint는 GPL-3.0 또는 무료 로열티 프리 라이선스 중 하나를 골라 씁니다. 로열티 프리 라이선스는 앱 안에
 "Made with Slint" 표시(Slint의 `AboutSlint`)를 보여 주는 조건이 있어서, 앱의 **정보** 버튼에 넣어 두었습니다.
 오픈소스로 할지 정할 때 함께 정하면 됩니다.
+
+## M3: 1:1 화면 공유 해 보기
+
+통화 중에 창 하나나 화면 전체를 상대에게 보여 줍니다. 앱에서는 아래 조작 줄의 **화면 공유** 버튼으로,
+터미널에서는 `jojal call ... --share`나 통화 중 `/share`로 켭니다.
+
+- **기본은 "창 하나" 공유:** Mac은 macOS가 띄우는 고르기 화면에서 창을 고르고(macOS 14 이상), Windows는 목록에서 고릅니다.
+- **화질:** 기본은 최대 1920x1080(큰 화면은 비율을 지키며 줄임), 30fps, 최대 3Mbps입니다. 업로드가 모자라면
+  libwebrtc 혼잡 제어가 잰 업로드에 맞춰 해상도와 프레임을 자동으로 낮춥니다.
+- **코덱:** H.264를 먼저 씁니다. Mac은 VideoToolbox 하드웨어 인코더를, Windows는 OpenH264 소프트웨어 인코더를 씁니다
+  (지금 쓰는 libwebrtc 빌드에 Windows 하드웨어 인코더가 없음).
+- 공유하는 동안 앱 무대 위에 빨간 **내 화면을 공유하고 있어요** 표시가 항상 뜨고, 그 안의 **멈추기**로 끌 수 있습니다.
+
+### 준비
+
+```sh
+cargo build --release -p jojal-cli -p jojal-signaling -p jojal-app
+```
+
+**Mac은 화면 기록 권한이 필요합니다.** 처음 공유하거나 `jojal sources`를 실행하면 권한을 물어봅니다.
+시스템 설정 > 개인정보 보호 및 보안 > **화면 및 시스템 오디오 기록**(macOS 14 이하는 **화면 기록**)에서 쓰는 프로그램을 켜 주세요.
+
+- 터미널에서 `jojal`이나 `jojal-app`을 실행했다면 **터미널**(또는 iTerm 등)을 켭니다.
+- 켠 뒤에는 그 프로그램을 **완전히 끄고 다시 열어야** 권한이 적용됩니다.
+- 목록에 없으면 아래 **+** 버튼으로 터미널 앱을 추가합니다.
+
+Windows는 따로 할 일이 없습니다.
+
+### 1. 한 대에서 먼저 확인하기
+
+```sh
+target/release/jojal codecs                       # 쓸 수 있는 영상 인코더 (하드웨어 여부)
+target/release/jojal sources                      # 공유할 수 있는 화면과 창 번호
+target/release/jojal capture-test --share-source screen --seconds 5 --snapshot snap.bmp
+target/release/jojal share-bench --share-source screen --seconds 20
+```
+
+- `capture-test`는 캡처만 돌려 실제로 찍히는 fps와 CPU를 보고, 마지막 화면을 `snap.bmp`로 저장합니다. 그림을 열어 제대로 찍혔는지 보세요.
+- `share-bench`는 이 컴퓨터 안에서 화면 공유 전체(캡처 → 압축 → 전송 → 풀기)를 돌려 비트레이트, 인코더, CPU를 잽니다.
+  CPU는 보내는 쪽과 받는 쪽을 합친 값입니다. 잴 동안 창을 움직이거나 영상을 틀어 두면 실제 사용에 가깝습니다.
+- Mac에서 `--share-source picker`(기본)를 쓰면 macOS 고르기 화면이 뜹니다. 창을 골라야 측정이 시작됩니다.
+- 창 하나만 재려면 `jojal sources`로 번호를 보고 `--share-source window --share-id 번호`를 씁니다.
+
+**Windows에서 부탁:** 아래 두 줄의 결과(마지막 "결과" 부분)를 알려 주세요. OpenH264의 CPU 사용이 크면
+VP8을 기본으로 바꾸거나 Media Foundation 하드웨어 인코더를 붙일지 이 숫자로 정합니다.
+
+```sh
+target/release/jojal share-bench --share-source screen --seconds 20 --share-codec h264
+target/release/jojal share-bench --share-source screen --seconds 20 --share-codec vp8
+```
+
+### 2. 두 대로 화면 공유하기 (Mac ↔ Windows)
+
+1. 한 대(예: Mac)에서 시그널링 서버를 켭니다: `target/release/jojal-signaling`
+2. 두 대 모두 앱을 켜고(`target/release/jojal-app`) 같은 서버 주소, 같은 방 이름으로 **통화 시작**.
+   마이크가 없는 Windows는 **마이크 대신 시험음 보내기**를 켭니다.
+3. 연결되면 Mac에서 아래 조작 줄의 대상을 고르고 **화면 공유**를 누릅니다.
+   - "창 고르기 (macOS)": macOS 고르기 화면에서 창을 고릅니다.
+   - ↻를 누르면 창과 화면 목록을 읽어 콤보 박스에 넣습니다.
+   - fps는 30이 기본입니다. 영상이나 게임을 보여 줄 때만 60을 고르세요(업로드가 1.5~2배).
+4. Windows 앱 무대에 Mac 화면이 뜨고, 왼쪽 위에 받는 해상도·fps·비트레이트·코덱이 보입니다.
+   Mac 앱에는 아래쪽에 보내는 숫자(목표 비트레이트, 인코더, 업로드 여유)가 보입니다.
+5. 반대로 Windows에서 공유해 Mac에서 봅니다.
+
+터미널로 하려면 앱 대신 아래처럼 실행합니다. 5초마다 보내기·받기 숫자와 이 프로그램의 CPU가 찍힙니다.
+
+```sh
+# 공유하는 쪽
+target/release/jojal call --server ws://192.168.0.10:8787 --room 우리방 --share --share-source screen
+# 보는 쪽 (마이크 없으면 --tone)
+target/release/jojal call --server ws://192.168.0.10:8787 --room 우리방 --tone
+```
+
+통화 중에 `/share`로 켜고 `/unshare`로 끕니다.
+
+### 무엇을 재서 알려 주면 되나
+
+M3가 끝나는 조건은 **1080p 30fps를 3Mbps 이하로 보내기**와 **공유하는 쪽 CPU를 낮게 유지하기**입니다.
+두 대로 공유하면서 아래를 적어 주세요 (앱 숫자나 터미널 숫자 어느 쪽이든).
+
+| 항목 | 어디서 보나 |
+| --- | --- |
+| 보내는 해상도, fps, 비트레이트 | 공유하는 쪽 "보내기 …" 줄 |
+| 인코더와 하드웨어 여부 | 같은 줄 (예: `VideoToolbox(하드웨어)`, `OpenH264`) |
+| 화질을 낮춘 까닭 | 같은 줄 끝의 "대역폭/CPU 때문에 낮춤" (없으면 안 낮춘 것) |
+| 받는 fps, 멈춤 횟수 | 보는 쪽 "받기 …" 줄 |
+| 공유하는 쪽 CPU | 터미널의 "[이 프로그램] CPU", 앱은 작업 관리자/활동 모니터 |
+
+문서나 코드를 띄운 창, 영상을 틀어 둔 창을 각각 1분쯤 공유해 보면 차이가 잘 보입니다.
+
+### 화면 공유 옵션 (CLI)
+
+| 옵션 | 뜻 |
+| --- | --- |
+| `--share-source window\|screen\|picker\|test` | 공유 대상. 기본은 Mac `picker`, 다른 OS `window`. `test`는 화면 대신 시험 영상 |
+| `--share-id 번호` | 화면이나 창 번호 (`jojal sources`로 확인) |
+| `--share-fps 30` | 1초에 찍는 장 수 (1~60) |
+| `--share-max 1920x1080` | 이보다 큰 화면은 비율을 지키며 줄임 |
+| `--share-no-cursor` | 마우스 커서를 찍지 않음 |
+| `--share-codec auto\|h264\|vp8\|vp9\|av1` | 먼저 쓸 코덱. 실제 코덱은 두 기기가 협상해서 정함 |
+| `--share-quality balanced\|sharp\|smooth` | 업로드가 모자랄 때: 골고루 / 해상도 유지(글자 선명) / 프레임 유지 |
+| `--share-max-kbps 3000` | 최대 비트레이트 |
+
+### 아직 안 되는 것
+
+- Windows 하드웨어 인코딩(지금은 OpenH264 소프트웨어). 실측 숫자를 보고 정합니다.
+- 캡처·디코딩 프레임을 GPU 텍스처로 바로 넘기기(지금은 CPU 메모리로 한 번 바꿔서 넘김).
+- 화면 공유에 컴퓨터 소리(시스템 오디오) 함께 보내기.
+- 그룹 통화에서 화면 공유는 M4, 업로드가 모자랄 때 다른 참가자를 거쳐 전달하는 포워딩은 M5입니다.
 
 ## 개발
 
