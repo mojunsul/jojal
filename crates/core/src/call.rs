@@ -1,6 +1,7 @@
-//! 1:1 음성 통화 엔진.
+//! 1:1 통화 엔진.
 //!
-//! 시그널링 서버로 친구를 찾고, libwebrtc로 직접(P2P) 연결해 음성과 데이터 채널을 주고받는다.
+//! 시그널링 서버로 친구를 찾고, libwebrtc로 직접(P2P) 연결해 음성, 화면 공유, 데이터 채널을 주고받는다.
+//! 화면 공유가 어떻게 붙는지는 [`crate::share`]에 적어 두었다.
 //!
 //! 흐름:
 //! 1. 시그널링 서버의 방에 들어간다.
@@ -31,13 +32,18 @@ use libwebrtc::media_stream_track::MediaStreamTrack;
 use libwebrtc::peer_connection::{OfferOptions, PeerConnection, PeerConnectionState};
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::peer_connection_factory::{IceServer, PeerConnectionFactory, RtcConfiguration};
+use libwebrtc::rtp_sender::RtpSender;
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::audio::Beeper;
+use crate::capture::{CaptureConfig, CaptureEvent, CaptureSnapshot};
 use crate::profile::Friends;
+use crate::share::{ControlMessage, LocalShare, CONTROL_CHANNEL_ID, CONTROL_LABEL};
 use crate::signaling::{SignalingClient, SignalingEvent};
+
+pub use crate::share::RemoteVideo;
 
 /// 통화 오디오의 샘플레이트.
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -117,6 +123,17 @@ pub enum CallEvent {
     Chat { name: String, text: String },
     /// 상대 소리가 들어오기 시작함 ([`AudioMode::Synthetic`]일 때만)
     RemoteAudio(RemoteAudio),
+    /// 상대 화면 공유 영상이 들어올 자리가 생김 (연결마다 한 번).
+    /// 상대가 공유를 켜야 프레임이 온다.
+    RemoteVideo(RemoteVideo),
+    /// 상대가 화면 공유를 켜거나 끔
+    RemoteShare { name: String, sharing: bool },
+    /// 내 화면 공유의 첫 화면을 찍음
+    ShareStarted { width: u32, height: u32 },
+    /// 내 화면 공유 크기가 바뀜 (창 크기를 바꾸는 등)
+    ShareResized { width: u32, height: u32 },
+    /// 내 화면 공유가 멈춤. 내가 멈췄으면 `reason`이 없다.
+    ShareStopped { reason: Option<String> },
     /// 친구가 방에서 나가거나 통화를 끊음
     PeerLeft { name: String },
     /// 연결이 끊김 (다시 시도함)
@@ -171,12 +188,20 @@ impl RemoteAudio {
 pub struct CallHandle {
     commands: mpsc::UnboundedSender<Command>,
     local_audio: Option<LocalAudio>,
-    task: JoinHandle<()>,
+    share: Arc<LocalShare>,
+    task: Option<JoinHandle<()>>,
 }
 
 enum Command {
     SendText(String),
     SetMuted(bool),
+    /// 내 화면 공유가 켜지거나 꺼짐 (상대에게 알리기)
+    ShareChanged {
+        sharing: bool,
+        reason: Option<String>,
+    },
+    /// 캡처 스레드가 알린 일
+    Capture(CaptureEvent),
     HangUp,
 }
 
@@ -197,15 +222,63 @@ impl CallHandle {
             .map_err(|_| anyhow!("통화가 이미 끝남"))
     }
 
+    /// 화면 공유를 시작한다. 이미 공유 중이면 새 설정으로 바꾼다.
+    ///
+    /// 캡처를 시작하지 못하면(권한 없음, 없는 창 번호 등) 바로 오류를 돌려준다.
+    /// 연결 전에 시작해도 되고, 연결되면 상대에게 바로 보인다.
+    /// 캡처 객체를 만드는 동안 잠깐 막힐 수 있으니 UI 스레드가 아닌 곳에서 부르는 것이 좋다.
+    pub fn start_share(&self, config: CaptureConfig) -> Result<()> {
+        let tx = self.commands.clone();
+        self.share.start(config, move |ev| {
+            let _ = tx.send(Command::Capture(ev));
+        })?;
+        self.commands
+            .send(Command::ShareChanged {
+                sharing: true,
+                reason: None,
+            })
+            .map_err(|_| anyhow!("통화가 이미 끝남"))
+    }
+
+    /// 화면 공유를 멈춘다. 공유 중이 아니면 아무 일도 하지 않는다.
+    pub fn stop_share(&self) {
+        if self.share.stop() {
+            let _ = self.commands.send(Command::ShareChanged {
+                sharing: false,
+                reason: None,
+            });
+        }
+    }
+
+    /// 지금 내 화면을 공유하고 있는지.
+    pub fn is_sharing(&self) -> bool {
+        self.share.is_sharing()
+    }
+
+    /// 내 화면 캡처 숫자 (공유 중이 아니면 `None`).
+    pub fn share_counters(&self) -> Option<CaptureSnapshot> {
+        self.share.counters()
+    }
+
     /// 코드로 소리를 넣는 입구 ([`AudioMode::Synthetic`]일 때만 있음).
     pub fn local_audio(&self) -> Option<LocalAudio> {
         self.local_audio.clone()
     }
 
     /// 상대에게 종료를 알리고 통화를 끝낸다.
-    pub async fn hang_up(self) {
+    pub async fn hang_up(mut self) {
+        self.share.stop();
         let _ = self.commands.send(Command::HangUp);
-        let _ = self.task.await;
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for CallHandle {
+    fn drop(&mut self) {
+        // 손잡이를 버리면 캡처 스레드도 멈춘다.
+        self.share.stop();
     }
 }
 
@@ -347,6 +420,7 @@ pub async fn start_call(
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (pc_tx, pc_rx) = mpsc::unbounded_channel();
+    let share = LocalShare::new();
     let engine = Engine {
         factory,
         rtc_config,
@@ -360,6 +434,8 @@ pub async fn start_call(
         generation: 0,
         retry: None,
         muted: false,
+        share: share.clone(),
+        sharing: false,
         tone_task,
         pc_tx,
         events: events_tx,
@@ -369,7 +445,8 @@ pub async fn start_call(
         CallHandle {
             commands: cmd_tx,
             local_audio,
-            task,
+            share,
+            task: Some(task),
         },
         events_rx,
     ))
@@ -399,6 +476,8 @@ enum PcEvent {
     DataChannel(DataChannel),
     DataChannelOpen,
     Message(Vec<u8>),
+    ControlOpen,
+    ControlMessage(Vec<u8>),
     Track(MediaStreamTrack),
 }
 
@@ -420,8 +499,14 @@ struct Session {
     /// 원격 SDP를 받은 상대 세션 (받기 전에는 None)
     remote_session: Option<String>,
     data_channel: Option<DataChannel>,
+    /// 화면 공유 켜고 끄기를 알리는 데이터 채널
+    control_channel: Option<DataChannel>,
     /// 내 소리 트랙 (음소거할 때 끈다)
     local_track: Option<RtcAudioTrack>,
+    /// 내 화면 공유 영상을 보내는 곳 (화질 설정에 쓴다)
+    video_sender: Option<RtpSender>,
+    /// 상대 화면 영상 자리를 이미 UI에 넘겼는지
+    remote_video_sent: bool,
     started: Instant,
     connected: bool,
 }
@@ -441,6 +526,10 @@ struct Engine {
     retry: Option<(Instant, PublicKey)>,
     /// 내 소리를 꺼 두었는지
     muted: bool,
+    /// 내 화면 공유 (캡처와 영상 소스)
+    share: Arc<LocalShare>,
+    /// 상대에게 알린 내 공유 상태
+    sharing: bool,
     /// 시험음 모드에서 소리를 계속 넣는 태스크
     tone_task: Option<JoinHandle<()>>,
     pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
@@ -491,6 +580,10 @@ impl Engine {
                     match cmd {
                         Some(Command::SendText(text)) => self.send_text(&text),
                         Some(Command::SetMuted(muted)) => self.set_muted(muted),
+                        Some(Command::ShareChanged { sharing, reason }) => {
+                            self.on_share_changed(sharing, reason)
+                        }
+                        Some(Command::Capture(ev)) => self.on_capture_event(ev),
                         Some(Command::HangUp) | None => {
                             if let Some(s) = &self.current {
                                 let _ = self.signaling.send(s.peer, SignalBody::Bye);
@@ -640,6 +733,8 @@ impl Engine {
                     .map_err(|e| anyhow!("원격 SDP 설정 실패: {e:?}"))?;
                 self.set_remote_session(&session);
                 self.add_audio_track(&pc)?;
+                self.add_screen_track(&pc)?;
+                self.open_control_channel(&pc)?;
                 let answer = pc
                     .create_answer(Default::default())
                     .await
@@ -758,6 +853,67 @@ impl Engine {
         Ok(())
     }
 
+    /// 화면 공유 영상 트랙을 연결에 붙인다. 오디오 트랙과 같은 때에 붙인다.
+    ///
+    /// 공유하지 않을 때는 이 트랙에 프레임이 들어가지 않아 영상 데이터가 나가지 않는다.
+    fn add_screen_track(&mut self, pc: &PeerConnection) -> Result<()> {
+        let track = self
+            .factory
+            .create_video_track("jojal-screen", self.share.source.clone());
+        let sender = pc
+            .add_track(MediaStreamTrack::Video(track), &["jojal"])
+            .map_err(|e| anyhow!("화면 공유 트랙 추가 실패: {e:?}"))?;
+        if let Some(s) = &mut self.current {
+            s.video_sender = Some(sender);
+        }
+        Ok(())
+    }
+
+    /// 내 공유 상태가 바뀌었을 때: 상대에게 알리고, 멈췄으면 UI에 알린다.
+    fn on_share_changed(&mut self, sharing: bool, reason: Option<String>) {
+        if self.sharing == sharing {
+            return;
+        }
+        self.sharing = sharing;
+        self.send_control(&ControlMessage::Share { sharing });
+        if !sharing {
+            self.emit(CallEvent::ShareStopped { reason });
+        }
+    }
+
+    fn on_capture_event(&mut self, ev: CaptureEvent) {
+        match ev {
+            CaptureEvent::Started { width, height } => {
+                self.emit(CallEvent::ShareStarted { width, height })
+            }
+            CaptureEvent::Resized { width, height } => {
+                self.emit(CallEvent::ShareResized { width, height })
+            }
+            CaptureEvent::Failed(reason) => {
+                // 캡처 스레드는 스스로 끝났으니 정리만 한다.
+                self.share.stop();
+                self.on_share_changed(false, Some(reason));
+            }
+        }
+    }
+
+    /// 제어 채널이 열려 있으면 메시지를 보낸다 (안 열렸으면 열릴 때 지금 상태를 보낸다).
+    fn send_control(&self, msg: &ControlMessage) {
+        let Some(dc) = self
+            .current
+            .as_ref()
+            .and_then(|s| s.control_channel.as_ref())
+        else {
+            return;
+        };
+        if dc.state() != DataChannelState::Open {
+            return;
+        }
+        if let Err(e) = dc.send(&msg.encode(), true) {
+            log::warn!("제어 메시지 보내기 실패: {e:?}");
+        }
+    }
+
     /// 음소거를 바꾼다. 트랙을 끄면 libwebrtc가 조용한 소리를 대신 보낸다.
     fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
@@ -806,7 +962,10 @@ impl Engine {
             offerer,
             remote_session: None,
             data_channel: None,
+            control_channel: None,
             local_track: None,
+            video_sender: None,
+            remote_video_sent: false,
             started: Instant::now(),
             connected: false,
         });
@@ -816,10 +975,12 @@ impl Engine {
     async fn start_offer(&mut self, peer: PublicKey) -> Result<()> {
         let pc = self.new_session(peer, true)?;
         self.add_audio_track(&pc)?;
+        self.add_screen_track(&pc)?;
         let dc = pc
             .create_data_channel("jojal", DataChannelInit::default())
             .map_err(|e| anyhow!("데이터 채널 만들기 실패: {e:?}"))?;
         self.attach_data_channel(dc);
+        self.open_control_channel(&pc)?;
         let offer = pc
             .create_offer(OfferOptions {
                 // 기본값(Some(false))이면 "보내기만" 제안이 되어 상대 소리를 받지 못한다.
@@ -860,6 +1021,42 @@ impl Engine {
             let _ = self.pc_tx.send((generation, PcEvent::DataChannelOpen));
         }
         s.data_channel = Some(dc);
+    }
+
+    /// 제어 채널을 연다. 두 쪽이 같은 번호로 미리 약속해 각자 만드는(negotiated) 채널이라,
+    /// 상대가 만든 채널을 넘겨받는 동안 첫 메시지를 놓치는 일이 없다.
+    fn open_control_channel(&mut self, pc: &PeerConnection) -> Result<()> {
+        let control = pc
+            .create_data_channel(
+                CONTROL_LABEL,
+                DataChannelInit {
+                    negotiated: true,
+                    id: CONTROL_CHANNEL_ID,
+                    ..DataChannelInit::default()
+                },
+            )
+            .map_err(|e| anyhow!("제어 채널 만들기 실패: {e:?}"))?;
+        self.attach_control_channel(control);
+        Ok(())
+    }
+
+    fn attach_control_channel(&mut self, dc: DataChannel) {
+        let Some(s) = &mut self.current else { return };
+        let generation = s.generation;
+        let tx = self.pc_tx.clone();
+        dc.on_state_change(Some(Box::new(move |state| {
+            if state == DataChannelState::Open {
+                let _ = tx.send((generation, PcEvent::ControlOpen));
+            }
+        })));
+        let tx = self.pc_tx.clone();
+        dc.on_message(Some(Box::new(move |buf| {
+            let _ = tx.send((generation, PcEvent::ControlMessage(buf.data.to_vec())));
+        })));
+        if dc.state() == DataChannelState::Open {
+            let _ = self.pc_tx.send((generation, PcEvent::ControlOpen));
+        }
+        s.control_channel = Some(dc);
     }
 
     async fn on_pc_event(&mut self, ev: PcEvent) {
@@ -914,10 +1111,26 @@ impl Engine {
                 }
             }
             PcEvent::DataChannel(dc) => {
-                if !s.offerer && dc.label() == "jojal" {
-                    self.attach_data_channel(dc);
+                if !s.offerer {
+                    match dc.label().as_str() {
+                        "jojal" => self.attach_data_channel(dc),
+                        other => log::debug!("모르는 데이터 채널 '{other}' 무시"),
+                    }
                 }
             }
+            PcEvent::ControlOpen => {
+                // 연결 전에 공유를 시작했을 수 있으니 지금 상태를 알려 준다.
+                if self.sharing {
+                    self.send_control(&ControlMessage::Share { sharing: true });
+                }
+            }
+            PcEvent::ControlMessage(data) => match ControlMessage::decode(&data) {
+                Some(ControlMessage::Share { sharing }) => self.emit(CallEvent::RemoteShare {
+                    name: self.name(&peer),
+                    sharing,
+                }),
+                None => log::debug!("알 수 없는 제어 메시지 무시 ({} 바이트)", data.len()),
+            },
             PcEvent::DataChannelOpen => self.emit(CallEvent::ChatReady {
                 name: self.name(&peer),
             }),
@@ -931,19 +1144,27 @@ impl Engine {
                     text: String::from_utf8_lossy(&data).into_owned(),
                 });
             }
-            PcEvent::Track(track) => {
-                if let (EngineAudio::Synthetic(_), MediaStreamTrack::Audio(audio)) =
-                    (&self.audio, track)
-                {
-                    let stream = NativeAudioStream::new(
-                        audio,
-                        AUDIO_SAMPLE_RATE as i32,
-                        AUDIO_CHANNELS as i32,
-                    );
-                    self.emit(CallEvent::RemoteAudio(RemoteAudio { stream }));
+            PcEvent::Track(track) => match track {
+                MediaStreamTrack::Audio(audio) => {
+                    if let EngineAudio::Synthetic(_) = &self.audio {
+                        let stream = NativeAudioStream::new(
+                            audio,
+                            AUDIO_SAMPLE_RATE as i32,
+                            AUDIO_CHANNELS as i32,
+                        );
+                        self.emit(CallEvent::RemoteAudio(RemoteAudio { stream }));
+                    }
+                    // 장치 모드에서는 libwebrtc가 받은 소리를 바로 스피커로 내보낸다.
                 }
-                // 장치 모드에서는 libwebrtc가 받은 소리를 바로 스피커로 내보낸다.
-            }
+                MediaStreamTrack::Video(video) => {
+                    if !s.remote_video_sent {
+                        if let Some(s) = &mut self.current {
+                            s.remote_video_sent = true;
+                        }
+                        self.emit(CallEvent::RemoteVideo(RemoteVideo::new(video)));
+                    }
+                }
+            },
         }
     }
 
@@ -967,6 +1188,9 @@ impl Engine {
     fn teardown(&mut self) {
         if let Some(s) = self.current.take() {
             if let Some(dc) = &s.data_channel {
+                dc.close();
+            }
+            if let Some(dc) = &s.control_channel {
                 dc.close();
             }
             s.pc.close();
