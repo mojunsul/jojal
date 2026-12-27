@@ -4,6 +4,7 @@
 #   sudo bash jojal-server install [--port 8787]   처음 설치
 #   sudo jojal-server update                       새 판으로 업데이트 (안 켜지면 앞 판으로 되돌림)
 #   sudo jojal-server rollback                     바로 앞 판으로 되돌리기
+#   sudo jojal-server public <서브도메인>          Cloudflare Tunnel로 인터넷에 열 때 설정 (끄기: public off)
 #   jojal-server status                            잘 켜져 있는지, 앱에 넣을 주소가 무엇인지
 #   sudo jojal-server uninstall [--purge]          지우기 (--purge는 데이터와 설정까지)
 #
@@ -50,15 +51,13 @@ local_addr() {
   echo "$host:${v##*:}"
 }
 
-# 진짜로 웹소켓 접속을 받아 주는지 본다 (받아 주면 HTTP 101)
-answers() {
-  local code
-  code=$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 1 --http1.1 \
+# 웹소켓으로 접속해 보고 HTTP 상태 번호를 출력한다 (받아 주면 101, 닿지 못하면 000)
+ws_code() { # 주소 기다릴초
+  curl -s -o /dev/null -w '%{http_code}' --noproxy '*' --max-time "$2" --http1.1 \
     -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
-    -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: am9qYWwtc3RhdHVzLWNoaw==' \
-    "http://$(local_addr)/") || true
-  [ "$code" = 101 ]
+    -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: am9qYWwtc3RhdHVzLWNoaw==' "$1" || true
 }
+answers() { [ "$(ws_code "http://$(local_addr)/" 1)" = 101 ]; }
 healthy() { systemctl is-active --quiet "$SERVICE" && answers; }
 wait_healthy() {
   local _
@@ -193,6 +192,26 @@ print_address() {
   say "앱에 넣을 서버 주소: ws://${addr:-서버PC주소}:$(listen_port)"
 }
 
+public_host() { sed -n 's/^JOJAL_PUBLIC_HOST=//p' "$CONF" 2>/dev/null | tail -n 1; }
+
+# 공개 주소로 바깥을 거쳐 접속해 보고, 안 되면 어디를 볼지 알려 준다
+check_public() { # 서브도메인
+  local code; code=$(ws_code "https://$1/" 5)
+  if [ "$code" = 101 ]; then
+    say "✅ 인터넷에서 접속돼요. 앱에 넣을 주소: wss://$1"
+    return 0
+  fi
+  say "❌ 공개 주소 $1 로는 아직 접속되지 않아요 (응답 $code)."
+  case "$code" in
+    000) say "   도메인이나 인증서가 아직 준비되지 않았어요. Cloudflare의 터널에 이 주소가 있는지 보고, 방금 만들었다면 몇 분 뒤 다시 해 보세요." ;;
+    403) say "   Cloudflare가 막았어요. 이 주소에 Access를 걸었거나 Bot Fight Mode가 켜져 있는지 보세요." ;;
+    404) say "   Cloudflare 터널의 Service URL이 http://localhost:$(listen_port) 인지 보세요." ;;
+    429) say "   이 네트워크에서 온 접속이 너무 많아요. 1분 뒤 다시 해 보세요." ;;
+    5*) say "   터널이 서버에 닿지 못해요. 'systemctl status cloudflared'와 터널의 Service URL(http://localhost:$(listen_port))을 보세요." ;;
+  esac
+  return 1
+}
+
 print_firewall_hint() {
   command -v ufw >/dev/null || return 0
   LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active' || return 0
@@ -244,6 +263,56 @@ cmd_rollback() {
   say "✅ $prev 판으로 되돌렸어요. 다시 최신 판으로 가려면 update를 실행하세요."
 }
 
+# 설정 파일에서 이름이 같은 줄을 지우고, 값이 있으면 맨 끝에 새로 적는다
+conf_put() { # 파일 이름 [값]
+  sed -i "/^$2=/d" "$1"
+  if [ $# -ge 3 ]; then printf '%s=%s\n' "$2" "$3" >> "$1"; fi
+}
+
+DEFAULT_STUN=stun:stun.cloudflare.com:3478
+
+cmd_public() { # 서브도메인 또는 off
+  local host=${1:-} new
+  [ $# = 1 ] || die "서브도메인을 하나 적어 주세요 (예: sudo jojal-server public jojal.example.com, 끄려면 public off)."
+  need_root; need_system
+  if ! [ -e "$OPT/current" ] || ! [ -e "$CONF" ]; then die "아직 설치되지 않았어요. install을 먼저 실행해 주세요."; fi
+  if [ "$host" != off ]; then
+    host=${host,,}; host=${host#wss://}; host=${host#https://}; host=${host%/}
+    [[ ${#host} -le 253 && $host =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]*[a-z0-9])?$ ]] ||
+      die "서브도메인만 적어 주세요 (예: jojal.example.com)."
+  fi
+
+  new=$(mktemp "$CONF.XXXXXX")
+  cp -p "$CONF" "$new"
+  if [ "$host" = off ]; then
+    conf_put "$new" JOJAL_PUBLIC_HOST
+    conf_put "$new" JOJAL_SIGNALING_CLOUDFLARE_TUNNEL
+    if grep -qxF "JOJAL_ICE_STUN=$DEFAULT_STUN" "$new"; then conf_put "$new" JOJAL_ICE_STUN; fi
+  else
+    conf_put "$new" JOJAL_PUBLIC_HOST "$host"
+    conf_put "$new" JOJAL_SIGNALING_CLOUDFLARE_TUNNEL 1
+    if ! grep -q '^JOJAL_ICE_STUN=' "$new"; then conf_put "$new" JOJAL_ICE_STUN "$DEFAULT_STUN"; fi
+  fi
+  cp -p "$CONF" "$CONF.before"
+  mv "$new" "$CONF"
+  systemctl restart "$SERVICE" || true
+  if ! wait_healthy; then
+    mv "$CONF.before" "$CONF"
+    systemctl restart "$SERVICE" || true
+    die "새 설정으로 서버가 켜지지 않아 앞 설정으로 되돌렸어요. 로그: sudo journalctl -u $SERVICE -n 50"
+  fi
+  rm -f -- "$CONF.before"
+
+  if [ "$host" = off ]; then
+    say "✅ 공개 설정을 껐어요. 인터넷에서 닿지 않게 하려면 Cloudflare의 터널에서도 이 주소를 지우거나 'sudo systemctl disable --now cloudflared'를 실행하세요."
+    return 0
+  fi
+  say "✅ 서버를 공개 주소용으로 설정했어요."
+  say "Cloudflare 터널에 이렇게 넣으세요: Hostname $host, Service URL http://localhost:$(listen_port)"
+  say "앱에 넣을 주소: wss://$host"
+  say "터널까지 만든 뒤 'jojal-server status'로 인터넷에서 접속되는지 볼 수 있어요."
+}
+
 cmd_status() {
   [ -e "$OPT/current" ] || die "아직 설치되지 않았어요."
   local boot=아니요
@@ -253,6 +322,8 @@ cmd_status() {
   if healthy; then
     say "✅ 켜져 있고 접속을 받아요."
     print_address
+    local host; host=$(public_host)
+    if [ -n "$host" ]; then check_public "$host" || return 1; fi
   else
     say "❌ 접속을 받지 않아요. 로그: sudo journalctl -u $SERVICE -n 50"
     return 1
@@ -274,7 +345,7 @@ cmd_uninstall() {
   fi
 }
 
-usage() { sed -n '3,9s/^# \{0,1\}//p' "$0"; }
+usage() { sed -n '3,10s/^# \{0,1\}//p' "$0"; }
 
 main() {
   local cmd=${1:-}
@@ -283,6 +354,7 @@ main() {
     install) cmd_install "$@" ;;
     update) cmd_update ;;
     rollback) cmd_rollback ;;
+    public) cmd_public "$@" ;;
     status) cmd_status ;;
     uninstall) cmd_uninstall "$@" ;;
     __apply) need_root; apply "$@" ;;
