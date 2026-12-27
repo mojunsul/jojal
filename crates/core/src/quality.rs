@@ -1158,6 +1158,7 @@ mod tests {
                 hardware: false,
                 limited_by: "대역폭".into(),
                 codec: "video/H264".into(),
+                bitrate_known: true,
             })
         );
         assert_eq!(
@@ -1212,6 +1213,7 @@ mod tests {
                 hardware: true,
                 codec: "H264".into(),
                 encoder: "VT".into(),
+                bitrate_known: true,
                 ..VideoSendStats::default()
             }),
             video_recv: Some(VideoRecvStats {

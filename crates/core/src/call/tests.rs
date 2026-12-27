@@ -1066,7 +1066,9 @@ async fn sharing_is_announced_and_cleaned_up() {
 #[tokio::test]
 async fn turn_viewers_get_a_smaller_picture() {
     let mut c = config();
+    // 상한을 직접 정하면 그대로 쓴다 (자동이면 크기와 fps에 따라 바뀐다).
     c.share.max_bitrate_bps = 2_000_000;
+    c.share.max_bitrate_auto = false;
     let (mut a, b) = pair_with(c, config()).await;
     let kb = b.e.me;
     a.events();
