@@ -66,11 +66,15 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
     }
     let capture = args.share.to_config();
     let settings = args.quality.to_settings();
+    let cap = match args.quality.max_kbps {
+        Some(k) => format!("최대 {k}kbps"),
+        None => "화면 크기에 맞춘 최대 비트레이트".to_owned(),
+    };
     println!(
-        "컴퓨터 안에서 {}을(를) {}fps, 최대 {}kbps로 공유해 {}초 재요",
+        "컴퓨터 안에서 {}을(를) {}fps, {}로 공유해 {}초 재요",
         capture.target.label(),
         capture.fps,
-        args.quality.max_kbps,
+        cap,
         args.seconds
     );
     if capture.target == CaptureTarget::Picker {
@@ -104,8 +108,12 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
         config(settings.clone()),
     )
     .await?;
-    let (receiver, receiver_events) =
-        start_call(b_id.clone(), friends("보내는쪽", &a_id)?, config(settings)).await?;
+    let (receiver, receiver_events) = start_call(
+        b_id.clone(),
+        friends("보내는쪽", &a_id)?,
+        config(settings.clone()),
+    )
+    .await?;
     println!("영상 인코더: {:?}", sender.video_encoders());
 
     let mut sender_events = sender_events;
@@ -171,12 +179,15 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
     let received_frames = *received_rx.borrow() - frames_at_start;
     sender.stop_share();
 
+    let summary = summarize(&sends, &last_recv, received_frames, measured)?;
     let report = Report {
         source: capture.target.label(),
-        max_mbps: args.quality.max_kbps as f64 / 1000.0,
+        max_mbps: settings.max_bitrate_for(Some((summary.width, summary.height)), capture.fps)
+            as f64
+            / 1e6,
         cpu_percent: average(&cpu),
         memory_mb: mem,
-        ..summarize(&sends, &last_recv, received_frames, measured)?
+        ..summary
     };
     println!();
     println!("== 결과 ({:.0}초) ==", report.seconds);

@@ -1695,14 +1695,9 @@ impl Engine {
             // TURN(서버 PC)을 거치면 720p, 1.5Mbps까지만 보낸다 (#61).
             let height = self.share_size.map(|(_, h)| h).unwrap_or(0) as f64;
             let scale = (height / TURN_MAX_HEIGHT as f64).max(1.0);
-            (
-                self.share_settings
-                    .max_bitrate_bps
-                    .min(TURN_MAX_BITRATE_BPS),
-                scale,
-            )
+            (self.share_max_bitrate().min(TURN_MAX_BITRATE_BPS), scale)
         } else {
-            (self.share_settings.max_bitrate_bps, 1.0)
+            (self.share_max_bitrate(), 1.0)
         };
         for enc in &mut params.encodings {
             enc.max_bitrate = Some(max_bitrate);
@@ -1715,11 +1710,10 @@ impl Engine {
         }
     }
 
-    /// TURN으로 이어진 친구들의 화면 공유 크기 상한을 다시 맞춘다 (화면 크기가 바뀌었을 때).
-    fn apply_turn_caps(&self) {
-        for s in self.sessions.values().filter(|s| s.relayed) {
-            self.apply_video_params(&s.peer);
-        }
+    /// 지금 공유하는 화면 크기와 fps에서 친구 한 명에게 보낼 비트레이트 상한 (bps).
+    fn share_max_bitrate(&self) -> u64 {
+        self.share_settings
+            .max_bitrate_for(self.share_size, self.share_fps)
     }
 
     fn apply_video_params_all(&self) {
@@ -1787,12 +1781,13 @@ impl Engine {
         match ev {
             CaptureEvent::Started { width, height } => {
                 self.share_size = Some((width, height));
-                self.apply_turn_caps();
+                // 비트레이트 상한이 화면 크기를 따르고, TURN 쪽은 크기도 줄이므로 모두 다시 맞춘다.
+                self.apply_video_params_all();
                 self.emit(CallEvent::ShareStarted { width, height })
             }
             CaptureEvent::Resized { width, height } => {
                 self.share_size = Some((width, height));
-                self.apply_turn_caps();
+                self.apply_video_params_all();
                 self.emit(CallEvent::ShareResized { width, height })
             }
             CaptureEvent::Failed(reason) => {
@@ -2276,7 +2271,7 @@ impl Engine {
                 continue;
             };
             let mut route_changed = false;
-            let max = self.share_settings.max_bitrate_bps;
+            let max = self.share_max_bitrate();
             if let Some(s) = self.sessions.get_mut(&peer) {
                 let cap = if s.relayed {
                     max.min(TURN_MAX_BITRATE_BPS)
@@ -2363,7 +2358,7 @@ impl Engine {
         if viewers.is_empty() {
             return;
         }
-        let need = self.share_settings.max_bitrate_bps;
+        let need = self.share_max_bitrate();
         // 업로드를 직접 정하지 않았으면, 실제로 대역폭이 모자라 화질을 낮추는 것이 몇 초 이어질 때만
         // 업로드가 모자라다고 본다. 혼잡 제어의 추정값은 보내는 양을 따라 올라가서, 넉넉한 회선에서도
         // 시청자 수만큼 넉넉하게 나오지 않기 때문이다. 한 번 그래서 포워딩을 쓰면 이번 공유 동안은 이어 간다.

@@ -186,7 +186,9 @@ async fn forwarder_relays_ciphertext_and_hands_over() {
             ice_servers: vec![],
             audio: AudioMode::Synthetic,
             share: jojal_core::quality::ShareSettings {
+                // 화면 크기와 상관없이 한 줄에 3Mbps로 본다 (자동 상한이면 작은 시험 영상에서 줄어든다).
                 max_bitrate_bps: 3 * MBPS,
+                max_bitrate_auto: false,
                 upload_bps: Some(mbps * MBPS),
                 codec: jojal_core::quality::ShareCodec::Vp8,
                 ..Default::default()

@@ -533,3 +533,43 @@ async fn sharers_codec_choice_wins_either_way() {
         b.handle.hang_up().await;
     }
 }
+
+/// 1080p 60fps를 공유하면 비트레이트 상한이 1080p 30fps 기준(3Mbps)보다 높아진다 (#130).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn share_bitrate_cap_follows_fps() {
+    let (a, mut b) = connected_pair_with("cap-60", flow_codec()).await;
+    a.handle.start_share(pattern(1920, 1080, 60)).unwrap();
+    if b.video.is_none() {
+        b.wait("B 영상 자리", 10, |e| {
+            matches!(e, CallEvent::RemoteVideo { .. })
+        })
+        .await;
+    }
+    // 혼잡 제어가 올라올 때까지 조금 기다리며 목표 비트레이트의 최댓값을 본다.
+    let mut best = 0.0_f64;
+    for _ in 0..8 {
+        let _ = watch(b.video.as_mut().unwrap(), 2).await;
+        let sa = a
+            .handle
+            .stats()
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap_or_default()
+            .stats;
+        if let Some(s) = sa.video_send {
+            best = best.max(s.target_bitrate_bps);
+        }
+        if best > 3_500_000.0 {
+            break;
+        }
+    }
+    assert!(
+        best > 3_500_000.0,
+        "1080p 60fps인데 목표 비트레이트가 {:.2}Mbps까지만 올라감",
+        best / 1e6
+    );
+    a.handle.hang_up().await;
+    b.handle.hang_up().await;
+}
