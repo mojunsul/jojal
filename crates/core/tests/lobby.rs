@@ -407,6 +407,28 @@ async fn ring_answers_busy_cancel_and_glare() {
     assert_eq!(info.room, room);
 }
 
+/// 통화 중인 친구에게 계속 전화해도 알림은 1분에 다섯 번까지만 뜬다.
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_friend_is_not_flooded_with_missed_calls() {
+    let (_s, url) = server().await;
+    let mut a = App::start("가", Some(&url), 0);
+    let mut b = App::start("나", Some(&url), 0);
+    befriend(&mut a, &mut b).await;
+    b.lobby.set_call(place(&url, "other", &["다"]));
+    settle().await;
+    a.lobby.set_call(place(&url, "room1", &[]));
+    for _ in 0..7 {
+        a.lobby.ring("나");
+        assert_eq!(a.ring_result().await, RingResult::Busy);
+    }
+    settle().await;
+    let mut missed = 0;
+    while let Ok(ev) = b.events.try_recv() {
+        missed += usize::from(matches!(ev, LobbyEvent::MissedWhileBusy { .. }));
+    }
+    assert_eq!(missed, 5);
+}
+
 /// 서로 다른 앱에 시킨 일의 앞뒤를 맞추려고 잠깐 기다린다.
 async fn settle() {
     tokio::time::sleep(Duration::from_millis(300)).await;

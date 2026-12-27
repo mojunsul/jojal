@@ -197,8 +197,9 @@ print_firewall_hint() {
   command -v ufw >/dev/null || return 0
   LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active' || return 0
   local net; net=$(lan_net)
-  say "방화벽(ufw)이 켜져 있어요. 다른 기기가 접속하지 못하면 집 안에서만 열리게 이 줄을 실행하세요:"
-  say "  sudo ufw allow from ${net:-192.168.0.0/16} to any port $(listen_port) proto tcp"
+  # proto를 적지 않으면 TCP(접속)와 UDP(앱이 서버를 저절로 찾기)를 함께 연다
+  say "방화벽(ufw)이 켜져 있어요. 집 안의 다른 기기에만 열리게 이 줄을 실행하세요 (TCP와 UDP 모두):"
+  say "  sudo ufw allow from ${net:-192.168.0.0/16} to any port $(listen_port)"
 }
 
 cmd_install() {
@@ -221,6 +222,7 @@ cmd_install() {
   fi
   download_and_apply "$port"
   print_address
+  if [ "$port" != 8787 ]; then say "8787이 아닌 포트에서는 앱이 서버를 저절로 찾지 못해요. 위 주소를 앱에 직접 넣어 주세요."; fi
   print_firewall_hint
 }
 

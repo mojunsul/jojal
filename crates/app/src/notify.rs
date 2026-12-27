@@ -18,9 +18,10 @@ pub fn show(title: impl Into<String>, body: impl Into<String>) {
 #[cfg(target_os = "macos")]
 fn send(title: &str, body: &str) -> Result<(), String> {
     const SCRIPT: &str = "on run argv\n\
-        display notification (item 2 of argv) with title (item 1 of argv) sound name \"Ping\"\n\
+        display notification (item 3 of argv) with title (item 2 of argv) sound name \"Ping\"\n\
         end run";
-    run(std::process::Command::new("/usr/bin/osascript").args(["-e", SCRIPT, title, body]))
+    // 옵션이 아닌 첫 인자 뒤부터는 옵션으로 읽지 않는다. 그래서 `-`로 시작하는 이름도 글로만 쓰인다.
+    run(std::process::Command::new("/usr/bin/osascript").args(["-e", SCRIPT, "jojal", title, body]))
 }
 
 /// Windows: 설치 프로그램으로 등록한 앱이 아니어서 알림 센터에는 PowerShell 이름으로 나온다.
@@ -59,5 +60,6 @@ mod tests {
             return;
         }
         super::send("동균 님의 전화 \"시험\"", "Jojal에서 받을 수 있어요").unwrap();
+        super::send("-l 님의 전화", "-e").unwrap();
     }
 }

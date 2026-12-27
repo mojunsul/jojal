@@ -15,7 +15,7 @@
 //! 집 서버 PC에서 가볍게 돌리도록 접속 수, 메시지 크기, 메시지 속도에 상한을 둔다.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -59,6 +59,8 @@ pub struct ServerConfig {
     pub message_burst: f64,
     /// 폐기된 키 목록 파일 (폐기 증명서 한 줄에 하나). 있으면 시작할 때 읽고, 새 폐기를 덧붙인다.
     pub revoked_file: Option<PathBuf>,
+    /// 집 안 주소(사설, 링크 로컬, 이 컴퓨터)에서 온 접속만 받는다. 앱이 대신 켜는 서버가 쓴다.
+    pub local_only: bool,
     /// 이 서버를 가리키는 임의 값. 앱이 여러 주소로 같은 서버에 두 번 붙지 않게 한다.
     pub server_id: String,
 }
@@ -89,6 +91,7 @@ impl Default for ServerConfig {
             messages_per_second: 20.0,
             message_burst: 100.0,
             revoked_file: None,
+            local_only: false,
             server_id: random_id(),
         }
     }
@@ -150,6 +153,10 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> std::io::Resu
         let (stream, addr) = listener.accept().await?;
         // 끝난 접속을 치운다.
         while connections.try_join_next().is_some() {}
+        if shared.config.local_only && !is_local_network(&addr.ip()) {
+            log::warn!("{addr}: 집 밖에서 온 접속이라 받지 않음");
+            continue;
+        }
         let shared = shared.clone();
         let current = shared.connections.fetch_add(1, Ordering::SeqCst);
         connections.spawn(async move {
@@ -178,7 +185,7 @@ pub async fn answer_discovery(socket: UdpSocket, port: u16, server_id: String) {
     let mut buf = [0u8; 256];
     loop {
         match socket.recv_from(&mut buf).await {
-            Ok((n, from)) if &buf[..n] == QUERY.as_slice() && is_local_network(&from) => {
+            Ok((n, from)) if &buf[..n] == QUERY.as_slice() && is_local_network(&from.ip()) => {
                 let _ = socket.send_to(&answer, from).await;
             }
             Ok(_) => {}
@@ -191,10 +198,11 @@ pub async fn answer_discovery(socket: UdpSocket, port: u16, server_id: String) {
     }
 }
 
-fn is_local_network(addr: &SocketAddr) -> bool {
-    match addr.ip() {
-        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
-        std::net::IpAddr::V6(ip) => ip.is_loopback(),
+/// 같은 집(같은 네트워크)에서 쓰는 주소인지. 인터넷 주소면 false.
+pub fn is_local_network(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_loopback(),
     }
 }
 
@@ -801,5 +809,22 @@ mod tests {
         assert!(limit.allow());
         assert!(limit.allow());
         assert!(!limit.allow());
+    }
+
+    #[test]
+    fn only_home_addresses_are_local() {
+        for home in [
+            "127.0.0.1",
+            "192.168.0.10",
+            "10.1.2.3",
+            "172.16.0.1",
+            "169.254.1.1",
+            "::1",
+        ] {
+            assert!(is_local_network(&home.parse().unwrap()), "{home}");
+        }
+        for outside in ["8.8.8.8", "172.32.0.1", "100.64.0.1", "2001:db8::1"] {
+            assert!(!is_local_network(&outside.parse().unwrap()), "{outside}");
+        }
     }
 }
