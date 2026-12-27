@@ -756,6 +756,8 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         }),
         CallEvent::ShareStopped { reason } => ui(window, move |w| {
             w.set_sharing(false);
+            // 시작하던 중에 멈춰도(고르기 화면 취소 등) 공유 버튼을 다시 누를 수 있게 한다.
+            w.set_share_starting(false);
             w.set_sharing_text("내 화면을 공유하고 있어요".into());
             if !w.get_remote_sharing() {
                 w.set_share_stats("".into());
