@@ -6,7 +6,7 @@ name: 시그널링 서버 배포 파일
 # 앱과 libwebrtc는 빌드하지 않는다.
 on:
   push:
-    branches: [main]
+    branches: [main, "probe/signaling-udp"]
     paths: &paths
       - "crates/signaling/**"
       - "crates/protocol/**"
