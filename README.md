@@ -210,13 +210,24 @@ target/release/jojal-app --bench --report mac.json     # 결과를 JSON으로도
 
 화면 위쪽 왼편의 흰·검은 칸은 프레임 번호(2진수)이고, 가운데 흰 상자가 튀면 눈으로도 끊김이 보입니다.
 CPU 그리기(`--renderer software`)는 "다 그렸다" 신호가 없어서, 지연을 UI에 넣은 시각까지만 잽니다.
+GPU를 열지 못하면 앱이 알아서 CPU 그리기로 바꾸고, 결과의 "그리기" 줄에 그렇게 적습니다.
 
-**부탁:** Mac과 Windows에서 아래 두 줄을 실행해 결과를 알려 주세요. Slint 확정 여부는 이 숫자로 정합니다.
+### 실측 결과와 결론 (2026년 12월 27일)
 
-```sh
-target/release/jojal-app --bench
-target/release/jojal-app --bench --source loopback
-```
+`jojal-app --bench`로 1080p 시험 영상을 GPU(OpenGL) 그리기로 15초씩 쟀습니다.
+
+| 기기 | 목표 | 표시 fps | 끊김 | 지연 평균 | CPU | 메모리 |
+| --- | --- | --- | --- | --- | --- | --- |
+| MacBook Air (Apple 실리콘, 8코어) | 60fps | 60.0 | 0번 | 20.6ms | 54% | 132MB |
+| Windows PC (12코어) | 60fps | 60.0 | 0번 | 5.6ms | 48% | 167MB |
+| Windows PC (12코어) | 120fps | 120.0 | 9번 (0.5%) | 5.4ms | 90% | 128MB |
+
+설계 문서의 기준(1080p 30fps 끊김 없음)을 Mac과 Windows 모두 60fps에서 넘어서, **UI는 Slint로 확정**합니다.
+Flutter로 바꿀 필요가 없습니다.
+
+참고: GitHub Actions의 Mac 러너(가상 머신)에서는 GPU 그리기가 3.6fps까지 떨어졌지만, 실제 Mac에서는 문제가 없어
+가상 머신의 그래픽 한계로 봅니다. 앱 크기(release)는 Mac 28MB, Windows 37MB, Linux 41MB이고,
+절반 정도는 3단계에서도 필요한 libwebrtc(영상 코덱 포함)입니다.
 
 ### Linux에서 앱을 빌드할 때
 
@@ -250,7 +261,7 @@ Windows는 libwebrtc가 C 런타임을 정적으로(/MT) 링크하므로 `.cargo
 
 0. **준비:** 저장소, 워크스페이스, CI
 1. **1:1 음성 (CLI):** 신원 키, 친구 추가, libwebrtc 직접 연결과 음성, 서버 PC의 시그널링·coturn (같은 공유기 안 통화까지 됨, 서버 PC 배포와 coturn은 다음)
-2. **Slint UI 검증:** 통화 화면과 1080p 영상 표시 성능 측정 ← 지금 (앱 통화 화면과 측정 도구까지 됨, Mac·Windows 실측 결과로 확정)
+2. **Slint UI 검증:** 통화 화면과 1080p 영상 표시 성능 측정 (끝: Mac·Windows 모두 1080p 60fps 끊김 없음, Slint 확정)
 3. **1:1 화면 공유:** 화면 캡처, 하드웨어 인코딩, 화질 자동 조절
 4. **그룹 통화 (최대 8명):** 메시 연결, 그룹 키, simulcast, 차단·강퇴
 5. **화면 공유 포워딩:** 업로드가 모자랄 때만 업로드가 좋은 참가자를 거쳐 전달
