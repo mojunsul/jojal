@@ -53,6 +53,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      - name: 서명 시험 (Mac)
+        if: runner.os == 'macOS'
+        run: packaging/mac/test-sign.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
