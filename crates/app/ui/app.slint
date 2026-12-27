@@ -151,7 +151,8 @@ component EmptyStage inherits Rectangle {
 }
 
 export component AppWindow inherits Window {
-    title: "Jojal";
+    title: root.person-label == "" ? "Jojal" : "Jojal (" + root.person-label + ")";
+    icon: @image-url("../assets/icon.png");
     preferred-width: 1280px;
     preferred-height: 780px;
     min-width: 1100px;
@@ -195,6 +196,11 @@ export component AppWindow inherits Window {
     in-out property <int> video-source-index;
     in property <string> renderer-name;
 
+    // ── 정보 창 ──
+    in property <string> build-label;
+    // 시험용으로 연 창이면 "시험용 2"
+    in property <string> person-label;
+
     // ── 화면 공유 ──
     // 고를 수 있는 공유 대상 (창, 화면, Mac 고르기 화면, 시험 영상)
     in property <[string]> share-sources: ["창 하나"];
@@ -211,6 +217,8 @@ export component AppWindow inherits Window {
     in property <string> share-stats;
     in-out property <bool> show-share-stats: true;
 
+    callback open-logs();
+    callback open-test-person();
     callback copy-key();
     callback add-friend(string, string);
     callback remove-friend(string);
@@ -229,9 +237,9 @@ export component AppWindow inherits Window {
 
     about-popup := PopupWindow {
         x: (root.width - 420px) / 2;
-        y: (root.height - 380px) / 2;
+        y: (root.height - 500px) / 2;
         width: 420px;
-        height: 380px;
+        height: 500px;
         close-policy: close-on-click-outside;
         Rectangle {
             background: Palette.panel;
@@ -246,8 +254,32 @@ export component AppWindow inherits Window {
                     color: Palette.text;
                 }
                 Text {
+                    text: "판: " + root.build-label;
+                    color: Palette.muted-text;
+                }
+                Text {
                     text: "화면 그리기: " + root.renderer-name;
                     color: Palette.muted-text;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button {
+                        text: "로그 폴더 열기";
+                        clicked => { root.open-logs(); }
+                    }
+                    Button {
+                        text: "시험용으로 하나 더 열기";
+                        clicked => {
+                            about-popup.close();
+                            root.open-test-person();
+                        }
+                    }
+                }
+                Text {
+                    text: "시험용은 이 컴퓨터에서 다른 사람으로 하나 더 열려요. 통화와 측정 숫자는 로그에도 남아요.";
+                    color: Palette.muted-text;
+                    font-size: 12px;
+                    wrap: word-wrap;
                 }
                 Text {
                     text: "1080p 영상 표시 시험";
@@ -284,7 +316,7 @@ export component AppWindow inherits Window {
                 spacing: 10px;
 
                 Text {
-                    text: "조잘";
+                    text: root.person-label == "" ? "조잘" : "조잘 · " + root.person-label;
                     font-size: 22px;
                     font-weight: 800;
                     color: Palette.text;

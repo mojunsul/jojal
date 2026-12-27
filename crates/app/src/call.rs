@@ -103,6 +103,9 @@ async fn run(
                         };
                         // 캡처 객체를 만드는 동안 잠깐 막힐 수 있다 (권한 확인 등).
                         let result = tokio::task::block_in_place(|| handle.start_share(config));
+                        if let Err(e) = &result {
+                            log::warn!("화면 공유를 시작하지 못함: {e:#}");
+                        }
                         ui(&window, move |w| {
                             w.set_share_starting(false);
                             match result {
@@ -194,6 +197,9 @@ async fn run(
                         lines.push(format!("받기 ← {sharer} {l}"));
                     }
                 }
+                for l in &lines {
+                    log::info!("{l}");
+                }
                 let text = lines.join("\n");
                 ui(&window, move |w| w.set_share_stats(text.into()));
             }
@@ -203,6 +209,7 @@ async fn run(
                         tokio::spawn(show_remote(name, video, remote.clone()));
                     }
                     Some(ev) => {
+                        log_event(&ev);
                         let stopped = matches!(ev, CallEvent::Stopped { .. });
                         match &ev {
                             CallEvent::RemoteShare { name, sharing } => {
@@ -259,6 +266,7 @@ async fn start(
     muted: bool,
 ) -> Option<(CallHandle, mpsc::UnboundedReceiver<CallEvent>)> {
     let fail = |msg: String| {
+        log::warn!("{msg}");
         ui(window, move |w| {
             w.set_call_phase("idle".into());
             w.set_status_text(msg.into());
@@ -302,6 +310,14 @@ async fn start(
             fail(format!("통화를 시작하지 못했어요: {e:#}"));
             None
         }
+    }
+}
+
+/// 통화 이벤트를 로그에 남긴다. 채팅 내용은 남기지 않는다.
+fn log_event(ev: &CallEvent) {
+    match ev {
+        CallEvent::Chat { name, .. } => log::info!("채팅 받음: {name}"),
+        ev => log::info!("{ev:?}"),
     }
 }
 

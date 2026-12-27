@@ -11,9 +11,14 @@
 //! jojal-app --bench                          1080p 30fps 표시를 15초 재고 결과를 출력한 뒤 종료
 //! jojal-app --bench --source loopback        압축 → 복호화까지 거친 영상으로 재기
 //! jojal-app --renderer software              GPU 대신 CPU로 그리기
+//! jojal-app --test-person                    시험용 사람으로 하나 더 열기
 //! ```
 
+// Windows에서 더블클릭했을 때 검은 터미널 창이 함께 뜨지 않게 한다.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 mod call;
+mod desktop;
 mod settings;
 mod share;
 mod stats;
@@ -33,6 +38,7 @@ use jojal_core::PublicKey;
 use slint::{ComponentHandle, Model, ModelRc, RenderingState, SharedString, VecModel};
 
 use crate::call::UiCommand;
+use crate::desktop::Home;
 use crate::settings::AppSettings;
 use crate::stats::{ProcessProbe, VideoStats};
 use crate::video::{FrameSlot, Source, VideoConfig, VideoRunner};
@@ -46,6 +52,10 @@ struct Args {
     /// 신원 키와 친구 목록을 둘 폴더 (CLI `jojal`과 같은 폴더를 쓴다)
     #[arg(long, env = "JOJAL_HOME")]
     home: Option<PathBuf>,
+
+    /// 같은 컴퓨터에서 통화를 시험할 다른 사람으로 연다 (폴더 안의 test-2, test-3, …를 쓴다)
+    #[arg(long, conflicts_with = "bench")]
+    test_person: bool,
 
     /// 화면을 그리는 방식: gpu(OpenGL, 기본) 또는 software(CPU)
     #[arg(long, value_enum, default_value_t = Renderer::Gpu)]
@@ -124,12 +134,32 @@ fn parse_size(s: &str) -> Result<(u32, u32), String> {
 const WARMUP: Duration = Duration::from_secs(2);
 
 fn main() {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("warn,libwebrtc=off"),
-    )
-    .init();
+    desktop::attach_terminal();
     let args = Args::parse();
-    match run(args) {
+    let result = open_home(&args).and_then(|home| {
+        if args.bench {
+            desktop::log_to_terminal();
+            return run(args, &home);
+        }
+        desktop::log_to_file(&home);
+        log::info!(
+            "Jojal {} 시작 ({} {}), 폴더 {}",
+            desktop::build_label(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            home.dir().display()
+        );
+        let result = run(args, &home);
+        match &result {
+            Ok(_) => log::info!("Jojal을 닫음"),
+            Err(e) => {
+                log::error!("{e:#}");
+                desktop::show_startup_error(&home);
+            }
+        }
+        result
+    });
+    match result {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             eprintln!("오류: {e:#}");
@@ -138,7 +168,15 @@ fn main() {
     }
 }
 
-fn run(args: Args) -> Result<i32> {
+fn open_home(args: &Args) -> Result<Home> {
+    let base = match &args.home {
+        Some(dir) => dir.clone(),
+        None => Profile::default_location()?.dir().to_path_buf(),
+    };
+    Home::open(base, args.test_person)
+}
+
+fn run(args: Args, home: &Home) -> Result<i32> {
     let renderer = select_renderer(args.renderer)?;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -148,10 +186,7 @@ fn run(args: Args) -> Result<i32> {
         .build()
         .context("tokio 런타임 시작 실패")?;
 
-    let profile = match &args.home {
-        Some(dir) => Profile::at(dir),
-        None => Profile::default_location()?,
-    };
+    let profile = Profile::at(home.dir());
     let (identity, _) = profile.load_or_create_identity()?;
     let identity = Arc::new(identity);
 
@@ -160,6 +195,9 @@ fn run(args: Args) -> Result<i32> {
     window.set_chat(ModelRc::new(VecModel::<ChatLine>::default()));
     show_friends(&window, &profile.load_friends().unwrap_or_default());
 
+    if home.person > 1 {
+        AppSettings::seed_test_person(&home.base, profile.dir());
+    }
     let saved = AppSettings::load(profile.dir());
     window.set_server_url(saved.server_url.clone().into());
     window.set_room(saved.room.clone().into());
@@ -239,6 +277,7 @@ fn run(args: Args) -> Result<i32> {
     wire_call(&window, &commands, &profile);
     share::wire(&window, &commands, rt.handle());
     wire_friends(&window, &profile, identity.public_key());
+    wire_desktop(&window, home);
 
     // 영상 시험
     let slot = FrameSlot::new(window.as_weak(), stats.clone());
@@ -282,7 +321,7 @@ fn run(args: Args) -> Result<i32> {
         });
     }
 
-    // 1초마다 CPU·메모리를 기록하고 겹쳐 보이는 숫자를 고친다.
+    // 1초마다 CPU·메모리를 기록하고 겹쳐 보이는 숫자를 고친다. 5초마다 로그에도 남긴다.
     let probe = Rc::new(RefCell::new(ProcessProbe::new()));
     let ticker = slint::Timer::default();
     {
@@ -290,23 +329,38 @@ fn run(args: Args) -> Result<i32> {
         let stats = stats.clone();
         let probe = probe.clone();
         let video_source = video_source.clone();
+        let mut seconds = 0u32;
         ticker.start(
             slint::TimerMode::Repeated,
             Duration::from_secs(1),
             move || {
                 let Some(w) = weak.upgrade() else { return };
-                if !w.get_video_on() {
+                let video_on = w.get_video_on();
+                if !video_on && w.get_call_phase() != "in-call" {
                     return;
                 }
+                seconds = seconds.wrapping_add(1);
+                let write_log = seconds.is_multiple_of(5);
                 if let Some((cpu, rss)) = probe.borrow_mut().sample() {
-                    stats.add_process_sample(cpu, rss);
+                    if video_on {
+                        stats.add_process_sample(cpu, rss);
+                    }
+                    if write_log {
+                        log::info!(
+                            "[이 프로그램] CPU {cpu:.0}% (100% = 코어 하나), 메모리 {rss:.0}MB"
+                        );
+                    }
                 }
-                let summary = stats.summary(fps);
-                w.set_video_stats(
-                    summary
-                        .overlay(renderer_label, video_source.borrow().label())
-                        .into(),
-                );
+                if !video_on {
+                    return;
+                }
+                let text = stats
+                    .summary(fps)
+                    .overlay(renderer_label, video_source.borrow().label());
+                if write_log {
+                    log::info!("영상 표시 시험: {}", text.replace('\n', " | "));
+                }
+                w.set_video_stats(text.into());
             },
         );
     }
@@ -315,6 +369,10 @@ fn run(args: Args) -> Result<i32> {
         return run_bench(&window, &args, renderer_label, stats, runner);
     }
 
+    // 창이 실제로 뜬 뒤에 한 줄 남긴다 (CI가 이 줄로 앱이 열렸는지 본다).
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        log::info!("창을 띄움, 화면 그리기: {renderer_label}")
+    });
     window.run().context("화면 실행 실패")?;
     runner.borrow_mut().take();
     drop(commands);
@@ -397,6 +455,46 @@ fn wire_friends(window: &AppWindow, profile: &Profile, me: PublicKey) {
     });
 
     window.on_copy_key(|| log::debug!("공개키를 복사함"));
+}
+
+/// 정보 창의 로그 폴더, 시험용으로 하나 더 열기 단추.
+fn wire_desktop(window: &AppWindow, home: &Home) {
+    window.set_build_label(desktop::build_label().into());
+    if home.person > 1 {
+        window.set_person_label(format!("시험용 {}", home.person).into());
+    }
+    if home.in_use {
+        let msg =
+            "Jojal이 이미 켜져 있어요. 다른 사람으로 시험하려면 정보 > 시험용으로 하나 더 열기";
+        log::warn!("같은 폴더를 쓰는 앱이 이미 켜져 있음");
+        window.set_status_text(msg.into());
+    }
+
+    let weak = window.as_weak();
+    let dir = home.log_dir();
+    window.on_open_logs(move || {
+        if let Err(e) = desktop::open_path(&dir) {
+            show_status(
+                &weak,
+                format!("로그 폴더를 열지 못했어요: {e} ({})", dir.display()),
+            );
+        }
+    });
+
+    let weak = window.as_weak();
+    let base = home.base.clone();
+    window.on_open_test_person(move || {
+        if let Err(e) = desktop::open_test_person(&base) {
+            show_status(&weak, format!("시험용 앱을 열지 못했어요: {e}"));
+        }
+    });
+}
+
+fn show_status(window: &slint::Weak<AppWindow>, text: String) {
+    log::warn!("{text}");
+    if let Some(w) = window.upgrade() {
+        w.set_status_text(text.into());
+    }
 }
 
 fn wire_call(
