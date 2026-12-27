@@ -42,20 +42,25 @@ def windows_of(pid):
     return found
 
 
-def open_app(folder, title, *args):
+def open_app(folder, title, expect, *args):
     p = subprocess.Popen([exe, "--home", home, *args], creationflags=subprocess.DETACHED_PROCESS)
     log = folder / "logs/jojal.log"
     for _ in range(30):
         time.sleep(1)
         text = log.read_text("utf-8") if log.exists() else ""
-        if "창을 띄움" in text and windows_of(p.pid):
+        if "창을 띄움" in text and expect in text and windows_of(p.pid):
             break
     print(f"창: {windows_of(p.pid)}\n{text}")
     assert windows_of(p.pid) == [title], "앱 창 하나만 떠야 함"
+    assert expect in text, f"'{expect}'이(가) 로그에 없음"
     return p
 
 
-opened = [open_app(home, "Jojal"), open_app(home / "test-2", "Jojal (시험용 2)", "--test-person")]
+# 같은 네트워크에 서버가 없으면 첫 앱이 서버를 켜고, 두 번째 앱은 그 서버를 찾아 붙는다.
+opened = [
+    open_app(home, "Jojal", "이 앱이 서버를 켬"),
+    open_app(home / "test-2", "Jojal (시험용 2)", "로비에 붙음", "--test-person"),
+]
 for p in opened:
     p.kill()
 

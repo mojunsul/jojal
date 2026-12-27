@@ -199,6 +199,7 @@ fn run(args: Args, home: &Home) -> Result<i32> {
 
     if home.person > 1 {
         AppSettings::seed_test_person(&home.base, profile.dir());
+        name_test_person(home, &profile)?;
     }
     let saved = AppSettings::load(profile.dir());
     window.set_server_url(saved.server_url.clone().into());
@@ -454,6 +455,19 @@ fn read_audio(w: &AppWindow, dir: &std::path::Path) -> AudioMode {
             speaker: device(spk_i),
         }
     }
+}
+
+/// 처음 여는 시험용 사람에게 닉네임을 붙이고, 서버 설정은 원래 사람의 것을 쓴다.
+fn name_test_person(home: &Home, profile: &Profile) -> Result<()> {
+    let mut social = profile.load_social();
+    if social.nickname.is_empty() {
+        let base = Profile::at(&home.base).load_social();
+        social.nickname = format!("시험용 {}", home.person);
+        social.servers = base.servers;
+        social.lan = base.lan;
+        profile.save_social(&social)?;
+    }
+    Ok(())
 }
 
 /// 정보 창의 로그 폴더, 시험용으로 하나 더 열기 단추.

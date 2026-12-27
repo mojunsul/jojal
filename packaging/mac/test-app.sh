@@ -19,16 +19,19 @@ xattr -w com.apple.quarantine "0081;00000000;Safari;" "$app"
 spctl --assess --type execute --verbose=4 "$app" || true
 xattr -d com.apple.quarantine "$app"
 
-wait_log() {
+wait_log() { # <로그 파일> <기다릴 글>
   for _ in $(seq 30); do
-    if grep -q "창을 띄움" "$1" 2>/dev/null; then cat "$1"; return; fi
+    if grep -q "$2" "$1" 2>/dev/null; then grep "$2" "$1"; return; fi
     sleep 1
   done
-  echo "창이 뜨지 않음: $1"; cat "$1" || true; return 1
+  echo "'$2'이(가) 나오지 않음: $1"; cat "$1" || true; return 1
 }
 open -n "$app" --args --home "$home"
-wait_log "$home/logs/jojal.log"
+wait_log "$home/logs/jojal.log" "창을 띄움"
+# 같은 네트워크에 서버가 없으면 첫 앱이 서버를 켜고, 두 번째 앱은 그 서버를 찾아 붙는다.
+wait_log "$home/logs/jojal.log" "이 앱이 서버를 켬"
 # 앱의 "시험용으로 하나 더 열기" 단추가 하는 일
 open -n "$app" --args --home "$home" --test-person
-wait_log "$home/test-2/logs/jojal.log"
+wait_log "$home/test-2/logs/jojal.log" "창을 띄움"
+wait_log "$home/test-2/logs/jojal.log" "로비에 붙음"
 pkill -x Jojal
