@@ -215,7 +215,7 @@ pub fn color_difference(w: &AppWindow) -> Result<u8, PlatformError> {
         SCREEN.with_borrow_mut(|s| s.set_cpu(w, Place::Test, cpu));
         let cpu = w.window().take_snapshot()?;
         // 그림이 안 나온 빈 화면끼리 같다고 하지 않게, 여러 색이 있는지 먼저 본다.
-        let colors: HashSet<_> = cpu.as_bytes().chunks_exact(4).collect();
+        let colors: HashSet<_> = cpu.as_bytes().as_chunks::<4>().0.iter().collect();
         if colors.len() < 256 {
             return Err(PlatformError::Other("색 비교용 그림이 보이지 않음".into()));
         }

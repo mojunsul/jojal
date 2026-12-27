@@ -1,7 +1,8 @@
 //! I420 프레임을 OpenGL 셰이더로 RGBA 텍스처에 옮긴다.
 //!
 //! 색 공식은 CPU 변환(libyuv의 `I420ToABGR`)과 같은 BT.601 영상 범위이고, 색 판은 두 칸씩 그대로
-//! 늘린다. 그래서 어느 쪽으로 바꿔도 픽셀이 같다(반올림 1 차이).
+//! 늘린다. 규격의 파랑 계수는 2.017이지만 libyuv는 2.0을 쓰므로 여기서도 2.0을 쓴다. 그래서 어느
+//! 쪽으로 바꿔도 픽셀이 같다(반올림 차이만 있음).
 
 // OpenGL 함수는 모두 unsafe다. 여기 있는 함수는 Slint의 그리기 알림 안에서만, 즉 이 창의 OpenGL이
 // 지금 스레드에 잡혀 있을 때만 부른다.
@@ -35,7 +36,7 @@ void main() {
     float y = 1.164383 * (texture(luma, at / luma_size).r - 16.0 / 255.0);
     float u = texture(chroma_u, half_at).r - 128.0 / 255.0;
     float v = texture(chroma_v, half_at).r - 128.0 / 255.0;
-    color = vec4(y + 1.596027 * v, y - 0.391762 * u - 0.812968 * v, y + 2.017232 * u, 1.0);
+    color = vec4(y + 1.596027 * v, y - 0.391762 * u - 0.812968 * v, y + 2.0 * u, 1.0);
 }
 ";
 
@@ -136,6 +137,7 @@ impl GlConverter {
                 old.delete(gl);
             }
             *slot = Some(Textures::new(gl, size)?);
+            log::info!("영상 텍스처를 만듦 ({}x{})", size.0, size.1);
         }
         let textures = slot.as_ref().expect("바로 위에서 만듦");
 
@@ -208,6 +210,7 @@ impl Converter for GlConverter {
             let state = State::save(&self.gl);
             let image = self.draw(place, frame);
             state.restore(&self.gl);
+            debug_assert_eq!(state, State::save(&self.gl), "상태를 돌려놓지 않음");
             image
         }
     }
@@ -342,6 +345,7 @@ unsafe fn gl_error(gl: &glow::Context) -> Option<u32> {
 }
 
 /// Slint가 쓰던 OpenGL 상태 가운데 여기서 바꾸는 것. 그리기 알림은 상태를 그대로 돌려놓아야 한다.
+#[derive(Debug, PartialEq)]
 struct State {
     program: Option<glow::Program>,
     vertices: Option<glow::VertexArray>,
@@ -372,6 +376,7 @@ impl State {
             gl.active_texture(glow::TEXTURE0 + unit);
             gl.get_parameter_texture(glow::TEXTURE_BINDING_2D)
         });
+        gl.active_texture(active_texture as u32);
         let mut viewport = [0; 4];
         gl.get_parameter_i32_slice(glow::VIEWPORT, &mut viewport);
         Self {
@@ -389,7 +394,7 @@ impl State {
         }
     }
 
-    unsafe fn restore(self, gl: &glow::Context) {
+    unsafe fn restore(&self, gl: &glow::Context) {
         gl.use_program(self.program);
         gl.bind_vertex_array(self.vertices);
         gl.bind_buffer(glow::ARRAY_BUFFER, self.array_buffer);

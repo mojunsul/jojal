@@ -587,7 +587,9 @@ fn run_bench(
     window.show().context("창을 띄우지 못했어요")?;
     window.invoke_set_video(true);
 
-    let result: Rc<RefCell<Option<(stats::Summary, bool, Option<u8>)>>> = Rc::default();
+    /// 잰 숫자, GPU에서 색을 바꿨는지, 색 차이
+    type Measured = (stats::Summary, bool, Option<u8>);
+    let result: Rc<RefCell<Option<Measured>>> = Rc::default();
     let warmup_timer = slint::Timer::default();
     {
         let stats = stats.clone();
