@@ -92,8 +92,8 @@ async fn turn_for(addr: &str, from: &str) -> Option<IceServer> {
 async fn announces(addr: &str, ip: Ipv4Addr) -> bool {
     let want = [format!("turn:{ip}:3478")];
     let seen = async {
-        while turn_for(addr, "127.0.0.1").await.map(|t| t.urls) != Some(want.to_vec()) {
-            sleep(Duration::from_millis(50)).await;
+        while turn_for(addr, "192.0.2.1").await.map(|t| t.urls) != Some(want.to_vec()) {
+            sleep(Duration::from_millis(200)).await;
         }
     };
     timeout(Duration::from_secs(10), seen).await.is_ok()
@@ -118,7 +118,7 @@ async fn a_known_address_is_kept_while_the_stun_server_is_silent() {
     *says.lock().unwrap() = None;
     // 한 번 묻고 포기하는 데 3초쯤 걸린다.
     sleep(Duration::from_millis(3500)).await;
-    let turn = turn_for(&addr, "127.0.0.1").await.expect("주소를 잊음");
+    let turn = turn_for(&addr, "192.0.2.1").await.expect("주소를 잊음");
     assert_eq!(turn.urls, [format!("turn:{A}:3478")]);
 }
 
@@ -127,6 +127,25 @@ async fn an_unknown_address_is_not_announced() {
     let addr = start(vec![stun(Arc::default()).await]).await;
     sleep(Duration::from_millis(300)).await;
     assert!(turn_for(&addr, "127.0.0.1").await.is_none());
+}
+
+/// 집 안에서 집의 공인 주소로 접속하는 것을 막는 공유기가 많다.
+#[tokio::test]
+async fn people_at_home_also_get_the_home_address() {
+    let addr = start(vec![stun(Arc::new(Mutex::new(Some(A)))).await]).await;
+    assert!(announces(&addr, A).await);
+    let public = format!("turn:{A}:3478");
+    // STUN 서버가 이 컴퓨터에 있으므로 집 안 주소는 127.0.0.1이다.
+    let both = ["turn:127.0.0.1:3478".to_owned(), public.clone()];
+    for home in [A.to_string().as_str(), "192.168.0.5"] {
+        assert_eq!(turn_for(&addr, home).await.unwrap().urls, both, "{home}");
+    }
+    let away = turn_for(&addr, "192.0.2.1").await.unwrap().urls;
+    assert_eq!(
+        away,
+        [public],
+        "집 안 주소는 집에서 온 사람에게만 알려 준다"
+    );
 }
 
 #[tokio::test]

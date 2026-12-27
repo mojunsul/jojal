@@ -94,7 +94,7 @@ ok "켜기"
 step "앱에 알려 주는 주소"
 # 방에 들어가 보면 서버가 TURN 주소를 준다. 서명까지 하는 진짜 접속은 cargo test가 본다.
 "$bin" --ask stun:127.0.0.1:3478 | grep -qx 127.0.0.1 || fail "coturn이 답하지 않음"
-sudo journalctl -u jojal-signaling --no-pager -o cat | grep -c "공인 주소가 바뀜" | grep -qx 1 || fail "공인 주소를 알아내지 못함"
+sudo journalctl -u jojal-signaling --no-pager -o cat | grep -c "알려 줄 주소가 바뀜" | grep -qx 1 || fail "공인 주소를 알아내지 못함"
 echo 203.0.113.9 > "$tmp/address"
 jojal-server status > "$tmp/status" || true
 cat "$tmp/status"

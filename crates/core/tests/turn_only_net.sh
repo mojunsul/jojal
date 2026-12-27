@@ -3,15 +3,16 @@
 #
 #   jojal-a (공유기 뒤의 사람) ─┐
 #   jojal-b (공유기 뒤의 사람) ─┼─ jojal-r (인터넷과 공유기들) ── jojal-s (집 공유기 뒤의 서버 PC)
-#                               └─ 203.0.113.9: 바깥 STUN 서버
+#   jojal-h (서버 PC와 같은 집) ─┴─ 203.0.113.9: 바깥 STUN 서버
 #
 # 집의 공인 주소는 203.0.113.1이고 UDP 3478만 서버 PC로 이어진다. 8787은 Cloudflare Tunnel 대신이다.
+# 이 집의 공유기는 집 안에서 집의 공인 주소로 되돌아오는 UDP를 이어 주지 않는다.
 #   up      만들고, 서버 PC에 jojal-server가 만드는 설정 그대로 coturn을 켠다. a와 b는 서로 닿지 않는다.
 #   open    a와 b가 서로 닿게 한다
 #   down    모두 지운다
 set -euo pipefail
 jojal_server=$(cd "$(dirname "$0")/../../.." && pwd)/deploy/signaling/jojal-server
-all=(jojal-a jojal-b jojal-r jojal-s)
+all=(jojal-a jojal-b jojal-h jojal-r jojal-s)
 
 down() {
   local n p
@@ -33,6 +34,7 @@ up() {
   for n in "${all[@]}"; do ip netns add "$n"; ip -n "$n" link set lo up; done
   link a 10.1.0.1 10.1.0.2
   link b 10.2.0.1 10.2.0.2
+  link h 192.168.8.1 192.168.8.2
   link s 192.168.9.1 192.168.9.2
   ip -n jojal-r addr add 203.0.113.1/32 dev lo
   ip -n jojal-r addr add 203.0.113.9/32 dev lo
@@ -41,7 +43,7 @@ up() {
 table ip net {
   chain port_forwarding {
     type nat hook prerouting priority -100;
-    ip daddr 203.0.113.1 udp dport 3478 dnat to 192.168.9.2
+    iifname != "to-h" ip daddr 203.0.113.1 udp dport 3478 dnat to 192.168.9.2
     ip daddr 203.0.113.1 tcp dport 8787 dnat to 192.168.9.2
   }
   chain out {
@@ -53,7 +55,7 @@ table ip net {
     type nat hook input priority 100;
     iifname "to-a" snat to 198.51.100.1
     iifname "to-b" snat to 198.51.100.2
-    iifname "to-s" snat to 203.0.113.1
+    iifname { "to-h", "to-s" } snat to 203.0.113.1
   }
   chain through {
     type filter hook forward priority 0; policy drop;

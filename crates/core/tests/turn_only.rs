@@ -37,8 +37,8 @@ fn run(place: &str, name: &str, env: &[(&str, &str)]) -> Child {
     command.stdout(Stdio::piped()).spawn().unwrap()
 }
 
-/// a와 b가 통화해서 연결된 길. 연결되지 않으면 `None`.
-fn call(turn: bool) -> Option<String> {
+/// `a`에 있는 사람과 b가 통화해서 연결된 길. 연결되지 않으면 `None`.
+fn call(a: &str, turn: bool) -> Option<String> {
     let mut server = run(
         "jojal-s",
         "server",
@@ -46,7 +46,7 @@ fn call(turn: bool) -> Option<String> {
     );
     std::thread::sleep(Duration::from_secs(2));
     let keys = [0, 1].map(|_| Identity::generate().unwrap().to_secret_string());
-    let sides = [("jojal-a", 0, 1), ("jojal-b", 1, 0)].map(|(place, me, friend)| {
+    let sides = [(a, 0, 1), ("jojal-b", 1, 0)].map(|(place, me, friend)| {
         run(
             place,
             "side",
@@ -76,13 +76,15 @@ fn people_who_cannot_reach_each_other_talk_through_the_server_pc() {
     let dir = tempfile::tempdir().unwrap();
     let conf = dir.path().join("turn.conf");
     assert!(net(&["up", conf.to_str().unwrap()]), "네트워크 만들기");
-    let without = call(false);
-    let with = call(true);
+    let without = call("jojal-a", false);
+    let with = call("jojal-a", true);
+    let home = call("jojal-h", true);
     assert!(net(&["open"]));
-    let direct = call(true);
+    let direct = call("jojal-a", true);
     net(&["down"]);
     assert_eq!(without, None, "TURN 없이는 이어지지 않는 네트워크여야 함");
     assert_eq!(with.as_deref(), Some("relay"), "TURN으로 이어지지 않음");
+    assert_eq!(home.as_deref(), Some("relay"), "집 안에서 TURN에 못 닿음");
     let direct = direct.expect("서로 닿는데 이어지지 않음");
     assert_ne!(direct, "relay", "서로 닿으면 서버 PC를 거치지 않아야 함");
 }

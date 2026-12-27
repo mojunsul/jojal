@@ -168,9 +168,11 @@ struct Shared {
 impl Shared {
     /// 방에 들어온 앱에 알려 줄 STUN/TURN 서버.
     fn ice_for(&self, seat: &Seat, peer: &PublicKey) -> Vec<IceServer> {
-        let here = *self.here.lock().expect("주소 잠금");
+        let address = seat.address();
+        let place = *self.here.lock().expect("주소 잠금");
+        let here = place.map_or(vec![], |p| p.reachable_from(address));
         let ice = &self.config.ice;
-        ice.servers(here, &ice.name(seat.address(), peer), unix_now())
+        ice.servers(&here, &ice.name(address, peer), unix_now())
     }
 }
 

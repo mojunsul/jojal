@@ -54,8 +54,8 @@ impl IceConfig {
         name.chars().take(12).collect()
     }
 
-    /// `who`에게 알려 줄 목록. `here`는 이 컴퓨터가 바깥에서 보이는 주소, `now`는 유닉스 초.
-    pub(crate) fn servers(&self, here: Option<Ipv4Addr>, who: &str, now: u64) -> Vec<IceServer> {
+    /// `who`에게 알려 줄 목록. `here`는 이 사람이 이 컴퓨터에 닿을 수 있는 주소들, `now`는 유닉스 초.
+    pub(crate) fn servers(&self, here: &[Ipv4Addr], who: &str, now: u64) -> Vec<IceServer> {
         let mut servers = vec![];
         if !self.stun.is_empty() {
             servers.push(IceServer {
@@ -65,8 +65,8 @@ impl IceConfig {
             });
         }
         let mut turn = self.turn.clone();
-        if let (Some(ip), Some(port)) = (here, self.turn_port) {
-            turn.push(format!("turn:{ip}:{port}"));
+        if let Some(port) = self.turn_port {
+            turn.extend(here.iter().map(|ip| format!("turn:{ip}:{port}")));
         }
         if !turn.is_empty() && !self.turn_secret.is_empty() {
             // coturn은 `끝나는 시각:이름` 모양을 읽어, 시각이 지나면 거절하고 이름마다 사용량을 센다.
@@ -100,19 +100,19 @@ mod tests {
 
     #[test]
     fn nothing_is_announced_unless_configured() {
-        assert!(IceConfig::default().servers(None, "a", 0).is_empty());
+        assert!(IceConfig::default().servers(&[], "a", 0).is_empty());
         // 비밀 값이 없는 TURN은 쓸 수 없으므로 알려 주지 않는다.
         let no_secret = IceConfig {
             turn: vec!["turn:a:1".into()],
             ..IceConfig::default()
         };
-        assert!(no_secret.servers(None, "a", 0).is_empty());
+        assert!(no_secret.servers(&[], "a", 0).is_empty());
         let no_secret = IceConfig {
             turn_port: Some(1),
             ..IceConfig::default()
         };
-        let here = Some(Ipv4Addr::new(203, 0, 113, 1));
-        assert!(no_secret.servers(here, "a", 0).is_empty());
+        let here = [Ipv4Addr::new(203, 0, 113, 1)];
+        assert!(no_secret.servers(&here, "a", 0).is_empty());
     }
 
     #[test]
@@ -132,7 +132,7 @@ mod tests {
             turn_secret: "north".into(),
             ..IceConfig::default()
         };
-        let got = config.servers(None, "abc", 1_800_000_000);
+        let got = config.servers(&[], "abc", 1_800_000_000);
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].urls, ["stun:a:1", "stun:b:1"]);
         assert_eq!((&got[0].username[..], &got[0].credential[..]), ("", ""));
@@ -148,9 +148,9 @@ mod tests {
             turn_secret: "north".into(),
             ..IceConfig::default()
         };
-        assert!(config.servers(None, "a", 0).is_empty(), "아직 모르는 주소");
-        let here = Some(Ipv4Addr::new(203, 0, 113, 1));
-        let got = config.servers(here, "a", 0);
+        assert!(config.servers(&[], "a", 0).is_empty(), "아직 모르는 주소");
+        let here = [Ipv4Addr::new(203, 0, 113, 1)];
+        let got = config.servers(&here, "a", 0);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].urls, ["turn:203.0.113.1:3478"]);
         assert_eq!(got[0].credential, password("north", &got[0].username));
@@ -159,7 +159,7 @@ mod tests {
             turn: vec!["turn:a:1".into()],
             ..config
         };
-        let urls = both.servers(here, "a", 0).remove(0).urls;
+        let urls = both.servers(&here, "a", 0).remove(0).urls;
         assert_eq!(urls, ["turn:a:1", "turn:203.0.113.1:3478"]);
     }
 
@@ -195,7 +195,7 @@ mod tests {
             turn_secret: "비밀 값".into(),
             ..IceConfig::default()
         };
-        let sent = serde_json::to_string(&config.servers(None, "a", 0)).unwrap();
+        let sent = serde_json::to_string(&config.servers(&[], "a", 0)).unwrap();
         assert!(
             sent.contains("turn:a:1") && !sent.contains("비밀 값"),
             "{sent}"

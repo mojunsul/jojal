@@ -3,7 +3,7 @@
 //! 같은 컴퓨터에서 도는 TURN의 주소를 앱에 알려 주려면 집의 공인 주소를 알아야 하는데, 통신사가
 //! 가끔 바꾼다. 그래서 설정에 적어 두지 않고 때마다 물어본다. 공유기 뒤라 IPv4만 본다.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,8 +11,30 @@ use jojal_protocol::identity::random_bytes;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
+/// 이 컴퓨터의 두 주소.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Place {
+    /// 인터넷에서 보이는 주소 (집의 공인 주소)
+    pub public: Ipv4Addr,
+    /// 집 안에서 보이는 주소
+    pub local: Ipv4Addr,
+}
+
+impl Place {
+    /// `visitor`(집 안에서 왔으면 `None`)가 이 컴퓨터에 닿을 때 쓸 주소들.
+    ///
+    /// 집 안에서 집의 공인 주소로 접속하는 것을 막는 공유기가 많다. 그래서 집에서 온 사람에게는
+    /// 집 안 주소도 알려 준다. 터널을 거쳐도 공인 주소가 같으면 같은 집이다.
+    pub(crate) fn reachable_from(&self, visitor: Option<IpAddr>) -> Vec<Ipv4Addr> {
+        match visitor {
+            Some(ip) if ip != self.public => vec![self.public],
+            _ => vec![self.local, self.public],
+        }
+    }
+}
+
 /// 지금까지 알아낸 주소. 아직 모르면 `None`.
-pub(crate) type Here = Arc<Mutex<Option<Ipv4Addr>>>;
+pub(crate) type Here = Arc<Mutex<Option<Place>>>;
 
 /// 답을 기다리는 시간. UDP라 잃어버릴 수 있어 이만큼 기다린 뒤 다시 묻는다.
 const PATIENCE: Duration = Duration::from_millis(700);
@@ -20,13 +42,20 @@ const TRIES: usize = 4;
 /// STUN 메시지를 알아보는 값 (RFC 8489)
 const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
 
-/// `stun:주소:포트`에 내 주소를 물어본다. 답이 없으면 `None`.
+/// `stun:주소:포트`에 내 공인 주소를 물어본다. 답이 없으면 `None`.
 pub async fn ask(stun: &str) -> Option<Ipv4Addr> {
+    look(stun).await.map(|place| place.public)
+}
+
+async fn look(stun: &str) -> Option<Place> {
     let server = stun.strip_prefix("stun:")?;
     let mut found = tokio::net::lookup_host(server).await.ok()?;
     let server = found.find(SocketAddr::is_ipv4)?;
     let socket = UdpSocket::bind("0.0.0.0:0").await.ok()?;
     socket.connect(server).await.ok()?;
+    let IpAddr::V4(local) = socket.local_addr().ok()?.ip() else {
+        return None;
+    };
     let id = random_bytes().ok()?;
     let mut buf = [0u8; 1500];
     for _ in 0..TRIES {
@@ -34,8 +63,8 @@ pub async fn ask(stun: &str) -> Option<Ipv4Addr> {
         let reply = async {
             loop {
                 let n = socket.recv(&mut buf).await.ok()?;
-                if let Some(address) = answer(&buf[..n], &id) {
-                    return Some(address);
+                if let Some(public) = answer(&buf[..n], &id) {
+                    return Some(Place { public, local });
                 }
             }
         };
@@ -52,7 +81,7 @@ pub(crate) async fn watch(stun: Vec<String>, every: Duration, here: Here) {
     loop {
         let mut found = None;
         for server in &stun {
-            found = ask(server).await;
+            found = look(server).await;
             if found.is_some() {
                 break;
             }
@@ -61,7 +90,7 @@ pub(crate) async fn watch(stun: Vec<String>, every: Duration, here: Here) {
         if found.is_none() {
             log::warn!("STUN 서버가 답하지 않아 공인 주소를 알아내지 못함");
         } else if found != known {
-            log::info!("TURN을 알려 줄 공인 주소가 바뀜");
+            log::info!("TURN을 알려 줄 주소가 바뀜");
             *here.lock().expect("주소 잠금") = found;
         }
         tokio::time::sleep(pause(every, found.or(known))).await;
@@ -69,7 +98,7 @@ pub(crate) async fn watch(stun: Vec<String>, every: Duration, here: Here) {
 }
 
 /// 다음에 물어볼 때까지 쉬는 시간. 켜질 때 인터넷이 아직 안 됐을 수 있어, 모르면 빨리 다시 묻는다.
-fn pause(every: Duration, known: Option<Ipv4Addr>) -> Duration {
+fn pause(every: Duration, known: Option<Place>) -> Duration {
     match known {
         Some(_) => every,
         None => every.min(Duration::from_secs(15)),
@@ -158,7 +187,11 @@ mod tests {
     #[test]
     fn an_unknown_address_is_asked_again_soon() {
         let every = Duration::from_secs(300);
-        assert_eq!(pause(every, Some(Ipv4Addr::LOCALHOST)), every);
+        let known = Place {
+            public: Ipv4Addr::new(203, 0, 113, 1),
+            local: Ipv4Addr::new(192, 168, 0, 9),
+        };
+        assert_eq!(pause(every, Some(known)), every);
         assert_eq!(pause(every, None), Duration::from_secs(15));
         let often = Duration::from_millis(10);
         assert_eq!(pause(often, None), often);
