@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use jojal_core::call::RemoteVideo;
 use jojal_core::capture::{
     can_capture_screen_without_list, has_system_picker, list_sources, share_targets, CaptureConfig,
-    CaptureTarget, SourceKind, DEFAULT_FPS,
+    CaptureTarget, ShareTargets, SourceKind, DEFAULT_FPS,
 };
 use jojal_core::video::write_rgba;
 use slint::{
@@ -82,6 +82,22 @@ fn wire_buttons(window: &AppWindow, commands: &UnboundedSender<UiCommand>) {
             let _ = tx.send(UiCommand::StopShare);
             return;
         }
+        // 공유할 대상을 고르는 큰 창을 열고 목록을 새로 읽는다.
+        w.set_share_picker_open(true);
+        w.invoke_refresh_share_sources();
+    });
+
+    let weak = window.as_weak();
+    window.on_cancel_share_picker(move || {
+        if let Some(w) = weak.upgrade() {
+            w.set_share_picker_open(false);
+        }
+    });
+
+    let weak = window.as_weak();
+    let tx = commands.clone();
+    window.on_start_share(move || {
+        let Some(w) = weak.upgrade() else { return };
         let index = w.get_share_source_index().max(0) as usize;
         let Some(target) = TARGETS.with(|t| t.borrow().get(index).cloned()) else {
             w.set_status_text("공유할 대상을 골라 주세요".into());
@@ -94,6 +110,7 @@ fn wire_buttons(window: &AppWindow, commands: &UnboundedSender<UiCommand>) {
         if target == CaptureTarget::Picker {
             w.set_status_text("macOS 고르기 화면에서 공유할 창을 골라 주세요".into());
         }
+        w.set_share_picker_open(false);
         w.set_share_starting(true);
         let _ = tx.send(UiCommand::StartShare(CaptureConfig {
             target,
@@ -128,14 +145,35 @@ fn set_targets(window: &AppWindow, targets: Vec<(String, CaptureTarget)>) {
     TARGETS.with(|t| *t.borrow_mut() = targets.into_iter().map(|(_, t)| t).collect());
 }
 
+/// 공유할 수 있는 대상을 읽는다.
+///
+/// Mac(고르기 화면이 있음)은 창을 macOS 고르기 화면에서 고르므로 창 목록을 읽지 않는다.
+/// 목록에서 고른 Mac 창은 한 장씩 떠 오는 옛 방식이라 느리고, 읽을 때 권한도 물어서다.
+fn read_targets(
+    picker: bool,
+    screen_without_list: bool,
+    list: impl Fn(SourceKind) -> anyhow::Result<Vec<jojal_core::capture::SourceInfo>>,
+) -> ShareTargets {
+    let windows = if picker {
+        Ok(Vec::new())
+    } else {
+        list(SourceKind::Window)
+    };
+    share_targets(
+        picker,
+        windows,
+        list(SourceKind::Screen),
+        screen_without_list,
+    )
+}
+
 /// 창과 화면 목록을 다시 읽는다 (백그라운드).
 fn refresh(weak: Weak<AppWindow>, rt: &tokio::runtime::Handle) {
     rt.spawn_blocking(move || {
-        let t = share_targets(
+        let t = read_targets(
             has_system_picker(),
-            list_sources(SourceKind::Window),
-            list_sources(SourceKind::Screen),
             can_capture_screen_without_list(),
+            list_sources,
         );
         let notice = t.notice();
         if let Some(n) = &notice {
@@ -322,12 +360,14 @@ mod tests {
             assert_eq!(w.get_share_sources().row_count(), 3);
             assert_eq!(w.get_share_source_index(), 0);
 
+            // 모달에서 대상과 fps를 고르고 "공유 시작"을 누른다.
             let mut press = |index, fps| {
                 w.set_status_text("".into());
                 w.set_share_starting(false);
+                w.set_share_picker_open(true);
                 w.set_share_source_index(index);
                 w.set_share_fps_index(fps);
-                w.invoke_toggle_share();
+                w.invoke_start_share();
                 (
                     commands.try_recv().ok(),
                     w.get_share_starting(),
@@ -339,6 +379,7 @@ mod tests {
                 if c.target == CaptureTarget::Picker && c.fps == 30));
             assert!(starting);
             assert!(text.contains("macOS 고르기 화면"));
+            assert!(!w.get_share_picker_open(), "시작하면 모달이 닫힌다");
             let (cmd, _, text) = press(2, 1);
             assert!(
                 matches!(cmd, Some(UiCommand::StartShare(c)) if c.target == PATTERN && c.fps == 60)
@@ -347,10 +388,16 @@ mod tests {
             let (cmd, starting, text) = press(9, 0);
             assert!(cmd.is_none() && !starting);
             assert_eq!(text, "공유할 대상을 골라 주세요");
+            assert!(w.get_share_picker_open(), "고르지 못했으면 모달이 남는다");
 
+            w.set_share_picker_open(false);
             w.set_sharing(true);
             w.invoke_toggle_share();
             assert!(matches!(commands.try_recv(), Ok(UiCommand::StopShare)));
+            assert!(
+                !w.get_share_picker_open(),
+                "공유 중에는 모달 없이 바로 멈춘다"
+            );
             w.invoke_kick_peer("가".into());
             assert!(matches!(commands.try_recv(), Ok(UiCommand::Kick(n)) if n == "가"));
             w.invoke_block_peer("나".into());
@@ -396,6 +443,57 @@ mod tests {
             pump();
             assert_eq!(width(&w), 6, "한 번 그린 뒤에도 다음 장이 그려짐");
         });
+    }
+
+    #[test]
+    fn share_button_opens_the_picker_with_a_fresh_list() {
+        on_ui(|| {
+            let w = window();
+            let (tx, mut commands) = unbounded_channel();
+            wire_buttons(&w, &tx);
+            let refreshed = std::rc::Rc::new(std::cell::Cell::new(0));
+            let r = refreshed.clone();
+            w.on_refresh_share_sources(move || r.set(r.get() + 1));
+            w.invoke_toggle_share();
+            assert!(w.get_share_picker_open(), "모달이 열린다");
+            assert_eq!(refreshed.get(), 1, "열 때 목록을 새로 읽는다");
+            assert!(
+                commands.try_recv().is_err(),
+                "아직 아무것도 공유하지 않는다"
+            );
+            // 취소하면 닫히기만 한다.
+            w.invoke_cancel_share_picker();
+            assert!(!w.get_share_picker_open());
+            assert!(commands.try_recv().is_err());
+            assert!(!w.get_share_starting());
+        });
+    }
+
+    #[test]
+    fn mac_picker_list_does_not_read_windows() {
+        use std::cell::RefCell;
+        let asked = RefCell::new(Vec::new());
+        let list = |kind: SourceKind| {
+            asked.borrow_mut().push(kind);
+            Ok(vec![])
+        };
+        let t = read_targets(true, true, list);
+        assert_eq!(
+            *asked.borrow(),
+            [SourceKind::Screen],
+            "Mac은 창 목록을 읽지 않는다"
+        );
+        assert_eq!(
+            t.items.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
+            ["창 고르기 (macOS)", "화면 전체", "시험 영상 1080p"]
+        );
+        asked.borrow_mut().clear();
+        let _ = read_targets(false, false, list);
+        assert_eq!(
+            *asked.borrow(),
+            [SourceKind::Window, SourceKind::Screen],
+            "다른 운영체제는 창 목록에서 바로 고른다"
+        );
     }
 
     #[test]

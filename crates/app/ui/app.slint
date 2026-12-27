@@ -326,8 +326,13 @@ export component AppWindow inherits Window {
     callback set-muted(bool);
     callback send-chat(string);
     callback set-video(bool);
+    // 공유 중이 아니면 공유할 대상을 고르는 큰 창을 연다 (공유 중이면 멈춘다).
     callback toggle-share();
     callback refresh-share-sources();
+    // 공유할 대상을 고르는 큰 창
+    in-out property <bool> share-picker-open;
+    callback start-share();
+    callback cancel-share-picker();
     // 친구 칸의 단추 (이름으로)
     callback kick-peer(string);
     callback block-peer(string);
@@ -804,24 +809,6 @@ export component AppWindow inherits Window {
                     }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                ComboBox {
-                    model: root.share-sources;
-                    current-index <=> root.share-source-index;
-                    enabled: !root.sharing && !root.share-starting;
-                    min-width: 150px;
-                    horizontal-stretch: 1;
-                }
-                Button {
-                    text: "↻";
-                    enabled: !root.sharing;
-                    clicked => { root.refresh-share-sources(); }
-                }
-                ComboBox {
-                    model: root.share-fps-options;
-                    current-index <=> root.share-fps-index;
-                    enabled: !root.sharing && !root.share-starting;
-                    width: 84px;
-                }
                 Button {
                     text: root.sharing ? "공유 멈추기" : "화면 공유";
                     primary: !root.sharing;
@@ -917,6 +904,89 @@ export component AppWindow inherits Window {
     }
 
     // ── 설정 ──
+    // 공유할 대상 고르기 (화면 공유 버튼을 누르면 뜬다)
+    if root.share-picker-open: Rectangle {
+        background: #000000a0;
+        // 뒤에 있는 단추가 눌리지 않게 막고, 바깥을 누르면 닫는다.
+        TouchArea { clicked => { root.cancel-share-picker(); } }
+        Rectangle {
+            width: min(560px, root.width - 40px);
+            height: min(picker-body.preferred-height, root.height - 40px);
+            background: Palette.panel;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Palette.line;
+            TouchArea { }
+            picker-body := VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "무엇을 공유할까요?";
+                        font-size: 18px;
+                        font-weight: 700;
+                        color: Palette.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "↻ 다시 읽기";
+                        clicked => { root.refresh-share-sources(); }
+                    }
+                }
+                ListView {
+                    height: min(360px, max(120px, root.share-sources.length * 44px));
+                    for source[i] in root.share-sources: Rectangle {
+                        height: 44px;
+                        background: i == root.share-source-index ? #2f4170 : (pick-area.has-hover ? Palette.panel-2 : transparent);
+                        border-radius: 8px;
+                        pick-area := TouchArea {
+                            clicked => { root.share-source-index = i; }
+                            double-clicked => {
+                                root.share-source-index = i;
+                                root.start-share();
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            Text {
+                                text: source;
+                                color: Palette.text;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "1초에";
+                        color: Palette.muted-text;
+                        vertical-alignment: center;
+                    }
+                    ComboBox {
+                        model: root.share-fps-options;
+                        current-index <=> root.share-fps-index;
+                        width: 96px;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: "취소";
+                        clicked => { root.cancel-share-picker(); }
+                    }
+                    Button {
+                        text: "공유 시작";
+                        primary: true;
+                        clicked => { root.start-share(); }
+                    }
+                }
+            }
+        }
+    }
+
     if root.show-settings: Rectangle {
         background: #000000a0;
         // 뒤에 있는 단추가 눌리지 않게 막고, 바깥을 누르면 닫는다.
