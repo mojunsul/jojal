@@ -173,6 +173,8 @@ fn open_home(args: &Args) -> Result<Home> {
         Some(dir) => dir.clone(),
         None => Profile::default_location()?.dir().to_path_buf(),
     };
+    // 시험용 앱을 띄울 때 이 경로를 넘기므로, 지금 폴더가 달라져도 맞게 전체 경로로 바꾼다.
+    let base = std::path::absolute(base).context("폴더 경로가 올바르지 않아요")?;
     Home::open(base, args.test_person)
 }
 
