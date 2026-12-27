@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# CI: 받은 사람처럼 Jojal-mac.zip을 풀어, 터미널이 아니라 앱으로 열리는지 본다.
+#   packaging/mac/test-app.sh <Jojal-mac.zip>
+set -euo pipefail
+work=$(mktemp -d)
+ditto -x -k "$1" "$work"
+app=$work/Jojal.app
+home=$work/home
+
+codesign --verify --strict --verbose=2 "$app"
+codesign --display --requirements - --verbose=2 "$app"
+plutil -lint "$app/Contents/Info.plist"
+plutil -p "$app/Contents/Info.plist"
+file "$app/Contents/MacOS/Jojal"
+# 로컬 네트워크 권한은 실행 파일의 UUID로 앱을 구별한다.
+otool -l "$app/Contents/MacOS/Jojal" | grep -A2 LC_UUID
+# 참고: 인터넷에서 받은 앱으로 표시했을 때 Gatekeeper의 판단 (공증이 없어 거절되는 것이 정상)
+xattr -w com.apple.quarantine "0081;00000000;Safari;" "$app"
+spctl --assess --type execute --verbose=4 "$app" || true
+xattr -d com.apple.quarantine "$app"
+
+wait_log() {
+  for _ in $(seq 30); do
+    if grep -q "창을 띄움" "$1" 2>/dev/null; then cat "$1"; return; fi
+    sleep 1
+  done
+  echo "창이 뜨지 않음: $1"; cat "$1" || true; return 1
+}
+open -n "$app" --args --home "$home"
+wait_log "$home/logs/jojal.log"
+# 앱의 "시험용으로 하나 더 열기" 단추가 하는 일
+open -n "$app" --args --home "$home" --test-person
+wait_log "$home/test-2/logs/jojal.log"
+screencapture -x "${SHOT:-$work/shot.png}" || true
+pkill -x Jojal

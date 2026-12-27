@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- 번들 ID. 마이크·화면 기록 권한과 알림이 이 ID에 붙으므로 한번 정하면 바꾸지 않는다. -->
+	<key>CFBundleIdentifier</key>
+	<string>io.github.mojunsul.jojal</string>
+	<key>CFBundleName</key>
+	<string>Jojal</string>
+	<key>CFBundleDisplayName</key>
+	<string>Jojal</string>
+	<key>CFBundleExecutable</key>
+	<string>Jojal</string>
+	<key>CFBundleIconFile</key>
+	<string>jojal</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>ko</string>
+	<!-- @로 감싼 값은 package.sh가 채운다. -->
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@BUILD@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>@MIN_MACOS@</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.social-networking</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<!-- 권한을 물을 때 보이는 설명. 화면 기록은 macOS가 정한 글만 보여 주고 설명을 넣는 자리가 없다. -->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>통화할 때 내 목소리를 친구에게 보내려고 마이크를 써요.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>같은 집에 있는 서버를 찾고 친구 기기와 직접 통화하려고 로컬 네트워크를 써요.</string>
+</dict>
+</plist>
