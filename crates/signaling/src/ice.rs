@@ -46,12 +46,16 @@ impl IceConfig {
     ///
     /// 키는 얼마든지 새로 만들 수 있으므로 인터넷 주소(`from`)로 정한다. 주소가 그대로 보이지 않게
     /// 비밀 값과 섞는다. 집 안에서 왔으면 주소로 가를 수 없어 키를 쓴다.
-    pub(crate) fn name(&self, _from: Option<IpAddr>, peer: &PublicKey) -> String {
-        peer.to_string().chars().take(12).collect()
+    pub(crate) fn name(&self, from: Option<IpAddr>, peer: &PublicKey) -> String {
+        let name = match from {
+            Some(ip) => password(&self.turn_secret, &format!("주소 {ip}")),
+            None => peer.to_string(),
+        };
+        name.chars().take(12).collect()
     }
 
     /// `who`에게 알려 줄 목록. `here`는 이 컴퓨터가 바깥에서 보이는 주소, `now`는 유닉스 초.
-    pub(crate) fn servers(&self, _here: Option<Ipv4Addr>, who: &str, now: u64) -> Vec<IceServer> {
+    pub(crate) fn servers(&self, here: Option<Ipv4Addr>, who: &str, now: u64) -> Vec<IceServer> {
         let mut servers = vec![];
         if !self.stun.is_empty() {
             servers.push(IceServer {
@@ -60,11 +64,15 @@ impl IceConfig {
                 credential: String::new(),
             });
         }
-        if !self.turn.is_empty() && !self.turn_secret.is_empty() {
+        let mut turn = self.turn.clone();
+        if let (Some(ip), Some(port)) = (here, self.turn_port) {
+            turn.push(format!("turn:{ip}:{port}"));
+        }
+        if !turn.is_empty() && !self.turn_secret.is_empty() {
             // coturn은 `끝나는 시각:이름` 모양을 읽어, 시각이 지나면 거절하고 이름마다 사용량을 센다.
             let username = format!("{}:{who}", now + TURN_LIFETIME.as_secs());
             servers.push(IceServer {
-                urls: self.turn.clone(),
+                urls: turn,
                 credential: password(&self.turn_secret, &username),
                 username,
             });

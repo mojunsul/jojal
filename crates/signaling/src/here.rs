@@ -3,26 +3,105 @@
 //! 같은 컴퓨터에서 도는 TURN의 주소를 앱에 알려 주려면 집의 공인 주소를 알아야 하는데, 통신사가
 //! 가끔 바꾼다. 그래서 설정에 적어 두지 않고 때마다 물어본다. 공유기 뒤라 IPv4만 본다.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use jojal_protocol::identity::random_bytes;
+use tokio::net::UdpSocket;
+use tokio::time::timeout;
 
 /// 지금까지 알아낸 주소. 아직 모르면 `None`.
 pub(crate) type Here = Arc<Mutex<Option<Ipv4Addr>>>;
 
+/// 답을 기다리는 시간. UDP라 잃어버릴 수 있어 이만큼 기다린 뒤 다시 묻는다.
+const PATIENCE: Duration = Duration::from_millis(700);
+const TRIES: usize = 4;
+/// STUN 메시지를 알아보는 값 (RFC 8489)
+const COOKIE: [u8; 4] = [0x21, 0x12, 0xa4, 0x42];
+
 /// `stun:주소:포트`에 내 주소를 물어본다. 답이 없으면 `None`.
-pub async fn ask(_stun: &str) -> Option<Ipv4Addr> {
+pub async fn ask(stun: &str) -> Option<Ipv4Addr> {
+    let server = stun.strip_prefix("stun:")?;
+    let mut found = tokio::net::lookup_host(server).await.ok()?;
+    let server = found.find(SocketAddr::is_ipv4)?;
+    let socket = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    socket.connect(server).await.ok()?;
+    let id = random_bytes().ok()?;
+    let mut buf = [0u8; 1500];
+    for _ in 0..TRIES {
+        socket.send(&question(&id)).await.ok()?;
+        let reply = async {
+            loop {
+                let n = socket.recv(&mut buf).await.ok()?;
+                if let Some(address) = answer(&buf[..n], &id) {
+                    return Some(address);
+                }
+            }
+        };
+        if let Ok(reply) = timeout(PATIENCE, reply).await {
+            return reply;
+        }
+    }
     None
 }
 
 /// 주소를 `every`마다 다시 물어 `here`에 적는다. 끝나지 않는다.
-pub(crate) async fn watch(_stun: Vec<String>, _every: Duration, _here: Here) {}
-
-fn question(_id: &[u8; 12]) -> [u8; 20] {
-    [0; 20]
+/// 답을 받지 못하면 알던 주소를 그대로 둔다.
+pub(crate) async fn watch(stun: Vec<String>, every: Duration, here: Here) {
+    loop {
+        let mut found = None;
+        for server in &stun {
+            found = ask(server).await;
+            if found.is_some() {
+                break;
+            }
+        }
+        let known = *here.lock().expect("주소 잠금");
+        if found.is_none() {
+            log::warn!("STUN 서버가 답하지 않아 공인 주소를 알아내지 못함");
+        } else if found != known {
+            log::info!("TURN을 알려 줄 공인 주소가 바뀜");
+            *here.lock().expect("주소 잠금") = found;
+        }
+        tokio::time::sleep(pause(every, found.or(known))).await;
+    }
 }
 
-fn answer(_message: &[u8], _id: &[u8; 12]) -> Option<Ipv4Addr> {
+/// 다음에 물어볼 때까지 쉬는 시간. 켜질 때 인터넷이 아직 안 됐을 수 있어, 모르면 빨리 다시 묻는다.
+fn pause(every: Duration, known: Option<Ipv4Addr>) -> Duration {
+    match known {
+        Some(_) => every,
+        None => every.min(Duration::from_secs(15)),
+    }
+}
+
+/// 주소를 묻는 메시지 (바인딩 요청).
+fn question(id: &[u8; 12]) -> [u8; 20] {
+    let mut message = [0; 20];
+    message[1] = 1;
+    message[4..8].copy_from_slice(&COOKIE);
+    message[8..].copy_from_slice(id);
+    message
+}
+
+/// `id`로 물은 것의 답에서 내 IPv4 주소를 읽는다.
+fn answer(message: &[u8], id: &[u8; 12]) -> Option<Ipv4Addr> {
+    let (head, mut rest) = message.split_at_checked(20)?;
+    if head[..2] != [1, 1] || head[4..8] != COOKIE || head[8..] != *id {
+        return None;
+    }
+    // 속성: 종류(2), 길이(2), 값. 값은 4바이트에 맞춰 채워져 있다.
+    while let Some((&[kind_high, kind_low, len_high, len_low], after)) = rest.split_first_chunk() {
+        let len = usize::from(u16::from_be_bytes([len_high, len_low]));
+        let value = after.get(..len)?;
+        // XOR-MAPPED-ADDRESS: 0, 종류(1이 IPv4), 포트(2), 주소(4). 주소는 COOKIE와 XOR되어 있다.
+        if let ([0x00, 0x20], &[_, 1, _, _, a, b, c, d]) = ([kind_high, kind_low], value) {
+            let mask = u32::from_be_bytes(COOKIE);
+            return Some(Ipv4Addr::from(u32::from_be_bytes([a, b, c, d]) ^ mask));
+        }
+        rest = after.get(len.next_multiple_of(4)..)?;
+    }
     None
 }
 
@@ -74,6 +153,15 @@ mod tests {
         for cut in 0..48 {
             assert_eq!(answer(&ANSWER[..cut], &ID), None, "{cut}바이트에서 잘림");
         }
+    }
+
+    #[test]
+    fn an_unknown_address_is_asked_again_soon() {
+        let every = Duration::from_secs(300);
+        assert_eq!(pause(every, Some(Ipv4Addr::LOCALHOST)), every);
+        assert_eq!(pause(every, None), Duration::from_secs(15));
+        let often = Duration::from_millis(10);
+        assert_eq!(pause(often, None), often);
     }
 
     #[tokio::test]
