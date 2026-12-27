@@ -55,8 +55,7 @@ new_key
 no_key_in_log "키를 만드는"
 no_leftovers "키를 만든 뒤"
 [ "$(wc -l < "$work/clip/1" | tr -d ' ')" -le 1 ] || fail "붙여 넣을 값이 한 줄이 아님"
-last=$(ls "$work/clip" | sort -n | tail -1)
-[ "$last" -gt 1 ] && [ ! -s "$work/clip/$last" ] || fail "끝난 뒤 클립보드를 비우지 않음"
+[ -f "$work/clip/2" ] && [ ! -s "$work/clip/2" ] || fail "끝난 뒤 클립보드를 비우지 않음"
 grep -q "/settings/secrets/actions/new" "$work/opened" || fail "GitHub 등록 화면을 열지 않음"
 ok "키를 화면이나 파일에 남기지 않고 만듦"
 
@@ -93,10 +92,10 @@ for bad in "not-base64!" "$(echo "키가 아님" | base64)" "${key:0:1200}"; do
 done
 ok "망가진 키면 실패"
 
-# secret에 붙여 넣을 때 줄바꿈이 딸려 와도 된다.
-sign "$work/broken" "$key"$'\n' || fail "끝에 줄바꿈이 붙은 키"
-same_app "$work/one" "$work/broken" || fail "줄바꿈이 붙은 키로 서명하면 다른 앱"
-ok "끝에 줄바꿈이 붙은 키도 됨"
+# 붙여 넣다가 줄바꿈이 섞여도 된다.
+sign "$work/broken" "$(fold -w 100 <<<"$key")"$'\n' || fail "줄바꿈이 섞인 키"
+same_app "$work/one" "$work/broken" || fail "줄바꿈이 섞인 키로 서명하면 다른 앱"
+ok "줄바꿈이 섞인 키도 됨"
 
 new_key
 sign "$work/other" "$key" || fail "다른 키로 서명"

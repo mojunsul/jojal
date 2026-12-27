@@ -36,7 +36,7 @@ trap cleanup EXIT
 bad="MAC_SIGNING_KEY를 쓸 수 없습니다. packaging/mac/new-signing-key.sh로 다시 만들어 넣어 주세요."
 printf %s "$key" | "$openssl" base64 -d -A > "$work/key.pem" 2>/dev/null || fail "$bad"
 unset key
-id=$("$openssl" x509 -in "$work/key.pem" -noout -fingerprint -sha1 2>/dev/null | sed 's/.*=//; s/://g')
+id=$("$openssl" x509 -in "$work/key.pem" -noout -fingerprint -sha1 2>/dev/null | sed 's/.*=//; s/://g' || true)
 [ -n "$id" ] || fail "$bad (인증서가 없음)"
 # 암호는 이 임시 키체인에만 쓰고 버린다.
 pass=$("$openssl" rand -hex 16)

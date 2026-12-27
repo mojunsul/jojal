@@ -9,4 +9,38 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sw_vers; packaging/mac/test-sign.sh
+      - run: time packaging/mac/test-sign.sh
+      - name: 릴리스의 진짜 앱을 고정 서명해서 열기
+        run: |
+          mkdir bin d; printf '#!/bin/sh\n[ -s k ] || cat > k\n' > bin/pbcopy; printf '#!/bin/sh\n' > bin/open; chmod +x bin/*
+          echo | PATH=$PWD/bin:$PATH packaging/mac/new-signing-key.sh >/dev/null
+          curl -fsSLO https://github.com/mojunsul/jojal/releases/download/app-latest/Jojal-mac.zip
+          ditto -x -k Jojal-mac.zip d
+          MAC_SIGNING_KEY=$(cat k) packaging/mac/sign.sh d/Jojal.app
+          ditto -c -k --keepParent d/Jojal.app s.zip
+          printf '127.0.0.1 jojal.mojunsul.com\n::1 jojal.mojunsul.com\n' | sudo tee -a /etc/hosts; sudo dscacheutil -flushcache
+          packaging/mac/test-app.sh s.zip && echo "통과: 진짜 앱이 열림"
+  m:
+    runs-on: macos-latest
+    strategy: { fail-fast: false, matrix: { g: [0,1,2,3] } }
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          for i in 0 1 2 3; do n=$((i*4+${{ matrix.g }})); name=$(python3 probe/mutate.py $n)
+          if packaging/mac/test-sign.sh > o 2>&1; then echo "놓침: $name"; else echo "잡음: $name -> $(grep 실패 o | sed 's/::error:://')"; fi
+          git checkout -q packaging; done
+  o:
+    runs-on: ${{ matrix.os }}
+    strategy: { matrix: { os: [macos-latest, ubuntu-latest] } }
+    outputs: { sig: "${{ steps.sign.outputs.signature }}" }
+    steps:
+      - id: sign
+        if: runner.os == 'macOS'
+        run: echo "signature=고정 서명 (x)" >> "$GITHUB_OUTPUT"
+      - run: sleep ${{ runner.os == 'Linux' && 45 || 0 }}
+  p:
+    needs: o
+    runs-on: ubuntu-latest
+    steps:
+      - run: 'echo "signature 받음: $S"'
+        env: { S: "${{ needs.o.outputs.sig }}" }
