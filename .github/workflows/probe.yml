@@ -8,14 +8,15 @@ env:
   CARGO_TERM_COLOR: never
 jobs:
   check:
-    name: ${{ matrix.os }} ${{ matrix.order }}
+    name: ${{ matrix.os }} ${{ matrix.order }} ${{ matrix.part }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest]
         order: [old, new]
+        part: [0, 1]
     defaults:
       run:
         shell: bash
@@ -36,5 +37,5 @@ jobs:
           sudo bash llvm.sh 21
           echo "CC=clang-21" >> "$GITHUB_ENV"
           echo "CXX=clang++-21" >> "$GITHUB_ENV"
-      - run: cargo test -p jojal-core --lib --test screen_share --no-run
-      - run: bash .github/probe.sh ${{ matrix.order }}
+      - run: cargo test -p jojal-core --test screen_share --no-run
+      - run: bash .github/probe.sh ${{ matrix.order }} ${{ matrix.part }}

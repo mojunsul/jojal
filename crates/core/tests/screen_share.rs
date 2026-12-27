@@ -259,6 +259,8 @@ async fn share_started_before_connecting_is_announced() {
     let url = start_server().await;
     let a_id = Arc::new(Identity::generate().unwrap());
     let b_id = Arc::new(Identity::generate().unwrap());
+    // probe: 보는 쪽(b)이 늘 제안하게
+    let (a_id, b_id) = if b_id.public_key() < a_id.public_key() { (a_id, b_id) } else { (b_id, a_id) };
     let (ha, ea) = start_call(
         a_id.clone(),
         friends_with("비", &b_id),
