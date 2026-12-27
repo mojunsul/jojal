@@ -100,14 +100,6 @@ impl TestPattern {
         }
     }
 
-    pub fn width(&self) -> u32 {
-        self.width
-    }
-
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
     /// 지금까지 만든 프레임 수.
     pub fn frames_made(&self) -> u64 {
         self.frame

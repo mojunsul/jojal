@@ -75,7 +75,6 @@ crates/
   app/         jojal-app: Slint 데스크톱 앱. 통화 화면, 화면 공유, 1080p 영상 표시 측정
   signaling/   jojal-signaling: 서버 PC에서 돌릴 시그널링 서버 (libwebrtc 없이 가볍게 빌드됨)
 deploy/signaling/          서버 PC에 시그널링 서버를 설치하고 업데이트하는 스크립트와 systemd 서비스
-spikes/libwebrtc-p2p/      1단계 첫 확인: LiveKit 서버 없이 libwebrtc P2P가 되는지 본 실험
 .github/workflows/ci.yml   macOS, Windows, Linux 빌드·테스트와 의존성 취약점 검사
 .github/workflows/signaling-release.yml   서버 PC가 받아 쓸 서버 실행 파일을 만들어 릴리스에 올림
 ```
