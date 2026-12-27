@@ -46,6 +46,9 @@ pub(crate) enum ControlMessage {
         bps: u64,
         basis: crate::relay::UplinkBasis,
         relayed: bool,
+        /// TURN 중계로만 이어진 참가자들의 공개키 (옛 버전은 보내지 않는다)
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        turn: Vec<String>,
     },
     /// 공유하는 사람이 정한 포워딩 계획. 번호가 클수록 새 계획. 포워더가 없으면 모두에게 직접 보낸다.
     /// (공유 중인 사람이 보낸 것만 따른다)
@@ -217,12 +220,21 @@ mod tests {
             bps: 12_000_000,
             basis: crate::relay::UplinkBasis::Measured,
             relayed: false,
+            turn: vec![],
         };
         assert_eq!(
             String::from_utf8(up.encode()).unwrap(),
             r#"{"type":"uplink","bps":12000000,"basis":"measured","relayed":false}"#
         );
         assert_eq!(ControlMessage::decode(&up.encode()), Some(up));
+        let turn = ControlMessage::Uplink {
+            bps: 1,
+            basis: crate::relay::UplinkBasis::Rough,
+            relayed: true,
+            turn: vec!["k".repeat(43); 7],
+        };
+        assert!(turn.encode().len() < MAX_CONTROL_BYTES / 4);
+        assert_eq!(ControlMessage::decode(&turn.encode()), Some(turn));
         let plan = ControlMessage::Relay {
             epoch: 3,
             forwarder: Some("a".repeat(43)),

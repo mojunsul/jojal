@@ -93,9 +93,9 @@ impl Engine {
         }
         let candidate = viewers
             .iter()
-            .filter(|v| v.can_forward && !self.probed.contains(&v.key))
+            .filter(|v| v.can_forward && !v.turn_to_sharer && !self.probed.contains(&v.key))
             .filter_map(|v| v.uplink.map(|u| (v.key, u)))
-            .filter(|(_, u)| u.basis == UplinkBasis::Rough && !u.relayed)
+            .filter(|(_, u)| u.basis == UplinkBasis::Rough)
             .max_by_key(|(k, u)| (u.bps, std::cmp::Reverse(*k)))
             .map(|(k, _)| k);
         let Some(peer) = candidate else { return };
