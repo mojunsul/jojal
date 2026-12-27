@@ -23,7 +23,18 @@ jobs:
         run: |
           bin=$(find target/debug -type f -perm -u+x -name 'forwarding-*' ! -name '*.d' | head -1)
           echo "bin=$bin"
-          for i in 1 2 3; do
-            lldb --batch -o run -k "thread backtrace all" -k quit -- "$bin" --test-threads=1 --nocapture > "run$i.log" 2>&1 || true
-            grep -v "dcsctp_transport\|OpenH264" "run$i.log" | tail -n 300
+          for i in 1 2 3 4 5 6 7 8; do
+            set +e
+            "$bin" --test-threads=1 > "run$i.log" 2>&1
+            code=$?
+            set -e
+            echo "run $i exit $code"
+            if [ $code -ne 0 ]; then
+              grep -v "dcsctp_transport\|OpenH264" "run$i.log" | tail -n 80
+              sleep 5
+              ls -t ~/Library/Logs/DiagnosticReports/ | head -3
+              f=$(ls -t ~/Library/Logs/DiagnosticReports/forwarding-* 2>/dev/null | head -1)
+              [ -n "$f" ] && head -c 60000 "$f"
+              break
+            fi
           done
