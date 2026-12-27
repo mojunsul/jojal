@@ -43,7 +43,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: 스크립트 검사
-        run: shellcheck --severity=warning deploy/signaling/jojal-server deploy/signaling/*.sh
+        run: shellcheck --severity=warning deploy/signaling/jojal-server deploy/signaling/*.sh crates/core/tests/*.sh
       # musl로 정적 빌드하면 서버 PC의 Ubuntu 판(glibc 판)과 상관없이 돈다
       - name: musl 도구 설치
         run: |
@@ -66,6 +66,8 @@ jobs:
         run: deploy/signaling/test-install.sh "target/$TARGET/release/jojal-signaling"
       - name: 공개 주소(Cloudflare Tunnel) 켜고 끄기 시험
         run: deploy/signaling/test-public.sh "target/$TARGET/release/jojal-signaling"
+      - name: 통화 중계(TURN) 켜고 끄기, 아무나 못 쓰게 막기 시험
+        run: deploy/signaling/test-turn.sh "target/$TARGET/release/jojal-signaling"
       - uses: actions/upload-artifact@v4
         with:
           name: jojal-signaling

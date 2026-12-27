@@ -17,7 +17,7 @@ sudo bash jojal-server install
 끝나면 `집 안 주소: ws://192.168.0.10:8787`처럼 나옵니다. 이 주소는 같은 공유기에서 터미널 `jojal`로 시험할 때만 씁니다.
 
 - 8787 포트를 다른 서비스가 쓰고 있으면 알려 주고 멈춥니다. 그때는 `sudo bash jojal-server install --port 8790`처럼 다른 포트를 줍니다.
-- 공유기나 방화벽에서 열 포트는 없습니다. Cloudflare Tunnel이 서버 PC 안에서 이 포트로 이어 줍니다.
+- 공유기나 방화벽에서 열 포트는 없습니다. Cloudflare Tunnel이 서버 PC 안에서 이 포트로 이어 줍니다. 나중에 통화 중계를 켤 때만 하나를 엽니다.
 
 ## 잘 켜졌는지 보기
 
@@ -67,9 +67,9 @@ sudo jojal-server update
 - 이 주소에 Cloudflare **Access**(로그인 화면)를 걸면 앱이 접속하지 못합니다. **Bot Fight Mode**도 앱을 막을 수 있습니다. `status`에 403이 나오면 이 둘을 보세요.
 - Cloudflare는 누가 언제 접속하고 누구에게 전화했는지를 볼 수 있습니다. 통화 소리, 화면, 채팅은 볼 수 없습니다. 이 길로 가지 않고 기기끼리 직접 오갑니다.
 - 다른 네트워크끼리 직접 이으려고 앱이 Cloudflare의 무료 STUN 서버(`stun.cloudflare.com`)에 자기 바깥 주소를 물어봅니다. 다른 서버를 쓰려면 `/etc/jojal/signaling.env`의 `JOJAL_ICE_STUN`을 바꾸고 서버를 다시 켭니다.
-- 어떤 네트워크(일부 휴대폰 통신망이나 회사망)에서는 접속은 되는데 통화가 이어지지 않을 수 있습니다. 그때는 TURN 서버가 필요합니다([#30](https://github.com/mojunsul/jojal/issues/30)).
+- 어떤 네트워크(일부 휴대폰 통신망이나 회사망)에서는 접속은 되는데 통화가 이어지지 않을 수 있습니다. 그때는 [통화 중계](#직접-안-이어지는-통화를-중계하기-turn)를 켭니다.
 
-**다시 닫기:** `sudo jojal-server public off`를 실행하고, Cloudflare 터널의 Routes에서 이 주소를 지웁니다. 둘 다 해야 인터넷에서 닿지 않습니다.
+**다시 닫기:** `sudo jojal-server public off`를 실행하고, Cloudflare 터널의 Routes에서 이 주소를 지웁니다. 둘 다 해야 인터넷에서 닿지 않습니다. 통화 중계도 함께 꺼집니다.
 
 ### 집 밖에서 시험하기
 
@@ -79,7 +79,30 @@ sudo jojal-server update
 2. 전화를 걸어 소리가 들리는지, 연결까지 몇 초 걸리는지 봅니다. (직접 연결 확인)
 3. 화면을 공유해 봅니다.
 
-1번은 되는데 2번이 안 되면 그 네트워크에는 TURN이 필요하다는 뜻입니다.
+1번은 되는데 2번이 안 되면 그 네트워크에는 아래의 통화 중계가 필요하다는 뜻입니다.
+
+## 직접 안 이어지는 통화를 중계하기 (TURN)
+
+휴대폰 핫스팟이나 회사망처럼 두 컴퓨터가 직접 이어지지 않을 때만, 서버 PC가 암호화된 통화를 대신 전달합니다. 직접 이어지는 통화는 켜 두어도 서버 PC를 거치지 않습니다.
+
+1. **켜기.** 공개 서브도메인까지 연 서버 PC에서 실행합니다. coturn을 설치하고 설정까지 합니다.
+
+   ```sh
+   sudo jojal-server turn on
+   ```
+
+2. **공유기 포트 하나 열기.** 공유기 설정의 포트 포워딩에 위 명령이 알려 준 값을 넣습니다. **UDP 3478** 하나뿐입니다. 서버 PC의 집 안 주소는 바뀌지 않게 공유기에서 고정해 두세요.
+3. **확인.** `jojal-server status`에 `✅ 직접 이어지지 않는 통화를 중계할 수 있어요`가 나오면 됩니다. 앱은 바꿀 것이 없습니다. 다음 통화부터 씁니다.
+
+끄려면 `sudo jojal-server turn off`를 실행하고 공유기의 포트 포워딩을 지웁니다.
+
+**알아 둘 것**
+
+- **집 IP가 알려집니다.** Cloudflare Tunnel은 이런 통화를 나르지 못해서 앱이 집으로 바로 와야 합니다. 그래서 켜 두면 이 서버에서 방에 들어간 사람은 누구나 집의 공인 IP를 볼 수 있습니다. 서버가 5분마다 IP를 다시 알아내므로 IP가 바뀌어도 할 일은 없습니다.
+- **다른 데 쓸 수 없습니다.** 앱이 접속할 때 서버가 12시간짜리 비밀번호를 만들어 줍니다. 그 비밀번호로도 이 서버에 붙은 다른 앱하고만 이어지고, 인터넷이나 집 안의 다른 기기로는 아무것도 보내지 못합니다. 그래서 보통 TURN과 달리 중계용 포트 범위를 열지 않습니다.
+- **상한:** 연결 하나에 2.5Mbps, 모두 합쳐 20Mbps, 인터넷 주소 하나에 자리 48개, CPU 코어 반 개, 메모리 256MB. 중계되는 화면 공유는 앱이 720p, 1.5Mbps로 줄입니다.
+- **공유기가 둘이면**(통신사 공유기 뒤에 내 공유기) 둘 다 포트를 열어야 합니다. 내 공유기의 인터넷(WAN) IP가 `192.168.`이나 `10.`, `100.64.`~`100.127.`로 시작하면 이런 경우입니다.
+- 회사망처럼 UDP를 모두 막는 곳에서는 켜 두어도 통화되지 않습니다.
 
 ## 업데이트
 
@@ -99,6 +122,8 @@ sudo jojal-server update
 | 잠깐 끄기 / 켜기 | `sudo systemctl stop jojal-signaling` / `sudo systemctl start jojal-signaling` |
 | 포트 바꾸기 | `/etc/jojal/signaling.env`를 고친 뒤 `sudo systemctl restart jojal-signaling` |
 | 인터넷에 열도록 설정 / 끄기 | `sudo jojal-server public jojal.example.com` / `sudo jojal-server public off` |
+| 통화 중계 켜기 / 끄기 | `sudo jojal-server turn on` / `sudo jojal-server turn off` |
+| 통화 중계 로그 보기 | `sudo journalctl -u jojal-turn -n 50` |
 | 지우기 (데이터는 남김) | `sudo jojal-server uninstall` |
 | 데이터와 설정까지 지우기 | `sudo jojal-server uninstall --purge` |
 
@@ -110,9 +135,11 @@ sudo jojal-server update
 | --- | --- |
 | `/opt/jojal/versions/` | 받은 판 (지금 판, 앞 판을 포함해 최근 것만 남김) |
 | `/etc/jojal/signaling.env` | 설정. 업데이트해도 그대로 |
+| `/etc/jojal/turn.*` | 통화 중계를 켰을 때만. 비밀 값, coturn 설정, 방화벽 규칙 |
 | `/var/lib/jojal/` | 서버가 저장하는 데이터. 업데이트해도 그대로 |
 | `/var/backups/jojal/` | 업데이트 직전의 데이터 백업, 최근 3개 |
 | `/etc/systemd/system/jojal-signaling.service` | 서비스 파일. 업데이트하면 새 판으로 바뀜 |
+| `/etc/systemd/system/jojal-turn.service` | 통화 중계를 켰을 때만 |
 | `/usr/local/bin/jojal-server` | 이 관리 명령 |
 
 ## 안전하게 돌리기
@@ -127,6 +154,6 @@ sudo jojal-server update
 
 `.github/workflows/signaling-release.yml`이 합니다.
 
-- **PR:** 서버를 빌드하고, CI 컴퓨터의 진짜 systemd에서 설치, 강제 종료, 업데이트, 되돌리기, 지우기를 시험합니다. 공개하지 않습니다.
+- **PR:** 서버를 빌드하고, CI 컴퓨터의 진짜 systemd에서 설치, 강제 종료, 업데이트, 되돌리기, 통화 중계, 지우기를 시험합니다. 공개하지 않습니다.
 - **main에 머지된 뒤:** 같은 시험을 통과하면 GitHub 릴리스 `signaling-latest`에 올립니다. 저장소가 공개라 누구나 받을 수 있습니다.
   올라가는 것은 서버 실행 파일 묶음, `jojal-server` 스크립트, 판과 체크섬을 적은 `latest.txt`입니다.
