@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use jojal_protocol::discovery::{Answer, QUERY};
-use jojal_signaling::{answer_discovery, serve, ServerConfig};
+use jojal_signaling::{answer_discovery, is_local_network, serve, ServerConfig};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
 
@@ -58,6 +58,10 @@ pub async fn discover(port: u16, wait: Duration) -> Vec<FoundServer> {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                     continue;
                 };
+                // 서버도 집 안 질문에만 답하므로, 집 밖 주소에서 온 답은 가짜다.
+                if !is_local_network(&from.ip()) {
+                    continue;
+                }
                 let Some(answer) = Answer::from_bytes(&buf[..n]) else { continue };
                 let addr = SocketAddr::new(from.ip(), answer.port);
                 let better = match found.get(&answer.server) {
@@ -124,6 +128,7 @@ impl HostedServer {
         let port = listener.local_addr()?.port();
         let config = ServerConfig {
             max_connections: HOST_MAX_CONNECTIONS,
+            local_only: true,
             ..ServerConfig::default()
         };
         let id = config.server_id.clone();

@@ -1133,7 +1133,7 @@ impl Engine {
             return;
         }
         let size = match &body {
-            SignalBody::Offer { sdp } | SignalBody::Answer { sdp } => sdp.len(),
+            SignalBody::Offer { sdp, .. } | SignalBody::Answer { sdp } => sdp.len(),
             SignalBody::Candidate { candidate, .. } => candidate.len(),
             SignalBody::Bye => {
                 self.held.remove(&from);
