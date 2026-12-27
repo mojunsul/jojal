@@ -445,6 +445,11 @@ pub struct AudioDevices {
     pub speakers: Vec<String>,
 }
 
+/// 대역폭이 모자라기 시작한 시각. 계속 모자라면 처음 시각을 남기고, 넉넉해지면 지운다.
+fn limited_since(limited: bool, since: Option<Instant>, now: Instant) -> Option<Instant> {
+    limited.then(|| since.unwrap_or(now))
+}
+
 /// 마이크와 스피커 목록을 읽는다.
 pub fn list_audio_devices() -> Result<AudioDevices> {
     let factory = PeerConnectionFactory::default();
@@ -565,79 +570,27 @@ pub async fn start_call(
             }
         };
 
-    let mut rtc_config = RtcConfiguration::default();
-    rtc_config.ice_servers = config
-        .ice_servers
-        .iter()
-        .map(|s| IceServer {
-            urls: s.urls.clone(),
-            username: s.username.clone(),
-            password: s.password.clone(),
-        })
-        .collect();
-    if config.hide_ip {
-        // 내 기기는 TURN 중계 후보만 모은다. 친구에게 내 공인·사설 IP가 담긴 후보가 가지 않는다.
-        rtc_config.ice_transport_type = IceTransportsType::Relay;
-    }
-
     let (events_tx, events_rx) = mpsc::unbounded_channel();
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (pc_tx, pc_rx) = mpsc::unbounded_channel();
     let share = LocalShare::new();
     let encoders = encoder_info_from(&factory);
     log::info!("영상 인코더: {encoders:?}");
-    let keys = MediaKeys::new(identity.public_key().to_string())?;
-    let engine = Engine {
-        hide_ip: config.hide_ip,
-        keys,
-        rekey: false,
-        factory,
-        rtc_config,
-        audio,
-        me: identity.public_key(),
-        signaling: joined.client,
+    let engine = Engine::new(
+        &identity,
         friends,
-        present: HashSet::new(),
-        order: Vec::new(),
-        announced_host: None,
-        banned: HashSet::new(),
-        quit: None,
-        sessions: HashMap::new(),
-        pending: HashMap::new(),
-        held: HashMap::new(),
-        server_lost: false,
-        generation: 0,
-        retry: HashMap::new(),
-        muted: false,
-        share: share.clone(),
-        sharing: false,
-        share_fps: crate::capture::DEFAULT_FPS,
-        share_settings: config.share.clone(),
-        encoders: encoders.clone(),
-        uplink: UplinkMeter::new(config.share.upload_bps),
-        announced_uplink: None,
-        peer_uplinks: HashMap::new(),
-        peer_turn: HashMap::new(),
-        announced_turn: Vec::new(),
-        share_size: None,
-        remote_sharing: HashSet::new(),
-        planner: Planner::new(),
-        share_started: None,
-        remote_plans: HashMap::new(),
-        forward: None,
-        forward_sink: Arc::new(forward::ForwardSink::default()),
-        last_keyframe: None,
-        probing: None,
-        probed: HashSet::new(),
-        last_probe: None,
-        limited_since: None,
-        capacity_forward: false,
-        retired: Vec::new(),
-        closing: false,
-        tone_task,
-        pc_tx,
-        events: events_tx,
-    };
+        &config,
+        EngineParts {
+            factory,
+            audio,
+            signaling: joined.client,
+            share: share.clone(),
+            encoders: encoders.clone(),
+            tone_task,
+            pc_tx,
+            events: events_tx,
+        },
+    )?;
     let task = tokio::spawn(engine.run(joined.peers, joined.events, cmd_rx, pc_rx));
     Ok((
         CallHandle {
@@ -842,9 +795,103 @@ struct Engine {
     tone_task: Option<JoinHandle<()>>,
     pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
     events: mpsc::UnboundedSender<CallEvent>,
+    /// 시험에서 본다: 채널이 열려 있지 않아도 누구에게 무엇을 보내려 했는지
+    #[cfg(test)]
+    control_log: std::sync::Mutex<Vec<(PublicKey, ControlMessage)>>,
+}
+
+/// 엔진이 쓰는 것 중 바깥에서 만들어 넘기는 것.
+struct EngineParts {
+    factory: PeerConnectionFactory,
+    audio: EngineAudio,
+    signaling: SignalingClient,
+    share: Arc<LocalShare>,
+    encoders: EncoderInfo,
+    tone_task: Option<JoinHandle<()>>,
+    pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
+    events: mpsc::UnboundedSender<CallEvent>,
+}
+
+fn rtc_config(config: &CallConfig) -> RtcConfiguration {
+    let mut rtc_config = RtcConfiguration::default();
+    rtc_config.ice_servers = config
+        .ice_servers
+        .iter()
+        .map(|s| IceServer {
+            urls: s.urls.clone(),
+            username: s.username.clone(),
+            password: s.password.clone(),
+        })
+        .collect();
+    if config.hide_ip {
+        // 내 기기는 TURN 중계 후보만 모은다. 친구에게 내 공인·사설 IP가 담긴 후보가 가지 않는다.
+        rtc_config.ice_transport_type = IceTransportsType::Relay;
+    }
+    rtc_config
 }
 
 impl Engine {
+    fn new(
+        identity: &Identity,
+        friends: Friends,
+        config: &CallConfig,
+        parts: EngineParts,
+    ) -> Result<Self> {
+        Ok(Self {
+            hide_ip: config.hide_ip,
+            keys: MediaKeys::new(identity.public_key().to_string())?,
+            rekey: false,
+            factory: parts.factory,
+            rtc_config: rtc_config(config),
+            audio: parts.audio,
+            me: identity.public_key(),
+            signaling: parts.signaling,
+            friends,
+            present: HashSet::new(),
+            order: Vec::new(),
+            announced_host: None,
+            banned: HashSet::new(),
+            quit: None,
+            sessions: HashMap::new(),
+            pending: HashMap::new(),
+            held: HashMap::new(),
+            server_lost: false,
+            generation: 0,
+            retry: HashMap::new(),
+            muted: false,
+            share: parts.share,
+            sharing: false,
+            share_fps: crate::capture::DEFAULT_FPS,
+            share_settings: config.share.clone(),
+            encoders: parts.encoders,
+            uplink: UplinkMeter::new(config.share.upload_bps),
+            announced_uplink: None,
+            peer_uplinks: HashMap::new(),
+            peer_turn: HashMap::new(),
+            announced_turn: Vec::new(),
+            share_size: None,
+            remote_sharing: HashSet::new(),
+            planner: Planner::new(),
+            share_started: None,
+            remote_plans: HashMap::new(),
+            forward: None,
+            forward_sink: Arc::new(forward::ForwardSink::default()),
+            last_keyframe: None,
+            probing: None,
+            probed: HashSet::new(),
+            last_probe: None,
+            limited_since: None,
+            capacity_forward: false,
+            retired: Vec::new(),
+            closing: false,
+            #[cfg(test)]
+            control_log: Default::default(),
+            tone_task: parts.tone_task,
+            pc_tx: parts.pc_tx,
+            events: parts.events,
+        })
+    }
+
     async fn run(
         mut self,
         peers: Vec<PublicKey>,
@@ -1758,6 +1805,8 @@ impl Engine {
 
     /// 제어 채널이 열려 있으면 메시지를 보낸다 (안 열렸으면 열릴 때 지금 상태를 보낸다).
     fn send_control(&self, peer: &PublicKey, msg: &ControlMessage) {
+        #[cfg(test)]
+        self.control_log.lock().unwrap().push((*peer, msg.clone()));
         let Some(dc) = self
             .sessions
             .get(peer)
@@ -2261,12 +2310,8 @@ impl Engine {
         }
         // 화면을 보내는 연결 중 하나라도 대역폭이 모자라면 그때부터 잰다.
         let limited = self.sharing && samples.iter().any(|s| s.video_limited);
-        match (limited, self.limited_since) {
-            (true, None) => self.limited_since = Some(Instant::now()),
-            (false, Some(_)) => self.limited_since = None,
-            _ => {}
-        }
         let now = Instant::now();
+        self.limited_since = limited_since(limited, self.limited_since, now);
         self.uplink.update(now, &samples);
         if let Some(up) = self.uplink.current(now) {
             let due = match &self.announced_uplink {
@@ -2526,32 +2571,4 @@ async fn add_candidate(pc: &PeerConnection, mid: &str, mline_index: i32, candida
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn relay_candidates_are_recognized() {
-        let relay = "candidate:1 1 udp 41885439 203.0.113.5 50000 typ relay raddr 0.0.0.0 rport 0";
-        let host = "candidate:2 1 udp 2122260223 192.168.0.10 54321 typ host generation 0";
-        let srflx = "candidate:3 1 udp 1686052607 198.51.100.7 6000 typ srflx raddr 192.168.0.10 rport 54321";
-        assert!(is_relay_candidate(relay));
-        assert!(!is_relay_candidate(host));
-        assert!(!is_relay_candidate(srflx));
-        assert!(!is_relay_candidate("garbage"));
-    }
-
-    #[test]
-    fn turn_server_is_required_to_hide_ip() {
-        let stun = IceServerConfig {
-            urls: vec!["stun:example.com:3478".into()],
-            ..Default::default()
-        };
-        let turn = IceServerConfig {
-            urls: vec!["turn:example.com:3478?transport=udp".into()],
-            ..Default::default()
-        };
-        assert!(!has_turn_server(&[]));
-        assert!(!has_turn_server(std::slice::from_ref(&stun)));
-        assert!(has_turn_server(&[stun, turn]));
-    }
-}
+mod tests;
