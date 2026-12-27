@@ -13,8 +13,8 @@ struct Side {
     e: Engine,
     events: mpsc::UnboundedReceiver<CallEvent>,
     sent: mpsc::UnboundedReceiver<ClientMessage>,
-    /// libwebrtc가 알려 온 일. 읽지 않고, 통로만 살려 둔다.
-    _pc: mpsc::UnboundedReceiver<(u64, PcEvent)>,
+    /// libwebrtc가 알려 온 일. 대부분의 시험은 읽지 않고 통로만 살려 둔다.
+    pc: mpsc::UnboundedReceiver<(u64, PcEvent)>,
 }
 
 fn config() -> CallConfig {
@@ -72,7 +72,7 @@ impl Side {
             e,
             events,
             sent,
-            _pc: pc,
+            pc,
         }
     }
 
@@ -671,6 +671,116 @@ async fn offer_and_answer_set_up_everything() {
     assert_eq!(a.s(&kb).remote_session, session);
 }
 
+/// 암호화는 연결이 이어질 수 있기 전에 붙어 있어야 한다: 제안과 응답을 내보내기 전에 (#156).
+#[tokio::test]
+async fn encryption_is_attached_before_offer_and_answer_go_out() {
+    let [ia, ib] = identities();
+    let (mut a, mut b) = (Side::with(ia, config()), Side::with(ib, config()));
+    let (ka, kb) = (a.e.me, b.e.me);
+    b.friend_with("가", ka);
+    a.e.friends.add("나", kb).unwrap();
+    a.e.on_signaling(SignalingEvent::PeerJoined(kb)).await;
+    let count = |s: &Session| (s.sender_cryptors.len(), s.receiver_cryptors.len());
+    assert_eq!(count(a.s(&kb)), (2, 2), "제안하는 쪽: 소리와 화면");
+    b.take_from(&mut a).await;
+    assert_eq!(count(b.s(&ka)), (2, 2), "응답하는 쪽: 소리와 화면");
+    a.take_from(&mut b).await;
+    assert_eq!(count(a.s(&kb)), (2, 2), "응답을 받고 또 붙이지 않는다");
+}
+
+/// 엔진이 응답을 처리하다 늦어져 연결이 먼저 이어져도, 상대의 암호화된 화면이 디코더로 바로 들어가지
+/// 않는다 (#156). 들어가면 디코더가 깨진 첫 화면을 받은 것으로 치고 3초쯤 멈춘다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pictures_wait_for_the_key_even_if_the_engine_is_late() {
+    let [ia, ib] = identities();
+    let (mut a, mut b) = (Side::with(ia, config()), Side::with(ib, config()));
+    let (ka, kb) = (a.e.me, b.e.me);
+    // 두 사람 모두 연결되기 전에 공유를 켰다
+    for s in [&a, &b] {
+        let capture = CaptureConfig {
+            target: crate::capture::CaptureTarget::TestPattern {
+                width: 640,
+                height: 360,
+            },
+            fps: 15,
+            ..CaptureConfig::default()
+        };
+        s.e.share.start(capture, |_| {}).unwrap();
+    }
+    b.friend_with("가", ka);
+    a.e.friends.add("나", kb).unwrap();
+    a.e.on_signaling(SignalingEvent::PeerJoined(kb)).await;
+    b.take_from(&mut a).await;
+    let answer = b.signals().into_iter().find_map(|s| match s.body {
+        SignalBody::Answer { sdp } => Some(sdp),
+        _ => None,
+    });
+    let answer = SessionDescription::parse(&answer.unwrap(), SdpType::Answer).unwrap();
+
+    // 가의 엔진은 응답을 libwebrtc에 넣은 데서 멈춰 있고, 그 사이 연결이 이어진다
+    let (pa, pb) = (a.s(&kb).pc.clone(), b.s(&ka).pc.clone());
+    pa.set_remote_description(answer).await.unwrap();
+    let mut videos = (None, None);
+    let mut connected = (false, false);
+    let all = async {
+        while connected != (true, true) || videos.0.is_none() || videos.1.is_none() {
+            let (ev, other, video, connected) = tokio::select! {
+                Some((_, ev)) = a.pc.recv() => (ev, &pb, &mut videos.0, &mut connected.0),
+                Some((_, ev)) = b.pc.recv() => (ev, &pa, &mut videos.1, &mut connected.1),
+            };
+            match ev {
+                PcEvent::Candidate {
+                    mid,
+                    mline_index,
+                    candidate,
+                } => add_candidate(other, &mid, mline_index, &candidate).await,
+                PcEvent::State(PeerConnectionState::Connected) => *connected = true,
+                PcEvent::Track(MediaStreamTrack::Video(v)) => *video = Some(RemoteVideo::new(v)),
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), all)
+        .await
+        .expect("연결");
+
+    for (name, me, other, from, video) in [
+        ("가", &a, &b, kb, videos.0.as_mut().unwrap()),
+        ("나", &b, &a, ka, videos.1.as_mut().unwrap()),
+    ] {
+        // 암호화된 화면이 왔고, 키가 없어 풀지 못한다
+        let state = || me.e.keys.state_of(&from.to_string());
+        let until = Instant::now() + Duration::from_secs(10);
+        while state() == MediaEncryption::Unknown && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(state(), MediaEncryption::MissingKey, "{name}");
+        let early = tokio::time::timeout(Duration::from_millis(500), video.next_frame()).await;
+        assert!(early.is_err(), "{name}: 풀지 못한 화면이 디코더로 들어감");
+
+        // 키를 받으면 온전한 화면이 이어서 온다
+        let (index, key) = other.e.keys.current();
+        me.e.keys
+            .set_peer_key(&from.to_string(), index as u8, &encode_hex(&key))
+            .unwrap();
+        let mut last = None;
+        for _ in 0..5 {
+            let frame = tokio::time::timeout(Duration::from_secs(10), video.next_frame()).await;
+            let frame = frame.expect("키를 받은 뒤 화면이 오지 않음").unwrap();
+            let (w, h) = (frame.buffer.width(), frame.buffer.height());
+            let mut rgba = vec![0u8; crate::video::rgba_len(w, h)];
+            crate::video::write_rgba(frame.buffer.as_ref(), &mut rgba);
+            last = crate::video::TestPattern::read_counter(&rgba, w, h);
+        }
+        assert!(last.is_some(), "{name}: 화면이 깨져 번호를 읽지 못함");
+        assert_eq!(state(), MediaEncryption::Ok, "{name}");
+    }
+    for s in [&mut a, &mut b] {
+        s.e.share.stop();
+        s.e.teardown_all();
+    }
+}
+
 #[tokio::test]
 async fn codec_picked_by_one_side_is_used_by_both() {
     let codec = |s: &mut Side, k| {
@@ -930,6 +1040,20 @@ async fn keys_change_when_someone_comes_or_goes() {
     s.session(c, false);
     s.e.teardown(&c);
     assert!(!s.e.rekey);
+    // 제안만 보내고 응답을 받지 못한 사람도 마찬가지
+    let [mine, other] = identities();
+    let mut s = Side::with(mine, config());
+    let d = other.public_key();
+    s.e.friends.add("라", d).unwrap();
+    s.e.on_signaling(SignalingEvent::PeerJoined(d)).await;
+    assert!(s.s(&d).offerer);
+    s.e.teardown(&d);
+    assert!(!s.e.rekey);
+    // 응답까지 받았으면 이어진 것을 알기 전에 끝나도 바꾼다
+    let (mut a, b) = pair_with(config(), config()).await;
+    a.s(&b.e.me).connected = false;
+    a.e.teardown(&b.e.me);
+    assert!(a.e.rekey);
 }
 
 #[tokio::test]
