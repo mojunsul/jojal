@@ -1,0 +1,29 @@
+name: probe-mac
+on:
+  push:
+    branches: ['probe/**']
+permissions:
+  contents: read
+jobs:
+  crash:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: build
+        run: cargo test -p jojal-core --test forwarding --no-run
+      - name: run under lldb
+        shell: bash
+        env:
+          RUST_LOG: jojal_core=info
+          RUST_BACKTRACE: "1"
+        run: |
+          bin=$(ls target/debug/deps/forwarding-* | grep -v '\.d$' | head -1)
+          [ -n "$bin" ] || bin=$(ls target/debug/build/jojal-core/*/out/forwarding-* | head -1)
+          echo "bin=$bin"
+          for i in 1 2 3; do
+            lldb --batch -o run -k "thread backtrace all" -k quit -- "$bin" --test-threads=1 --nocapture 2>&1 | tail -n 400
+          done
