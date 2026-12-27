@@ -74,8 +74,10 @@ crates/
   cli/         jojal-cli: 터미널에서 1:1 음성 통화와 화면 공유, 캡처·화면 공유 측정 (실행 파일 이름 `jojal`)
   app/         jojal-app: Slint 데스크톱 앱. 통화 화면, 화면 공유, 1080p 영상 표시 측정
   signaling/   jojal-signaling: 서버 PC에서 돌릴 시그널링 서버 (libwebrtc 없이 가볍게 빌드됨)
+deploy/signaling/          서버 PC에 시그널링 서버를 설치하고 업데이트하는 스크립트와 systemd 서비스
 spikes/libwebrtc-p2p/      1단계 첫 확인: LiveKit 서버 없이 libwebrtc P2P가 되는지 본 실험
 .github/workflows/ci.yml   macOS, Windows, Linux 빌드·테스트와 의존성 취약점 검사
+.github/workflows/signaling-release.yml   서버 PC가 받아 쓸 서버 실행 파일을 만들어 릴리스에 올림
 ```
 
 앱(`crates/app`)은 화면을 그리는 일만 하고 나머지는 모두 `jojal-core`가 맡기 때문에,
@@ -101,6 +103,9 @@ UI를 바꾸거나 모바일로 옮겨도 코어는 그대로 씁니다. 화면 
    macOS, Windows는 추가 준비가 없습니다. Linux는 [아래](#linux에서-빌드할-때)를 보세요.
 
 ### 1. 시그널링 서버 켜기 (한 대에서만)
+
+**서버 PC에 계속 켜 두려면** [deploy/signaling](deploy/signaling/README.md)을 따라 하세요. 다 만들어진 파일만 받으므로 빌드하지 않고,
+한 번 설치하면 이 절은 건너뛰어도 됩니다. 아래는 서버 PC 없이 잠깐 시험할 때 쓰는 방법입니다.
 
 둘 중 한 컴퓨터에서 서버를 켭니다. 서버는 서로를 찾아 주는 일만 하고, 통화 음성은 거치지 않습니다.
 
@@ -161,7 +166,7 @@ jojal call --server ws://192.168.0.10:8787 --room 우리방
 - 서버는 접속 수, 메시지 크기(64KB), 메시지 속도, 방 인원(8명)에 상한이 있습니다.
 
 아직 안 되는 것: 시그널링 서버와의 연결이 암호화(wss)되지 않습니다. 메시지가 서명되어 있어 가로채기는 막지만,
-누가 어느 방에 들어왔는지는 같은 네트워크에서 보일 수 있습니다. 서버 PC에 올릴 때 HTTPS(TLS)를 붙입니다.
+누가 어느 방에 들어왔는지는 같은 네트워크에서 보일 수 있습니다. 집 밖에서 접속하게 열 때 HTTPS(TLS)를 붙입니다.
 
 ### Quick start (English)
 
@@ -448,7 +453,8 @@ target/release/jojal revoke jojal-폐기증명서.txt --server ws://서버PC주�
 ```
 
 친구들에게는 증명서 파일을 보내 `jojal revoke 파일`을 실행해 달라고 합니다. 친구 목록에서 그 키가 "(폐기된 기기)"로 차단됩니다.
-서버를 다시 켜도 폐기가 유지되게 하려면 서버를 `jojal-signaling --revoked 폐기목록.txt`로 켜 둡니다.
+서버 PC에 [deploy/signaling](deploy/signaling/README.md)으로 설치한 서버는 다시 켜거나 업데이트해도 폐기 목록이 남습니다.
+직접 켤 때는 `jojal-signaling --revoked 폐기목록.txt`로 켜야 남습니다.
 증명서는 그 키의 주인만 만들 수 있어서 남이 내 키를 폐기할 수 없습니다. 증명서가 새면 누구나 그 키를 폐기할 수는 있지만, 키를 훔치거나 나인 척할 수는 없습니다.
 
 ### 4. 한 대에서 그룹 통화 측정하기
@@ -559,7 +565,7 @@ Windows는 libwebrtc가 C 런타임을 정적으로(/MT) 링크하므로 `.cargo
 ## 단계별 계획
 
 0. **준비:** 저장소, 워크스페이스, CI
-1. **1:1 음성 (CLI):** 신원 키, 친구 추가, libwebrtc 직접 연결과 음성, 서버 PC의 시그널링·coturn (같은 공유기 안 통화까지 됨, 서버 PC 배포와 coturn은 다음)
+1. **1:1 음성 (CLI):** 신원 키, 친구 추가, libwebrtc 직접 연결과 음성, 서버 PC의 시그널링·coturn (같은 공유기 안 통화와 서버 PC 배포까지 됨, 집 밖 접속(wss)과 coturn은 다음)
 2. **Slint UI 검증:** 통화 화면과 1080p 영상 표시 성능 측정 (끝: Mac·Windows 모두 1080p 60fps 끊김 없음, Slint 확정)
 3. **1:1 화면 공유:** 화면 캡처, 하드웨어 인코딩, 화질 자동 조절
 4. **그룹 통화 (최대 8명):** 메시 연결, 그룹 키, simulcast, 차단·강퇴
