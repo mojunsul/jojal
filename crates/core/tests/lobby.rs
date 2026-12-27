@@ -474,6 +474,10 @@ async fn call_invite_introduce_and_survive_server_loss() {
             _ => None,
         })
         .await;
+    c.wait_state("소개 대신 요청 하나만", |s| {
+        s.introductions.is_empty() && s.requests.len() == 1
+    })
+    .await;
     c.lobby.answer_request(request.key, true);
     for (app, call) in [(&mut b, &call_b), (&mut c, &call_c)] {
         let (name, key) = app
@@ -505,12 +509,12 @@ async fn call_invite_introduce_and_survive_server_loss() {
     drop(s);
     call_b
         .wait("서버 꺼짐 안내", |e| {
-            matches!(e, CallEvent::Warning(_))
+            matches!(e, CallEvent::ServerLost)
         })
         .await;
     call_c
         .wait("서버 꺼짐 안내", |e| {
-            matches!(e, CallEvent::Warning(_))
+            matches!(e, CallEvent::ServerLost)
         })
         .await;
     call_b.handle.send_text("들려?").unwrap();

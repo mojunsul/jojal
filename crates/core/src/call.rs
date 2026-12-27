@@ -194,6 +194,8 @@ pub enum CallEvent {
         /// 포워딩을 써도 업로드가 모자라 화질이 낮아질 수 있음
         short: bool,
     },
+    /// 시그널링 서버가 꺼짐. 이어진 친구들과는 계속 통화하지만 새로 들어오거나 다시 연결할 수 없다.
+    ServerLost,
     /// 참고할 만한 문제
     Warning(String),
     /// 통화 엔진이 멈춤 (시그널링 서버 연결이 끊기거나 방장이 나를 내보냄)
@@ -1180,9 +1182,7 @@ impl Engine {
             self.quit = Some(reason);
         } else {
             log::warn!("시그널링 서버가 끊김: {reason}");
-            self.emit(CallEvent::Warning(
-                "서버가 꺼졌어요. 이어진 통화는 계속되지만 새로 들어올 수는 없어요".into(),
-            ));
+            self.emit(CallEvent::ServerLost);
         }
     }
 

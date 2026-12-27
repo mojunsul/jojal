@@ -406,7 +406,7 @@ pub fn start_lobby(
         next_requests: Instant::now(),
         next_discovery: Instant::now(),
         empty_discoveries: 0,
-        host_warned: false,
+        host_failures: 0,
         last_state: None,
         events: ev_tx,
     };
@@ -496,7 +496,8 @@ struct Lobby {
     next_discovery: Instant,
     /// 연달아 아무 서버도 찾지 못한 횟수
     empty_discoveries: u32,
-    host_warned: bool,
+    /// 앱 안에서 서버를 켜지 못한 횟수
+    host_failures: u32,
     last_state: Option<LobbyState>,
     events: mpsc::UnboundedSender<LobbyEvent>,
 }
@@ -715,11 +716,14 @@ impl Lobby {
         match HostedServer::start(self.options.listen, self.options.discovery_port).await {
             Ok(h) => {
                 log::info!("같은 집에 서버가 없어 이 앱이 서버를 켬 (포트 {})", h.port);
+                self.host_failures = 0;
                 self.host = Some(h);
             }
             Err(e) => {
                 log::warn!("앱 안에서 서버를 켜지 못함: {e:#}");
-                if !std::mem::replace(&mut self.host_warned, true) {
+                // 옆 앱이 한발 먼저 켰으면 곧 그 서버를 찾는다. 계속 안 될 때만 알린다.
+                self.host_failures += 1;
+                if self.host_failures == 3 {
                     self.notice(format!("친구와 이어 줄 서버를 켜지 못했어요: {e:#}"));
                 }
             }
@@ -1001,6 +1005,8 @@ impl Lobby {
             log::warn!("친구 요청이 너무 많이 쌓여 버림");
             return;
         }
+        // 소개받은 사람이 먼저 요청했으면 요청 하나만 보여 준다.
+        self.introductions.retain(|p| p.key != from);
         let person = Person {
             key: from,
             handle,
