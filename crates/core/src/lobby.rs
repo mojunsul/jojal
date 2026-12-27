@@ -45,6 +45,8 @@ const PRESENCE_TIMEOUT: Duration = Duration::from_secs(50);
 const REQUEST_EVERY: Duration = Duration::from_secs(10);
 /// 한 번에 찾아볼 요청 수 (서버의 찾기 속도 제한보다 낮게).
 const FINDS_PER_ROUND: usize = 3;
+/// 이미 붙은 서버의 다른 주소에 다시 붙어 보기까지의 시간.
+const TWIN_RETRY: Duration = Duration::from_secs(60);
 /// 전화를 다시 울리는 간격과, 안 받으면 그만두는 시간.
 const RING_EVERY: Duration = Duration::from_secs(3);
 const RING_TIMEOUT: Duration = Duration::from_secs(45);
@@ -550,7 +552,7 @@ impl Lobby {
             }
         }
         // 켜져 있는 친구들에게 꺼진다고 알린다.
-        self.stop_ringing();
+        self.stop_ringing(|_| true);
         for key in self.online_friends() {
             self.send_presence(key, false, false, None);
         }
@@ -757,7 +759,15 @@ impl Lobby {
                     .map(|(other, c)| (*other, c.manual));
                 let manual = self.conns[&id].manual;
                 match twin {
-                    Some((_, true)) => return self.drop_conn(id),
+                    Some((_, true)) => {
+                        // 주소만 다른 같은 서버다. 바로 다시 붙어 봐야 또 버리게 된다.
+                        let c = &self.conns[&id];
+                        if c.manual {
+                            self.retry
+                                .insert(c.url.clone(), (Instant::now() + TWIN_RETRY, 0));
+                        }
+                        return self.drop_conn(id);
+                    }
                     Some((_, false)) if !manual => return self.drop_conn(id),
                     Some((other, false)) => self.drop_conn(other),
                     None => {}
@@ -776,6 +786,8 @@ impl Lobby {
                 let c = &self.conns[&id];
                 log::info!("로비 접속 끊김 ({}): {reason}", c.url);
                 if c.manual {
+                    // 이 서버의 다른 주소는 붙어 봤던 곳이니(실패 0번) 기다리지 않고 써 본다.
+                    self.retry.retain(|_, (_, fails)| *fails > 0);
                     let fails = self.retry.get(&c.url).map_or(0, |(_, n)| *n);
                     let wait = Duration::from_secs((2u64 << fails.min(4)).min(30));
                     self.retry
@@ -1205,13 +1217,7 @@ impl Lobby {
     }
 
     fn ring(&mut self, name: &str) {
-        let Some(key) = self
-            .friends
-            .friends
-            .iter()
-            .find(|f| f.name == name)
-            .map(|f| f.key)
-        else {
+        let Some(key) = self.key_of(name) else {
             return;
         };
         let result = |result| LobbyEvent::Ring {
@@ -1293,8 +1299,13 @@ impl Lobby {
         }
     }
 
-    fn stop_ringing(&mut self) {
-        for r in std::mem::take(&mut self.ringing) {
+    /// 고른 전화를 거둔다.
+    fn stop_ringing(&mut self, which: impl Fn(&Ringing) -> bool) {
+        let (stopped, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.ringing)
+            .into_iter()
+            .partition(which);
+        self.ringing = kept;
+        for r in stopped {
             self.send(r.key, LobbyBody::RingCancel { call: r.call }, Some(r.conn));
         }
     }
@@ -1302,7 +1313,7 @@ impl Lobby {
     fn set_call(&mut self, place: Option<CallPlace>) {
         let same_room = matches!((&self.place, &place), (Some(a), Some(b)) if a.room == b.room);
         if !same_room {
-            self.stop_ringing();
+            self.stop_ringing(|_| true);
             self.introduced.clear();
             self.introductions.clear();
             self.dismissed.clear();
@@ -1475,6 +1486,9 @@ impl Lobby {
                 }
             }
             Command::RemoveFriend(name) => {
+                if let Some(key) = self.key_of(&name) {
+                    self.stop_ringing(|r| r.key == key);
+                }
                 if let Err(e) = self.edit_friends(|f| Ok(f.remove(&name))) {
                     self.notice(format!("친구를 지우지 못했어요: {e:#}"));
                 }
@@ -1549,6 +1563,11 @@ impl Lobby {
         self.save_social();
     }
 
+    fn key_of(&self, name: &str) -> Option<PublicKey> {
+        let mut friends = self.friends.friends.iter();
+        friends.find(|f| f.name == name).map(|f| f.key)
+    }
+
     fn block(&mut self, key: PublicKey) {
         let person = |list: &[Person]| {
             list.iter()
@@ -1565,6 +1584,7 @@ impl Lobby {
         self.requests.retain(|r| r.key != key);
         self.introductions.retain(|r| r.key != key);
         self.incoming.retain(|i| i.info.key != key);
+        self.stop_ringing(|r| r.key == key);
         self.social.sent.retain(|s| s.key != Some(key));
         self.save_social();
         // 꺼진 것처럼 보이게 한다.
@@ -2085,6 +2105,40 @@ mod tests {
             assert!(guard.is_new(&signal), "{}번", signal.seq);
         }
         assert_eq!(b.lobby.seq, 3);
+    }
+
+    #[tokio::test]
+    async fn second_address_of_the_same_server_waits_until_the_first_is_lost() {
+        let (first, second) = ("ws://127.0.0.1:1", "ws://127.0.0.1:2");
+        let mut b = Bench::new();
+        b.lobby.social.servers = vec![first.into(), second.into()];
+        let id = |b: &Bench, url: &str| {
+            let mut found = b.lobby.conns.iter().filter(|(_, c)| c.url == url);
+            found.next().map(|(id, _)| *id)
+        };
+        let up = |b: &mut Bench, url| {
+            let conn = id(b, url).unwrap();
+            let server = "같은 서버".to_owned();
+            b.lobby.on_conn_event(conn, ConnEvent::Up { server });
+        };
+        b.lobby.on_tick(Instant::now());
+        up(&mut b, first);
+        up(&mut b, second);
+        assert_eq!(id(&b, second), None);
+        b.lobby.on_tick(Instant::now() + Duration::from_secs(50));
+        assert_eq!(id(&b, second), None, "버리자마자 다시 붙지 않는다");
+        assert!(id(&b, first).is_some());
+        b.lobby.on_tick(Instant::now() + Duration::from_secs(61));
+        assert!(id(&b, second).is_some(), "가끔은 다시 확인한다");
+        up(&mut b, second);
+
+        // 첫째가 끊기면 기다리지 않고 둘째로 붙는다
+        let conn = id(&b, first).unwrap();
+        let reason = "끊김".to_owned();
+        b.lobby.on_conn_event(conn, ConnEvent::Down { reason });
+        b.lobby.on_tick(Instant::now());
+        assert_eq!(id(&b, first), None);
+        assert!(id(&b, second).is_some());
     }
 
     #[tokio::test]
@@ -2957,6 +3011,35 @@ mod tests {
         b.lobby.on_command(Command::SetCall(None));
         assert_eq!(b.sent(0, &p), [LobbyBody::RingCancel { call }]);
         assert!(b.lobby.ringing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn blocking_or_removing_a_friend_cancels_my_call_to_them() {
+        for block in [true, false] {
+            let (mut p, mut q) = (Peer::new("가"), Peer::new("나"));
+            let mut b = Bench::with_friends(&[&p, &q]);
+            p.presence(&mut b, 0, true, false);
+            q.presence(&mut b, 0, true, false);
+            b.in_call("방", &[]);
+            b.ring("가");
+            b.ring("나");
+            let call = b.lobby.ringing[0].call.clone();
+            b.quiet();
+            b.lobby.on_command(if block {
+                Command::BlockKey(p.key())
+            } else {
+                Command::RemoveFriend("가".into())
+            });
+            let cancel = LobbyBody::RingCancel { call };
+            let sent = b.sent(0, &p);
+            assert_eq!(sent.iter().filter(|m| **m == cancel).count(), 1);
+            assert_eq!(b.lobby.ringing.len(), 1);
+            let now = Instant::now();
+            b.lobby.keep_ringing(now + RING_EVERY);
+            assert_eq!(b.sent(0, &p), [], "더는 울리지 않는다");
+            b.lobby.keep_ringing(now + RING_EVERY * 2);
+            assert_eq!(b.sent(0, &q).len(), 1, "다른 친구는 계속 울린다");
+        }
     }
 
     #[tokio::test]

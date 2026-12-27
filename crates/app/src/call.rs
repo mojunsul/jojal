@@ -188,6 +188,15 @@ impl Phone {
         self.render();
     }
 
+    /// 부르던(또는 연결을 기다리던) 사람을 그만 부른다. 부르던 사람이 맞으면 true.
+    fn stop_calling(&mut self, name: &str) -> bool {
+        let before = self.view.ringing.len();
+        self.joining.retain(|(n, _)| n != name);
+        self.view.ringing.retain(|n| n != name);
+        self.render();
+        self.view.ringing.len() < before
+    }
+
     fn connected(&mut self, name: &str) {
         self.joining.retain(|(n, _)| n != name);
         self.view.ringing.retain(|n| n != name);
@@ -324,6 +333,10 @@ async fn run(
                         if let (Some((handle, _)), Some(key)) = (&call, key) {
                             let _ = handle.block(key);
                         }
+                        if phone.stop_calling(&name) && phone.alone() {
+                            finish(&mut call, &mut phone, &window, &remote, stopped_calling(&name)).await;
+                            remote_sharing = false;
+                        }
                     }
                     UiCommand::HangUp => {
                         if let Some((handle, _)) = call.take() {
@@ -380,6 +393,10 @@ async fn run(
                             if let Some((handle, _)) = &call {
                                 let _ = handle.block(key);
                             }
+                        }
+                        if phone.stop_calling(&name) && phone.alone() {
+                            finish(&mut call, &mut phone, &window, &remote, stopped_calling(&name)).await;
+                            remote_sharing = false;
                         }
                     }
                     UiCommand::StopShare => {
@@ -617,6 +634,10 @@ async fn finish(
         w.set_call_phase("idle".into());
         w.set_status_text(why.into());
     });
+}
+
+fn stopped_calling(name: &str) -> String {
+    format!("{name} 님을 부르던 통화를 끝냈어요")
 }
 
 /// 상태 줄에 한마디 보여 준다.
