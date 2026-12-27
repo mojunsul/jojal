@@ -98,12 +98,12 @@ impl Default for ShareSettings {
 }
 
 /// 자동 상한의 범위 (bps).
-const AUTO_MAX_BITRATE_RANGE: (u64, u64) = (1_000_000, 8_000_000);
+const AUTO_MAX_BITRATE_RANGE: (u64, u64) = (1_000_000, 6_000_000);
 
 impl ShareSettings {
     /// 지금 공유하는 화면 크기(`size`, 모르면 1080p로 본다)와 fps에서 쓸 비트레이트 상한 (bps).
     ///
-    /// 자동이면 1080p 30fps의 `max_bitrate_bps`를 기준으로 화소 수 × fps에 비례해 정하고 1~8Mbps 안으로
+    /// 자동이면 1080p 30fps의 `max_bitrate_bps`를 기준으로 화소 수 × fps에 비례해 정하고 1~6Mbps 안으로
     /// 맞춘다. 화면 공유는 libwebrtc가 해상도를 지키고 fps를 낮추므로, 1080p 60fps에 30fps 기준 상한을
     /// 쓰면 fps가 떨어진다 (#104, #130).
     pub fn max_bitrate_for(&self, size: Option<(u32, u32)>, fps: u32) -> u64 {
@@ -891,7 +891,9 @@ mod tests {
         assert_eq!(m(Some((1920, 1080)), 60), 6_000_000);
         let hd = m(Some((1280, 720)), 30);
         assert!((1_330_000..=1_340_000).contains(&hd), "{hd}");
-        assert_eq!(m(Some((3840, 2160)), 60), 8_000_000);
+        // 동균 님이 정한 최대 6Mbps를 넘지 않는다
+        assert_eq!(m(Some((3840, 2160)), 60), 6_000_000);
+        assert_eq!(m(Some((2560, 1600)), 60), 6_000_000);
         assert_eq!(m(Some((640, 360)), 15), 1_000_000);
         // 아직 크기를 모르면 1080p로 본다
         assert_eq!(m(None, 30), 3_000_000);
