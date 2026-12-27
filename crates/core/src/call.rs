@@ -1364,7 +1364,11 @@ impl Engine {
         );
     }
 
-    /// 협상이 끝난 연결의 모든 송수신 트랙에 프레임 암호화를 붙인다 (한 번만).
+    /// 연결의 모든 송수신 트랙에 프레임 암호화를 붙인다 (한 번만).
+    ///
+    /// 제안이나 응답을 내보내기 전에 부른다. 상대가 그것을 받아야 연결이 이어지므로, 첫 프레임이 오갈 때는
+    /// 늘 붙어 있다. 응답을 넣은 뒤에 붙이면 그 사이 연결이 먼저 이어질 수 있다. 그러면 상대의 암호화된
+    /// 첫 화면이 디코더로 바로 들어가 화면이 깨지고 3초쯤 멈춘다 (#156).
     fn attach_cryptors(&mut self, peer: &PublicKey) {
         let Some(s) = self.sessions.get(peer) else {
             return;
@@ -1562,7 +1566,6 @@ impl Engine {
                     .map_err(|e| anyhow!("원격 SDP 설정 실패: {e:?}"))?;
                 self.set_remote_session(&from, &session);
                 self.apply_video_params(&from);
-                self.attach_cryptors(&from);
                 self.flush_pending(&from).await;
             }
             SignalBody::Candidate {
@@ -1988,6 +1991,7 @@ impl Engine {
         pc.set_local_description(offer.clone())
             .await
             .map_err(|e| anyhow!("내 SDP 설정 실패: {e:?}"))?;
+        self.attach_cryptors(&peer);
         self.signaling
             .send(
                 peer,
@@ -2294,7 +2298,8 @@ impl Engine {
         }
         if let Some(s) = self.sessions.remove(peer) {
             // 내 키를 받았을 수 있는 사람이 나갔으니 새 키로 바꾼다.
-            if s.connected || !s.sender_cryptors.is_empty() {
+            // 상대의 제안이나 응답을 받기 전이면 이어진 적이 없다.
+            if s.connected || s.remote_session.is_some() {
                 self.rekey = true;
             }
             self.keys.forget(&peer.to_string());
