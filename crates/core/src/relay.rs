@@ -145,6 +145,17 @@ impl UplinkMeter {
         Some((bps, basis))
     }
 
+    /// 짧게 재 본 값(상대가 받은 속도)을 넣는다. 지금 값보다 믿을 만하거나 크면 바꾼다.
+    pub fn probed(&mut self, now: Instant, bps: f64) {
+        let replace = match self.decayed(now) {
+            None => true,
+            Some((cur, basis)) => basis < UplinkBasis::Measured || bps >= cur,
+        };
+        if replace && bps > 0.0 {
+            self.peak = Some((bps, UplinkBasis::Measured, now));
+        }
+    }
+
     /// 지금 알리는 내 업로드. 잰 것이 없으면 `None`.
     pub fn current(&self, now: Instant) -> Option<Uplink> {
         if let Some(bps) = self.fixed {
@@ -174,7 +185,7 @@ pub fn worth_announcing(old: Option<&Uplink>, new: &Uplink) -> bool {
 }
 
 /// 시청자 한 명에게 한 줄을 보내는 데 필요한 양을 이만큼 넉넉히 본다.
-const HEADROOM: f64 = 1.25;
+pub(crate) const HEADROOM: f64 = 1.25;
 
 /// 화면을 누가 누구에게 보낼지.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -679,6 +690,31 @@ mod tests {
             m.current(t0 + Duration::from_secs(150)).unwrap().basis,
             Rough
         );
+    }
+
+    #[test]
+    fn probe_turns_rough_into_measured() {
+        let t0 = Instant::now();
+        let mut m = UplinkMeter::new(None);
+        m.update(
+            t0,
+            &[LinkSample {
+                available_bps: 5_000_000.0,
+                sent_bps: 40_000.0,
+                relayed: false,
+                video_limited: false,
+            }],
+        );
+        assert_eq!(m.current(t0).unwrap().basis, Rough);
+        // 잰 값이 대략 값보다 작아도 믿는다
+        m.probed(t0, 3_000_000.0);
+        let u = m.current(t0).unwrap();
+        assert_eq!((u.bps, u.basis), (3_000_000, Measured));
+        // 더 작은 값은 무시, 더 큰 값은 받는다
+        m.probed(t0, 1_000_000.0);
+        assert_eq!(m.current(t0).unwrap().bps, 3_000_000);
+        m.probed(t0, 30_000_000.0);
+        assert_eq!(m.current(t0).unwrap().bps, 30_000_000);
     }
 
     #[test]

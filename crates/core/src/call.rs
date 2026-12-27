@@ -52,6 +52,7 @@ use crate::quality::{
     EncoderInfo, ShareSettings, StatsHistory,
 };
 mod forward;
+mod probe;
 
 use crate::relay::{Planner, RelayPlan, Uplink, UplinkMeter, Viewer};
 use crate::share::{ControlMessage, LocalShare, CONTROL_CHANNEL_ID, CONTROL_LABEL};
@@ -594,6 +595,9 @@ pub async fn start_call(
         forward: None,
         forward_sink: Arc::new(forward::ForwardSink::default()),
         last_keyframe: None,
+        probing: None,
+        probed: HashSet::new(),
+        last_probe: None,
         limited_since: None,
         capacity_forward: false,
         retired: Vec::new(),
@@ -630,6 +634,8 @@ impl EngineAudio {
 
 /// libwebrtc 콜백에서 엔진으로 넘어오는 일. 콜백은 다른 스레드에서 불리므로 채널로 넘긴다.
 enum PcEvent {
+    /// 업로드 재기 채널로 받은 조각 (바이트 수)
+    ProbeData(usize),
     /// 포워딩: 공유하는 사람의 첫 키프레임을 꺼냄 (이 코덱으로)
     ForwardStarted(libwebrtc::video_frame::EncodedVideoCodec),
     /// 포워딩: 내가 넘기는 시청자 중 누군가 키프레임을 원함
@@ -667,6 +673,10 @@ struct Session {
     data_channel: Option<DataChannel>,
     /// 화면 공유 켜고 끄기를 알리는 데이터 채널
     control_channel: Option<DataChannel>,
+    /// 업로드 재기 채널
+    probe_channel: Option<DataChannel>,
+    /// 이 친구가 보내는 재기를 받는 중
+    probe_rx: Option<probe::ProbeRx>,
     /// 내 소리 트랙 (음소거할 때 끈다)
     local_track: Option<RtcAudioTrack>,
     /// 내 화면 공유 영상을 보내는 곳 (화질 설정에 쓴다)
@@ -763,6 +773,12 @@ struct Engine {
     forward_sink: Arc<forward::ForwardSink>,
     /// 포워더의 부탁으로 마지막에 키프레임을 만든 시각
     last_keyframe: Option<Instant>,
+    /// 업로드를 재 달라고 부탁한 후보와 시각 (한 번에 한 명)
+    probing: Option<(PublicKey, Instant)>,
+    /// 이번 공유에서 이미 재 본 후보
+    probed: HashSet<PublicKey>,
+    /// 내가 마지막으로 업로드를 재 준 상대와 시각
+    last_probe: Option<(PublicKey, Instant)>,
     /// 화면을 보내는 연결이 대역폭 때문에 화질을 낮추기 시작한 시각
     limited_since: Option<Instant>,
     /// 업로드가 모자라서 포워딩 중 (이번 공유 동안 이어 간다)
@@ -1509,6 +1525,8 @@ impl Engine {
             self.share_started = None;
             self.planner.reset();
             self.resume_all_direct();
+            self.probed.clear();
+            self.probing = None;
             self.capacity_forward = false;
             self.limited_since = None;
         }
@@ -1611,6 +1629,8 @@ impl Engine {
                 remote_session: None,
                 data_channel: None,
                 control_channel: None,
+                probe_channel: None,
+                probe_rx: None,
                 local_track: None,
                 video_sender: None,
                 remote_video_sent: false,
@@ -1701,6 +1721,7 @@ impl Engine {
             )
             .map_err(|e| anyhow!("제어 채널 만들기 실패: {e:?}"))?;
         self.attach_control_channel(peer, control);
+        self.open_probe_channel(peer, pc);
         Ok(())
     }
 
@@ -1733,6 +1754,7 @@ impl Engine {
         let remote_video_sent = s.remote_video_sent;
         let was_connected = s.connected;
         match ev {
+            PcEvent::ProbeData(len) => self.on_probe_data(peer, len),
             PcEvent::ForwardStarted(codec) => self.on_forward_started(peer, codec),
             PcEvent::ForwardKeyFrameWanted => {
                 self.send_control(&peer, &ControlMessage::KeyFrame);
@@ -1855,6 +1877,9 @@ impl Engine {
                     short,
                 }) => self.on_remote_plan(peer, epoch, forwarder, via, short),
                 Some(ControlMessage::KeyFrame) => self.on_keyframe_request(peer),
+                Some(ControlMessage::ProbeRequest) => self.on_probe_request(peer),
+                Some(ControlMessage::ProbeStart { bytes }) => self.on_probe_start(peer, bytes),
+                Some(ControlMessage::ProbeResult { bps }) => self.on_probe_result(peer, bps),
                 Some(ControlMessage::Forwarding { epoch, refused }) => {
                     self.on_forwarding_ack(peer, epoch, refused)
                 }
@@ -1961,6 +1986,12 @@ impl Engine {
             if let Some(dc) = &s.control_channel {
                 dc.close();
             }
+            if let Some(dc) = &s.probe_channel {
+                dc.close();
+            }
+            if self.probing.is_some_and(|(p, _)| p == *peer) {
+                self.probing = None;
+            }
             s.pc.close();
             // 포워더가 나갔으면 바로 다음 사람에게 넘긴다.
             self.replan();
@@ -2057,6 +2088,7 @@ impl Engine {
             } else {
                 u64::MAX
             };
+        self.maybe_probe(me_bps, need, &viewers);
         let previous = self
             .planner
             .current()

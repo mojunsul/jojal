@@ -311,3 +311,118 @@ async fn uplink_is_measured_while_sharing() {
         member.handle.hang_up().await;
     }
 }
+
+/// 공유하는 사람의 업로드가 모자란데 후보들의 업로드가 "대략" 값뿐이면, 한 명씩 짧게 재서
+/// "잰 값"으로 바꾼다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rough_candidates_are_probed() {
+    let url = start_server().await;
+    let names = ["솔", "민", "하"];
+    let ids: Vec<Arc<Identity>> = names
+        .iter()
+        .map(|_| Arc::new(Identity::generate().unwrap()))
+        .collect();
+    let mut m: Vec<Member> = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let mut friends = Friends::default();
+        for (j, other) in names.iter().enumerate() {
+            if i != j {
+                friends.add(other, ids[j].public_key()).unwrap();
+            }
+        }
+        let config = CallConfig {
+            server_url: url.clone(),
+            room: "probe-room".into(),
+            ice_servers: vec![],
+            audio: AudioMode::Synthetic,
+            share: jojal_core::quality::ShareSettings {
+                max_bitrate_bps: 3 * MBPS,
+                // 솔만 업로드를 정한다 (한 명에게만 보낼 수 있음). 민·하는 통화 중에 잰다.
+                upload_bps: (i == 0).then_some(4 * MBPS),
+                codec: jojal_core::quality::ShareCodec::Vp8,
+                ..Default::default()
+            },
+            hide_ip: false,
+        };
+        let (handle, events) = start_call(ids[i].clone(), friends, config)
+            .await
+            .expect("통화 시작");
+        m.push(Member {
+            name,
+            handle,
+            events,
+            connected: HashSet::new(),
+            log: vec![],
+        });
+    }
+    for member in m.iter_mut() {
+        member.wait_connected(2).await;
+    }
+    // 민·하의 업로드가 (대략 값이라도) 솔에게 알려질 때까지
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while m[0]
+        .handle
+        .uplinks()
+        .await
+        .unwrap()
+        .iter()
+        .any(|p| p.uplink.is_none())
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "업로드를 다 받지 못함"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    m[0].handle
+        .start_share(CaptureConfig {
+            target: CaptureTarget::TestPattern {
+                width: 640,
+                height: 360,
+            },
+            fps: 15,
+            max_size: (1920, 1080),
+            include_cursor: false,
+        })
+        .unwrap();
+    // 30초 안에 민·하 모두 "잰 값"이 된다 (한 명씩 2MB).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let ups = m[0].handle.uplinks().await.unwrap();
+        let measured: Vec<_> = ups
+            .iter()
+            .filter(|p| !p.me)
+            .filter_map(|p| {
+                p.uplink
+                    .filter(|u| u.basis == UplinkBasis::Measured)
+                    .map(|u| (p.name.clone(), u.bps))
+            })
+            .collect();
+        if measured.len() == 2 {
+            eprintln!("잰 업로드: {measured:?}");
+            assert!(measured.iter().all(|(_, bps)| *bps > MBPS), "{measured:?}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "후보 업로드를 재지 못함: {ups:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // 후보도 자기 업로드를 "잰 값"으로 안다.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while m[1].handle.uplinks().await.unwrap()[0]
+        .uplink
+        .map(|u| u.basis)
+        != Some(UplinkBasis::Measured)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "민이 잰 값을 받지 못함"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    for member in m {
+        member.handle.hang_up().await;
+    }
+}
