@@ -1,14 +1,17 @@
 //! 화면 공유 관련 명령: 찍을 수 있는 화면·창 목록, 캡처 시험.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use jojal_core::call::RemoteVideo;
 use jojal_core::capture::{
     has_system_picker, list_sources, CaptureConfig, CaptureEvent, CaptureTarget, ScreenCapture,
     SourceKind, DEFAULT_FPS,
 };
+use jojal_core::quality::{encoder_info, ShareCodec, ShareQuality, ShareSettings};
 use jojal_core::video::{rgba_len, write_rgba, I420Buffer, VideoBuffer};
 
 use crate::probe::ProcessProbe;
@@ -76,6 +79,78 @@ impl ShareArgs {
             include_cursor: !self.no_cursor,
         }
     }
+}
+
+/// 화면 공유 화질 옵션 (`call`에서 쓴다).
+#[derive(clap::Args, Debug, Clone)]
+pub struct QualityArgs {
+    /// 먼저 쓸 코덱. auto는 H.264 우선 (Mac은 하드웨어 인코더). 실제 코덱은 두 기기가 협상해서 정한다
+    #[arg(long = "share-codec", value_enum, default_value_t = CodecArg::Auto)]
+    pub codec: CodecArg,
+
+    /// 업로드가 모자랄 때: balanced(골고루), sharp(해상도 유지, 글자 선명), smooth(프레임 유지)
+    #[arg(long = "share-quality", value_enum, default_value_t = QualityArg::Balanced)]
+    pub quality: QualityArg,
+
+    /// 화면 공유 최대 비트레이트 (kbps)
+    #[arg(long = "share-max-kbps", default_value_t = 3000,
+          value_parser = clap::value_parser!(u64).range(100..=50_000))]
+    pub max_kbps: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CodecArg {
+    Auto,
+    H264,
+    Vp8,
+    Vp9,
+    Av1,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum QualityArg {
+    Balanced,
+    Sharp,
+    Smooth,
+}
+
+impl QualityArgs {
+    pub fn to_settings(&self) -> ShareSettings {
+        ShareSettings {
+            codec: match self.codec {
+                CodecArg::Auto => ShareCodec::Auto,
+                CodecArg::H264 => ShareCodec::H264,
+                CodecArg::Vp8 => ShareCodec::Vp8,
+                CodecArg::Vp9 => ShareCodec::Vp9,
+                CodecArg::Av1 => ShareCodec::Av1,
+            },
+            quality: match self.quality {
+                QualityArg::Balanced => ShareQuality::Balanced,
+                QualityArg::Sharp => ShareQuality::Sharp,
+                QualityArg::Smooth => ShareQuality::Smooth,
+            },
+            max_bitrate_bps: self.max_kbps * 1000,
+            ..ShareSettings::default()
+        }
+    }
+}
+
+/// `jojal codecs`: 이 컴퓨터의 영상 인코더.
+pub fn codecs() -> Result<()> {
+    let info = encoder_info();
+    let list = |v: &[String]| {
+        if v.is_empty() {
+            "(없음)".to_owned()
+        } else {
+            v.join(", ")
+        }
+    };
+    println!("하드웨어 인코더: {}", list(&info.hardware));
+    println!("소프트웨어 인코더: {}", list(&info.software));
+    println!("libwebrtc 인코더 종류: {}", info.backends.join(", "));
+    let first = if info.has("H264") { "H.264" } else { "VP8" };
+    println!("화면 공유 기본 코덱(auto): {first} 먼저");
+    Ok(())
 }
 
 pub fn parse_size(s: &str) -> Result<(u32, u32), String> {
@@ -246,6 +321,56 @@ fn save_bmp(frame: &I420Buffer, path: &Path) -> Result<()> {
         out.resize(start + row, 0);
     }
     std::fs::write(path, out).with_context(|| format!("{} 저장 실패", path.display()))
+}
+
+/// 받은 화면 프레임 수와 크기 (터미널에 몇 초마다 보여준다).
+#[derive(Default)]
+pub struct ReceiveCounter {
+    frames: AtomicU64,
+    /// 너비 << 32 | 높이
+    size: AtomicU64,
+    last_report: Mutex<Option<(Instant, u64)>>,
+}
+
+impl ReceiveCounter {
+    fn on_frame(&self, width: u32, height: u32) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        self.size
+            .store(((width as u64) << 32) | height as u64, Ordering::Relaxed);
+    }
+
+    pub fn has_frames(&self) -> bool {
+        self.frames.load(Ordering::Relaxed) > 0
+    }
+
+    /// 지난번 보고 뒤로 받은 fps와 크기. 아직 한 장도 안 왔으면 `None`.
+    pub fn report(&self) -> Option<String> {
+        let frames = self.frames.load(Ordering::Relaxed);
+        if frames == 0 {
+            return None;
+        }
+        let now = Instant::now();
+        let mut last = self.last_report.lock().unwrap_or_else(|e| e.into_inner());
+        let fps = match *last {
+            Some((t, n)) => (frames - n) as f64 / now.duration_since(t).as_secs_f64(),
+            None => f64::NAN,
+        };
+        *last = Some((now, frames));
+        let size = self.size.load(Ordering::Relaxed);
+        Some(format!(
+            "{}x{} {:.1}fps (모두 {frames}장)",
+            size >> 32,
+            size & 0xffff_ffff,
+            fps
+        ))
+    }
+}
+
+/// 상대 화면 프레임을 받아 세기만 한다 (터미널이라 그리지는 않음).
+pub async fn count_frames(mut video: RemoteVideo, counter: Arc<ReceiveCounter>) {
+    while let Some(frame) = video.next_frame().await {
+        counter.on_frame(frame.buffer.width(), frame.buffer.height());
+    }
 }
 
 #[cfg(test)]
