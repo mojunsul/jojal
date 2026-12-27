@@ -1,12 +1,16 @@
 //! Jojal 시그널링 서버.
 //!
-//! 하는 일은 두 가지뿐이다.
+//! 하는 일은 세 가지뿐이다.
 //! 1. 같은 방에 누가 있는지 알려준다.
 //! 2. 피어끼리 주고받는 서명된 봉투(SDP, ICE 후보)를 받는 사람에게 그대로 전달한다.
+//! 3. 로비: 켜져 있는 앱들이 붙어 있는 곳. 닉네임#태그로 사람을 찾아 주고, 친구 요청과 전화가 든
+//!    서명된 봉투를 전달한다. 접속 목록은 메모리에만 있고, 닉네임 장부를 저장하지 않는다
+//!    (태그가 공개키에서 계산되므로 저장할 것이 없다).
 //!
 //! 통화 음성은 서버를 거치지 않는다. 봉투는 보낸 사람이 서명했기 때문에 서버가 내용을 바꾸면
 //! 받는 쪽에서 바로 알아챈다. 그래서 서버가 해킹당해도 통화를 가로챌 수는 없고,
-//! 서버가 아는 것은 "어느 공개키가 어느 방에 언제 들어왔는지"뿐이다.
+//! 서버가 아는 것은 "어느 공개키가 어느 방에 언제 들어왔는지"와 "누가 누구에게 언제 요청이나
+//! 전화를 보냈는지"뿐이다.
 //!
 //! 집 서버 PC에서 가볍게 돌리도록 접속 수, 메시지 크기, 메시지 속도에 상한을 둔다.
 
@@ -20,12 +24,18 @@ use std::time::{Duration, Instant};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
+use jojal_protocol::discovery::{Answer, QUERY};
+use jojal_protocol::handle::{clean_nickname, same_nickname};
 use jojal_protocol::identity::random_bytes;
-use jojal_protocol::wire::{join_signing_bytes, ClientMessage, ErrorCode, ServerMessage};
-use jojal_protocol::{
-    is_valid_room_name, PublicKey, Revocation, MAX_MESSAGE_BYTES, MAX_ROOM_PEERS, PROTOCOL_VERSION,
+use jojal_protocol::lobby::MAX_LOBBY_BYTES;
+use jojal_protocol::wire::{
+    join_signing_bytes, online_signing_bytes, ClientMessage, ErrorCode, ServerMessage,
 };
-use tokio::net::{TcpListener, TcpStream};
+use jojal_protocol::{
+    is_valid_room_name, PublicKey, Revocation, Tag, MAX_MESSAGE_BYTES, MAX_ROOM_PEERS,
+    PROTOCOL_VERSION,
+};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
@@ -48,6 +58,24 @@ pub struct ServerConfig {
     pub message_burst: f64,
     /// 폐기된 키 목록 파일 (폐기 증명서 한 줄에 하나). 있으면 시작할 때 읽고, 새 폐기를 덧붙인다.
     pub revoked_file: Option<PathBuf>,
+    /// 이 서버를 가리키는 임의 값. 앱이 여러 주소로 같은 서버에 두 번 붙지 않게 한다.
+    pub server_id: String,
+}
+
+/// 로비에서 한 키가 동시에 붙을 수 있는 접속 수.
+/// 네트워크가 끊겼다 다시 붙으면 옛 접속이 잠깐 남으므로 하나보다 넉넉히 둔다.
+const MAX_CONNS_PER_KEY: usize = 4;
+/// 찾기 결과로 돌려줄 최대 키 수.
+const MAX_FOUND: usize = 8;
+/// 찾기 속도 제한 (초당, 몰아서). 태그를 훑어 사람을 찾아내지 못하게 한다.
+const FIND_RATE: f64 = 0.5;
+const FIND_BURST: f64 = 10.0;
+
+fn random_id() -> String {
+    // 난수를 못 얻는 일은 사실상 없지만, 그때도 서버는 떠야 하므로 빈 값으로 둔다.
+    random_bytes::<16>()
+        .map(|b| URL_SAFE_NO_PAD.encode(b))
+        .unwrap_or_default()
 }
 
 impl Default for ServerConfig {
@@ -60,6 +88,7 @@ impl Default for ServerConfig {
             messages_per_second: 20.0,
             message_burst: 100.0,
             revoked_file: None,
+            server_id: random_id(),
         }
     }
 }
@@ -72,8 +101,17 @@ struct Member {
     tx: mpsc::Sender<ServerMessage>,
 }
 
+/// 로비에 붙어 있는 사람.
+struct Online {
+    nickname: String,
+    tag: Tag,
+    /// (접속 번호, 보낼 통로). 보통 하나.
+    conns: Vec<(u64, mpsc::Sender<ServerMessage>)>,
+}
+
 #[derive(Default)]
 struct State {
+    lobby: HashMap<PublicKey, Online>,
     rooms: HashMap<String, HashMap<PublicKey, Member>>,
     /// 다음 입장 순번
     next_join: u64,
@@ -123,6 +161,35 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> std::io::Resu
                 log::debug!("{addr}: 연결 종료 ({e})");
             }
         });
+    }
+}
+
+/// 같은 네트워크에서 서버를 찾는 질문에 답한다 (UDP). 오류가 나지 않는 한 끝나지 않는다.
+///
+/// 집 안 주소에서 온 질문에만 답한다. 인터넷에 열린 서버가 스캔에 걸리거나 남을 공격하는 데
+/// 쓰이지 않게 하려는 것이다.
+pub async fn answer_discovery(socket: UdpSocket, port: u16, server_id: String) {
+    let answer = Answer::new(port, server_id).to_bytes();
+    let mut buf = [0u8; 256];
+    loop {
+        match socket.recv_from(&mut buf).await {
+            Ok((n, from)) if &buf[..n] == QUERY.as_slice() && is_local_network(&from) => {
+                let _ = socket.send_to(&answer, from).await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                // Windows는 앞서 보낸 답이 닿지 않으면 다음 받기에서 오류를 낸다. 계속 받으면 된다.
+                log::debug!("찾기 질문 받기 오류: {e}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
+fn is_local_network(addr: &SocketAddr) -> bool {
+    match addr.ip() {
+        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        std::net::IpAddr::V6(ip) => ip.is_loopback(),
     }
 }
 
@@ -232,6 +299,9 @@ async fn handle_connection(
         let _ = ws.close(None).await;
         return Ok(());
     }
+    if let Ok(msg @ ClientMessage::Online { .. }) = serde_json::from_str::<ClientMessage>(&first) {
+        return run_online(&shared, &mut ws, msg, &nonce, addr).await;
+    }
     let (room, peer) = match check_join(&first, &nonce) {
         Ok(v) => v,
         Err((code, message)) => {
@@ -263,7 +333,7 @@ async fn handle_connection(
     };
     let result = async {
         send(&mut ws, &welcome).await.map_err(|e| e.to_string())?;
-        run_member(&shared, &mut ws, &mut rx, &room, peer).await
+        run_member(&shared, &mut ws, &mut rx, Place::Room(&room), peer).await
     }
     .await;
 
@@ -271,6 +341,102 @@ async fn handle_connection(
     unregister(&shared, &room, peer, conn_id);
     log::info!("{addr}: {} 가 방 '{room}'에서 나감", peer.short());
     result
+}
+
+/// 로비 접속 하나를 끝날 때까지 돌린다.
+async fn run_online(
+    shared: &Shared,
+    ws: &mut WebSocketStream<TcpStream>,
+    msg: ClientMessage,
+    nonce: &str,
+    addr: SocketAddr,
+) -> Result<(), String> {
+    let conn_id = shared.next_conn_id.fetch_add(1, Ordering::SeqCst);
+    let (tx, mut rx) = mpsc::channel::<ServerMessage>(256);
+    let peer = match check_online(msg, nonce)
+        .and_then(|(peer, nickname)| register_online(shared, peer, nickname, conn_id, tx))
+    {
+        Ok(peer) => peer,
+        Err((code, message)) => {
+            let _ = send(ws, &error(code, message.clone())).await;
+            let _ = ws.close(None).await;
+            return Err(message);
+        }
+    };
+    log::info!("{addr}: {} 가 로비에 들어옴", peer.short());
+    let hello = ServerMessage::Online {
+        server: shared.config.server_id.clone(),
+    };
+    let result = async {
+        send(ws, &hello).await.map_err(|e| e.to_string())?;
+        run_member(shared, ws, &mut rx, Place::Lobby, peer).await
+    }
+    .await;
+    unregister_online(shared, peer, conn_id);
+    log::info!("{addr}: {} 가 로비에서 나감", peer.short());
+    result
+}
+
+fn check_online(
+    msg: ClientMessage,
+    nonce: &str,
+) -> Result<(PublicKey, String), (ErrorCode, String)> {
+    let ClientMessage::Online {
+        protocol,
+        peer,
+        nickname,
+        signature,
+    } = msg
+    else {
+        return Err((ErrorCode::BadRequest, "로비 접속 메시지가 아님".into()));
+    };
+    if protocol != PROTOCOL_VERSION {
+        return Err((
+            ErrorCode::ProtocolMismatch,
+            format!("서버는 프로토콜 {PROTOCOL_VERSION}, 클라이언트는 {protocol}"),
+        ));
+    }
+    peer.verify(&online_signing_bytes(nonce, &nickname, &peer), &signature)
+        .map_err(|_| (ErrorCode::BadSignature, "로비 접속 서명이 맞지 않음".into()))?;
+    let nickname = clean_nickname(&nickname).map_err(|e| (ErrorCode::BadRequest, e.to_string()))?;
+    Ok((peer, nickname))
+}
+
+fn register_online(
+    shared: &Shared,
+    peer: PublicKey,
+    nickname: String,
+    conn_id: u64,
+    tx: mpsc::Sender<ServerMessage>,
+) -> Result<PublicKey, (ErrorCode, String)> {
+    // 태그는 클라이언트가 말하는 대로 믿지 않고 키에서 계산한다 (잠금 밖에서).
+    let tag = Tag::of(&peer);
+    let mut state = shared.state.lock().expect("상태 잠금");
+    if state.revoked.contains(&peer) {
+        return Err((ErrorCode::Revoked, "폐기된 키라 들어올 수 없음".into()));
+    }
+    let entry = state.lobby.entry(peer).or_insert_with(|| Online {
+        nickname: String::new(),
+        tag,
+        conns: Vec::new(),
+    });
+    entry.nickname = nickname;
+    if entry.conns.len() >= MAX_CONNS_PER_KEY {
+        // 가장 오래된 접속을 놓아준다 (통로가 닫히면 그 접속이 끝난다).
+        entry.conns.remove(0);
+    }
+    entry.conns.push((conn_id, tx));
+    Ok(peer)
+}
+
+fn unregister_online(shared: &Shared, peer: PublicKey, conn_id: u64) {
+    let mut state = shared.state.lock().expect("상태 잠금");
+    if let Some(entry) = state.lobby.get_mut(&peer) {
+        entry.conns.retain(|(id, _)| *id != conn_id);
+        if entry.conns.is_empty() {
+            state.lobby.remove(&peer);
+        }
+    }
 }
 
 fn check_join(text: &str, nonce: &str) -> Result<(String, PublicKey), (ErrorCode, String)> {
@@ -377,6 +543,14 @@ fn revoke(shared: &Shared, revocation: &Revocation) -> Result<(), String> {
     for name in empty {
         state.rooms.remove(&name);
     }
+    if let Some(entry) = state.lobby.remove(&key) {
+        for (_, tx) in entry.conns {
+            let _ = tx.try_send(ServerMessage::Error {
+                code: ErrorCode::Revoked,
+                message: "이 키가 폐기되어 로비에서 내보냄".into(),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -459,17 +633,25 @@ impl RateLimit {
     }
 }
 
+/// 접속이 들어가 있는 곳.
+#[derive(Clone, Copy)]
+enum Place<'a> {
+    Room(&'a str),
+    Lobby,
+}
+
 async fn run_member(
     shared: &Shared,
     ws: &mut WebSocketStream<TcpStream>,
     rx: &mut mpsc::Receiver<ServerMessage>,
-    room: &str,
+    place: Place<'_>,
     me: PublicKey,
 ) -> Result<(), String> {
     let cfg = &shared.config;
     let mut ping = tokio::time::interval(cfg.ping_interval);
     ping.tick().await;
     let mut limit = RateLimit::new(cfg.messages_per_second, cfg.message_burst);
+    let mut find_limit = RateLimit::new(FIND_RATE, FIND_BURST);
     let mut strikes = 0u32;
     let mut last_seen = Instant::now();
 
@@ -510,7 +692,7 @@ async fn run_member(
                         .map_err(|e| e.to_string())?;
                     continue;
                 }
-                let reply = handle_client_message(shared, room, me, text.as_str());
+                let reply = handle_client_message(shared, place, me, text.as_str(), &mut find_limit);
                 if let Some(reply) = reply {
                     send(ws, &reply).await.map_err(|e| e.to_string())?;
                 }
@@ -521,9 +703,10 @@ async fn run_member(
 
 fn handle_client_message(
     shared: &Shared,
-    room: &str,
+    place: Place<'_>,
     me: PublicKey,
     text: &str,
+    find_limit: &mut RateLimit,
 ) -> Option<ServerMessage> {
     let msg: ClientMessage = match serde_json::from_str(text) {
         Ok(m) => m,
@@ -535,14 +718,54 @@ fn handle_client_message(
         }
     };
     match msg {
-        ClientMessage::Join { .. } => Some(error(ErrorCode::BadRequest, "이미 입장함")),
+        ClientMessage::Join { .. } | ClientMessage::Online { .. } => {
+            Some(error(ErrorCode::BadRequest, "이미 입장함"))
+        }
+        ClientMessage::Find { nickname, tag } => {
+            if !matches!(place, Place::Lobby) {
+                return Some(error(ErrorCode::BadRequest, "로비에서만 찾을 수 있음"));
+            }
+            if !find_limit.allow() {
+                return Some(error(ErrorCode::RateLimited, "찾기를 너무 자주 함"));
+            }
+            let state = shared.state.lock().expect("상태 잠금");
+            let keys = state
+                .lobby
+                .iter()
+                .filter(|(_, o)| o.tag == tag && same_nickname(&o.nickname, &nickname))
+                .map(|(k, _)| *k)
+                .take(MAX_FOUND)
+                .collect();
+            Some(ServerMessage::Found {
+                nickname,
+                tag,
+                keys,
+            })
+        }
         ClientMessage::Revoke { revocation } => match revoke(shared, &revocation) {
             Ok(()) => Some(ServerMessage::Revoked {
                 key: revocation.key,
             }),
             Err(message) => Some(error(ErrorCode::BadSignature, message)),
         },
+        ClientMessage::Relay { to, envelope } if matches!(place, Place::Lobby) => {
+            if envelope.payload.len() > MAX_LOBBY_BYTES {
+                return Some(error(ErrorCode::BadRequest, "로비 메시지가 너무 김"));
+            }
+            // 받는 사람이 없어도 알리지 않는다 (켜져 있는지는 친구끼리만 서로 알린다).
+            let state = shared.state.lock().expect("상태 잠금");
+            for (_, tx) in state.lobby.get(&to).iter().flat_map(|o| &o.conns) {
+                let _ = tx.try_send(ServerMessage::Relay {
+                    from: me,
+                    envelope: envelope.clone(),
+                });
+            }
+            None
+        }
         ClientMessage::Relay { to, envelope } => {
+            let Place::Room(room) = place else {
+                return None;
+            };
             let state = shared.state.lock().expect("상태 잠금");
             let target = state.rooms.get(room).and_then(|m| m.get(&to));
             match target {
