@@ -6,11 +6,15 @@
 //! 3. 서버 → `Welcome` (방에 이미 있는 피어 목록), 다른 피어들에게는 `PeerJoined`
 //! 4. 이후 클라이언트 → `Relay { to, envelope }`, 서버 → `Relay { from, envelope }`
 //! 5. 누가 나가면 남은 피어들에게 `PeerLeft`
+//!
+//! 키 폐기: `Challenge`를 받은 뒤 `Join` 대신 `Revoke`를 보내면, 서버가 증명서를 확인하고
+//! 그 키를 앞으로 들어오지 못하게 한다 (방에 있으면 내보낸다). 서버는 `Revoked`로 답하고 끊는다.
 
 use serde::{Deserialize, Serialize};
 
 use crate::envelope::Envelope;
 use crate::identity::PublicKey;
+use crate::revoke::Revocation;
 
 /// 입장 서명 앞에 붙이는 구분자.
 const JOIN_DOMAIN: &[u8] = b"jojal-join-v1\0";
@@ -28,6 +32,8 @@ pub enum ClientMessage {
     },
     /// 같은 방의 피어 `to`에게 봉투를 전달해 달라고 요청
     Relay { to: PublicKey, envelope: Envelope },
+    /// 잃어버린 기기의 키를 폐기해 달라고 요청 (입장 대신, 아무 키로나 보낼 수 있음)
+    Revoke { revocation: Revocation },
 }
 
 /// 서버가 보내는 메시지.
@@ -44,6 +50,8 @@ pub enum ServerMessage {
     PeerLeft { peer: PublicKey },
     /// 다른 피어가 보낸 봉투
     Relay { from: PublicKey, envelope: Envelope },
+    /// 키 폐기를 받아들임
+    Revoked { key: PublicKey },
     /// 요청을 처리하지 못함
     Error { code: ErrorCode, message: String },
 }
@@ -72,6 +80,8 @@ pub enum ErrorCode {
     ServerFull,
     /// 정해진 시간 안에 입장하지 않음
     Timeout,
+    /// 폐기된 키
+    Revoked,
 }
 
 /// 입장할 때 서명하는 바이트: `JOIN_DOMAIN || nonce || 0 || room || 0 || 공개키`.

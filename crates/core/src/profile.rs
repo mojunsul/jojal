@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use jojal_protocol::{Identity, PublicKey};
+use jojal_protocol::{Identity, PublicKey, Revocation};
 use serde::{Deserialize, Serialize};
 
 const IDENTITY_FILE: &str = "identity.key";
@@ -71,6 +71,18 @@ impl Friends {
                 key,
             });
         }
+    }
+
+    /// 친구가 보낸 키 폐기 증명서를 받아들인다 (서명은 이미 확인한 것이어야 함).
+    /// 그 키를 친구 목록에서 빼고 차단한다. 친구였으면 그 이름을 돌려준다.
+    pub fn apply_revocation(&mut self, revocation: &Revocation) -> Option<String> {
+        let name = self.get(&revocation.key).map(|f| f.name.clone());
+        let label = match &name {
+            Some(n) => format!("{n} (폐기된 기기)"),
+            None => format!("폐기된 키 {}", revocation.key.short()),
+        };
+        self.block_key(&label, revocation.key);
+        name
     }
 
     /// 차단을 푼다. 친구로 되돌리지는 않는다 (다시 추가해야 함). 풀었으면 true.
@@ -229,6 +241,21 @@ mod tests {
         f.add("가", a).unwrap();
         assert!(f.contains(&a));
         assert!(f.block("없는 사람").is_err());
+    }
+
+    #[test]
+    fn revocation_blocks_the_lost_device() {
+        let lost = Identity::generate().unwrap();
+        let mut f = Friends::default();
+        f.add("민수 노트북", lost.public_key()).unwrap();
+        let r = Revocation::create(&lost, 1);
+        assert_eq!(f.apply_revocation(&r).as_deref(), Some("민수 노트북"));
+        assert!(!f.contains(&lost.public_key()));
+        assert!(f.is_blocked(&lost.public_key()));
+        assert_eq!(f.blocked[0].name, "민수 노트북 (폐기된 기기)");
+        // 같은 증명서를 두 번 받아도 한 번만 막는다
+        f.apply_revocation(&r);
+        assert_eq!(f.blocked.len(), 1);
     }
 
     #[test]

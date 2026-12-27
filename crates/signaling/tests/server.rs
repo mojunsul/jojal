@@ -248,3 +248,95 @@ async fn oversized_message_closes_connection() {
         "큰 메시지에 정상 응답하면 안 됨: {next:?}"
     );
 }
+
+async fn start_with(config: ServerConfig) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(listener, config));
+    format!("ws://{addr}")
+}
+
+async fn submit(url: &str, revocation: jojal_protocol::Revocation) -> ServerMessage {
+    let (mut ws, _) = open(url).await;
+    send(&mut ws, &ClientMessage::Revoke { revocation }).await;
+    recv(&mut ws).await
+}
+
+#[tokio::test]
+async fn revoked_key_is_kicked_and_kept_out() {
+    let dir = std::env::temp_dir().join(format!("jojal-revoke-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("revoked.txt");
+    let _ = std::fs::remove_file(&file);
+    let config = ServerConfig {
+        revoked_file: Some(file.clone()),
+        ..ServerConfig::default()
+    };
+    let url = start_with(config.clone()).await;
+    let lost = Identity::generate().unwrap();
+    let friend = Identity::generate().unwrap();
+    let (mut w_lost, _) = join(&url, &lost, "방").await;
+    let (mut w_friend, _) = join(&url, &friend, "방").await;
+    assert!(matches!(
+        recv(&mut w_lost).await,
+        ServerMessage::PeerJoined { .. }
+    ));
+
+    // 남이 만든 가짜 증명서는 거절
+    let attacker = Identity::generate().unwrap();
+    let mut forged = jojal_protocol::Revocation::create(&attacker, 1);
+    forged.key = lost.public_key();
+    assert!(matches!(
+        submit(&url, forged).await,
+        ServerMessage::Error {
+            code: ErrorCode::BadSignature,
+            ..
+        }
+    ));
+
+    // 진짜 증명서: 받아들이고, 방에 있던 그 키를 내보내고, 친구에게 나갔다고 알린다
+    let real = jojal_protocol::Revocation::create(&lost, 2);
+    assert_eq!(
+        submit(&url, real).await,
+        ServerMessage::Revoked {
+            key: lost.public_key()
+        }
+    );
+    assert!(matches!(
+        recv(&mut w_lost).await,
+        ServerMessage::Error {
+            code: ErrorCode::Revoked,
+            ..
+        }
+    ));
+    assert_eq!(
+        recv(&mut w_friend).await,
+        ServerMessage::PeerLeft {
+            peer: lost.public_key()
+        }
+    );
+
+    // 다시 들어오려 해도 막힌다
+    let (_, reply) = join(&url, &lost, "다른방").await;
+    assert!(matches!(
+        reply,
+        ServerMessage::Error {
+            code: ErrorCode::Revoked,
+            ..
+        }
+    ));
+
+    // 서버를 다시 켜도 파일에서 읽어 계속 막는다
+    let url2 = start_with(config).await;
+    let (_, reply) = join(&url2, &lost, "방").await;
+    assert!(matches!(
+        reply,
+        ServerMessage::Error {
+            code: ErrorCode::Revoked,
+            ..
+        }
+    ));
+    let (_, ok) = join(&url2, &friend, "방").await;
+    assert!(matches!(ok, ServerMessage::Welcome { .. }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
