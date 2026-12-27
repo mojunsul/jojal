@@ -71,11 +71,16 @@ const MAX_LAN_CONNS: usize = 8;
 /// 서버가 이만큼 아무 말이 없으면 끊긴 것으로 본다 (서버는 20초마다 ping을 보낸다).
 const SERVER_SILENCE: Duration = Duration::from_secs(50);
 
+/// 앱이 접속하는 시그널링 서버. 앱 화면이나 실행 옵션으로는 바꿀 수 없다.
+pub const SERVER: &str = "wss://jojal.mojunsul.com";
+
 /// 로비를 시작할 때 정하는 것.
 #[derive(Debug, Clone)]
 pub struct LobbyOptions {
     /// 닉네임을 아직 정하지 않았을 때 임시로 쓸 이름
     pub default_nickname: String,
+    /// 접속할 서버. 앱은 [`SERVER`], 시험은 이 컴퓨터에 켠 서버를 쓴다.
+    pub server: String,
     /// 이 앱이 서버가 될 때 들을 주소
     pub listen: SocketAddr,
     /// 같은 집에서 서버를 찾을 때 쓰는 UDP 포트
@@ -86,6 +91,7 @@ impl Default for LobbyOptions {
     fn default() -> Self {
         Self {
             default_nickname: String::new(),
+            server: SERVER.into(),
             listen: SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_PORT)),
             discovery_port: DEFAULT_PORT,
         }

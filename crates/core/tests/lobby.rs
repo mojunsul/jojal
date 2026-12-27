@@ -64,6 +64,7 @@ impl App {
             profile.clone(),
             LobbyOptions {
                 default_nickname: "이름없음".into(),
+                server: String::new(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 discovery_port: port,
             },
@@ -668,4 +669,39 @@ async fn old_requests_are_explained_once() {
         assert_eq!(notice.contains("민수"), told, "{notice:?}");
         lobby.shutdown().await;
     }
+}
+
+/// 옛 앱에서 정해 둔 서버 주소와 "같은 집에서 찾기"가 남아 있어도 정해진 서버에만 붙는다.
+#[tokio::test(flavor = "multi_thread")]
+async fn server_settings_saved_by_old_apps_are_ignored() {
+    let (_s, url) = server().await;
+    let old = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let saved = format!(
+        r#"{{"nickname":"가","servers":["ws://{}"],"lan":true}}"#,
+        old.local_addr().unwrap()
+    );
+    std::fs::write(dir.path().join("social.json"), saved).unwrap();
+    let profile = Profile::at(dir.path());
+    let (id, _) = profile.load_or_create_identity().unwrap();
+    let options = LobbyOptions {
+        default_nickname: String::new(),
+        server: url.clone(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+        discovery_port: free_udp_port(),
+    };
+    let (_lobby, mut events) = start_lobby(Arc::new(id), profile, options).unwrap();
+    let joined = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(LobbyEvent::State(s)) = events.recv().await {
+                if s.connected.contains(&url) {
+                    return s;
+                }
+            }
+        }
+    });
+    let state = joined.await.expect("정해진 서버에 붙어야 함");
+    assert_eq!(state.me.nickname, "가", "닉네임은 그대로");
+    let knock = timeout(Duration::from_secs(2), old.accept()).await;
+    assert!(knock.is_err(), "옛 주소로 접속함");
 }

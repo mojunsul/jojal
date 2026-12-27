@@ -435,6 +435,15 @@ mod tests {
     }
 
     #[test]
+    fn no_server_settings_on_the_screen() {
+        let screen = include_str!("../ui/app.slint");
+        for gone in ["서버 주소", "같은 집에서", "직접 연결", "공개키", "방에 들어가기", "ws://"] {
+            assert!(!screen.contains(gone), "설정 화면에 남아 있음: {gone}");
+        }
+        assert!(screen.contains("차단한 사람"));
+    }
+
+    #[test]
     fn server_status_says_where_we_are_connected() {
         let mut s = state(&key());
         assert!(server_status(&s).starts_with("서버가 없어요"));

@@ -185,6 +185,7 @@ pub fn quiet_lobby(
         profile.clone(),
         LobbyOptions {
             default_nickname: String::new(),
+            server: "ws://127.0.0.1:1".into(),
             listen: ([127, 0, 0, 1], 0).into(),
             discovery_port: 0,
         },
