@@ -174,7 +174,10 @@ impl CaptureSnapshot {
         }
         let fps = (self.frames - prev.frames) as f64 / secs;
         let skips = (self.skipped - prev.skipped) as f64 / secs;
-        format!("찍기 {fps:.0}fps, 새 화면 없음 {skips:.0}번/초")
+        format!(
+            "찍기 {fps:.0}fps, 새 화면 없음 {skips:.0}번/초, 한 장 찍기 {:.1}ms, 바꾸기 {:.1}ms",
+            self.capture_ms, self.convert_ms
+        )
     }
 }
 
@@ -202,7 +205,13 @@ impl CaptureCounters {
 /// macOS에서는 고르기 화면을 쓰지 않는 설정으로 목록을 읽는다. 화면 기록 권한이 없으면
 /// 빈 목록이 올 수 있다. 창 목록에는 제목이 빈 창(메뉴 막대 등)은 넣지 않는다.
 pub fn list_sources(kind: SourceKind) -> Result<Vec<SourceInfo>> {
-    let capturer = new_capturer(kind, false, false)?;
+    let capturer = new_capturer(
+        match kind {
+            SourceKind::Screen => CapturerKind::Screen,
+            SourceKind::Window => CapturerKind::Window,
+        },
+        false,
+    )?;
     let list = capturer
         .get_source_list()
         .into_iter()
@@ -353,18 +362,69 @@ pub fn share_targets(
     t
 }
 
-fn new_capturer(kind: SourceKind, picker: bool, cursor: bool) -> Result<DesktopCapturer> {
-    let mut options = DesktopCapturerOptions::new(kind.to_libwebrtc());
+/// 캡처기가 더는 찍을 수 없다고 할 때 보여 줄 이유.
+///
+/// macOS 고르기 화면을 취소하면 ScreenCaptureKit이 첫 장 전에 영구 실패를 돌려준다.
+pub(crate) fn stopped_reason(target: &CaptureTarget, got_a_frame: bool) -> String {
+    if *target == CaptureTarget::Picker && !got_a_frame {
+        "macOS 고르기 화면에서 고르지 않았어요".to_owned()
+    } else {
+        "화면을 더 찍을 수 없음 (창이 닫혔거나 권한이 없음)".to_owned()
+    }
+}
+
+/// libwebrtc의 어느 캡처기로 찍을지.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapturerKind {
+    /// 화면 캡처기 (Mac은 ScreenCaptureKit 스트림)
+    Screen,
+    /// 창 캡처기 (Mac은 창 그림을 한 장씩 떠 오는 옛 방식)
+    Window,
+    /// macOS 고르기 화면 + ScreenCaptureKit 스트림 (macOS 14 이상)
+    SystemPicker,
+}
+
+/// 대상마다 쓸 캡처기. `system_picker`는 운영체제의 고르기 화면을 쓸 수 있는지.
+///
+/// Mac의 창 캡처기는 고르기 화면 옵션을 무시하므로, 고르기 화면은 Generic 캡처기로 만들어야 한다.
+pub(crate) fn capturer_for(target: &CaptureTarget, system_picker: bool) -> Option<CapturerKind> {
+    match target {
+        CaptureTarget::Screen(_) => Some(CapturerKind::Screen),
+        CaptureTarget::Window(_) => Some(CapturerKind::Window),
+        CaptureTarget::Picker if system_picker => Some(CapturerKind::SystemPicker),
+        CaptureTarget::Picker => Some(CapturerKind::Window),
+        CaptureTarget::TestPattern { .. } => None,
+    }
+}
+
+fn new_capturer(kind: CapturerKind, cursor: bool) -> Result<DesktopCapturer> {
+    let source_type = match kind {
+        CapturerKind::Screen => SourceKind::Screen.to_libwebrtc(),
+        CapturerKind::Window => SourceKind::Window.to_libwebrtc(),
+        // Mac의 고르기 화면은 Generic 캡처기(ScreenCaptureKit)로만 만들어진다.
+        #[cfg(target_os = "macos")]
+        CapturerKind::SystemPicker => DesktopCaptureSourceType::Generic,
+        #[cfg(not(target_os = "macos"))]
+        CapturerKind::SystemPicker => SourceKind::Window.to_libwebrtc(),
+    };
+    let mut options = DesktopCapturerOptions::new(source_type);
     options.set_include_cursor(cursor);
     #[cfg(target_os = "macos")]
-    options.set_sck_system_picker(picker);
-    #[cfg(not(target_os = "macos"))]
-    let _ = picker;
-    DesktopCapturer::new(options).ok_or_else(|| {
-        anyhow!(
-            "{} 캡처를 시작할 수 없음 (Mac이면 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 기록에서 권한을 켜 주세요)",
-            kind.label()
-        )
+    options.set_sck_system_picker(kind == CapturerKind::SystemPicker);
+    DesktopCapturer::new(options).ok_or_else(|| match kind {
+        CapturerKind::SystemPicker => anyhow!(
+            "macOS 고르기 화면을 열 수 없음 (macOS 14 이상에서 쓸 수 있어요. 화면 기록 권한도 확인해 주세요)"
+        ),
+        CapturerKind::Screen | CapturerKind::Window => {
+            let label = if kind == CapturerKind::Screen {
+                SourceKind::Screen.label()
+            } else {
+                SourceKind::Window.label()
+            };
+            anyhow!(
+                "{label} 캡처를 시작할 수 없음 (Mac이면 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 기록에서 권한을 켜 주세요)"
+            )
+        }
     })
 }
 
@@ -512,13 +572,15 @@ impl Worker {
 
     fn open(&self, target: &CaptureTarget) -> Result<(DesktopCapturer, Mailbox)> {
         let cursor = self.config.include_cursor;
-        let (kind, wanted, picker) = match target {
-            CaptureTarget::Screen(id) => (SourceKind::Screen, *id, false),
-            CaptureTarget::Window(id) => (SourceKind::Window, *id, false),
-            CaptureTarget::Picker => (SourceKind::Window, None, has_system_picker()),
-            CaptureTarget::TestPattern { .. } => unreachable!("시험 영상은 따로 처리"),
+        let capturer_kind =
+            capturer_for(target, has_system_picker()).expect("시험 영상은 따로 처리");
+        let picker = capturer_kind == CapturerKind::SystemPicker;
+        let (kind, wanted) = match target {
+            CaptureTarget::Screen(id) => (SourceKind::Screen, *id),
+            CaptureTarget::Window(id) => (SourceKind::Window, *id),
+            CaptureTarget::Picker | CaptureTarget::TestPattern { .. } => (SourceKind::Window, None),
         };
-        let mut capturer = new_capturer(kind, picker, cursor)?;
+        let mut capturer = new_capturer(capturer_kind, cursor)?;
         let source: Option<CaptureSource> = if picker {
             None
         } else {
@@ -576,9 +638,8 @@ impl Worker {
                     self.counters.skipped.fetch_add(1, Ordering::Relaxed);
                 }
                 Some(Err(CaptureError::Permanent)) => {
-                    (self.on_event)(CaptureEvent::Failed(
-                        "화면을 더 찍을 수 없음 (창이 닫혔거나 권한이 없음)".into(),
-                    ));
+                    let reason = stopped_reason(&self.config.target, self.last_size.is_some());
+                    (self.on_event)(CaptureEvent::Failed(reason));
                     return;
                 }
                 Some(Err(CaptureError::Temporary)) | None => {
@@ -728,6 +789,62 @@ mod tests {
     use super::*;
     use crate::video::{rgba_len, write_rgba};
     use std::sync::mpsc;
+
+    #[test]
+    fn a_cancelled_picker_says_so() {
+        // 고르기 화면에서 아무것도 고르지 않고 닫으면 그렇게 알려 준다.
+        assert_eq!(
+            stopped_reason(&CaptureTarget::Picker, false),
+            "macOS 고르기 화면에서 고르지 않았어요"
+        );
+        // 찍다가 멈추면 (창을 닫음, 권한을 끔) 예전처럼 알려 준다.
+        let closed = "화면을 더 찍을 수 없음 (창이 닫혔거나 권한이 없음)";
+        assert_eq!(stopped_reason(&CaptureTarget::Picker, true), closed);
+        assert_eq!(
+            stopped_reason(&CaptureTarget::Window(Some(1)), false),
+            closed
+        );
+        assert_eq!(stopped_reason(&CaptureTarget::Screen(None), true), closed);
+    }
+
+    #[test]
+    fn each_target_gets_the_right_capturer() {
+        use CapturerKind::*;
+        // Mac(macOS 고르기 화면이 있음): 고르기는 ScreenCaptureKit 고르기 화면을 쓰는 Generic 캡처기.
+        assert_eq!(
+            capturer_for(&CaptureTarget::Picker, true),
+            Some(SystemPicker)
+        );
+        // 고르기 화면이 없는 운영체제에서는 첫 번째 창을 찍는 창 캡처기.
+        assert_eq!(capturer_for(&CaptureTarget::Picker, false), Some(Window));
+        for picker in [true, false] {
+            assert_eq!(
+                capturer_for(&CaptureTarget::Screen(None), picker),
+                Some(Screen)
+            );
+            assert_eq!(
+                capturer_for(&CaptureTarget::Screen(Some(3)), picker),
+                Some(Screen)
+            );
+            assert_eq!(
+                capturer_for(&CaptureTarget::Window(Some(7)), picker),
+                Some(Window)
+            );
+            assert_eq!(
+                capturer_for(&CaptureTarget::Window(None), picker),
+                Some(Window)
+            );
+            let pattern = CaptureTarget::TestPattern {
+                width: 64,
+                height: 64,
+            };
+            assert_eq!(
+                capturer_for(&pattern, picker),
+                None,
+                "시험 영상은 캡처기가 없음"
+            );
+        }
+    }
 
     fn src(kind: SourceKind, id: u64, title: &str) -> SourceInfo {
         SourceInfo {
@@ -894,11 +1011,13 @@ mod tests {
         let now = CaptureSnapshot {
             frames: 196,
             skipped: 34,
-            ..Default::default()
+            capture_ms: 18.4,
+            convert_ms: 2.0,
         };
+        // 한 장 찍는 데 든 시간도 보여 준다 (60fps면 16.7ms 안이어야 함).
         assert_eq!(
             now.rate_line(&prev, 2.0),
-            "찍기 48fps, 새 화면 없음 12번/초"
+            "찍기 48fps, 새 화면 없음 12번/초, 한 장 찍기 18.4ms, 바꾸기 2.0ms"
         );
         // 0초나 거꾸로 간 숫자(공유를 다시 켬)는 지금 값만으로 보여 주지 않는다.
         assert_eq!(now.rate_line(&prev, 0.0), "찍기 재는 중");
