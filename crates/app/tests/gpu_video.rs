@@ -22,7 +22,7 @@ fn bench(name: &str, options: &[&str]) -> Option<(Value, String)> {
         .arg("--report")
         .arg(&report)
         .args(options)
-        .env("RUST_LOG", "info,libwebrtc=off")
+        .env("RUST_LOG", "warn,jojal_app=info,libwebrtc=off")
         .output()
         .unwrap();
     let text =
@@ -52,9 +52,11 @@ fn gpu_colors_match(source: &str) {
         assert_eq!(r["frames"], "gpu");
         let diff = r["color_diff"].as_u64().expect("색을 비교하지 못함");
         assert!(diff <= 2, "색이 다름: 255 중 {diff}");
-        // 영상 한 번, 크기가 다른 색 비교용 그림 두 번
-        let made = text.matches("영상 텍스처를 만듦").count();
-        assert_eq!(made, 3, "크기가 바뀔 때만 텍스처를 만들어야 함");
+        // 다 잰 뒤 색 비교용 그림(1280x720)을 그리기 전까지는 영상 크기가 그대로다
+        let made = "영상 텍스처를 만듦";
+        let (playing, _) = text.split_once(&format!("{made} (1280x720)")).unwrap();
+        let count = playing.matches(made).count();
+        assert_eq!(count, 1, "크기가 바뀔 때만 텍스처를 만들어야 함");
     } else if cfg!(windows) {
         assert_eq!(r["frames"], "cpu");
     } else {
