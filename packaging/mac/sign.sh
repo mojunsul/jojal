@@ -49,6 +49,12 @@ security unlock-keychain -p "$pass" "$keychain"
 security import "$work/key.p12" -k "$keychain" -P "$pass" -T /usr/bin/codesign >/dev/null
 # codesign이 창을 띄워 묻지 않고 키를 쓰게 한다.
 security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
+# codesign은 검색 목록에 있는 키체인만 본다. 끝나고 키체인을 지우면 목록에서도 빠진다.
+list=()
+while IFS= read -r line; do
+  line=${line#*\"}; list+=("${line%\"*}")
+done < <(security list-keychains -d user)
+security list-keychains -d user -s "${list[@]}" "$keychain"
 
 codesign --force --timestamp=none --keychain "$keychain" --sign "$id" "$app"
 codesign --verify --strict "$app"
