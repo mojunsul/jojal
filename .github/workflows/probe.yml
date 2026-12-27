@@ -1,0 +1,47 @@
+name: probe
+on:
+  push:
+    branches: ["probe/gpu-video"]
+permissions:
+  contents: read
+concurrency:
+  group: probe-gpu-video
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  check:
+    name: 빌드와 테스트 (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    env:
+      PROBE: '1'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # 캐시는 main에서만 저장하고 PR은 main 캐시를 읽기만 한다.
+      # PR 브랜치마다 libwebrtc가 든 큰 캐시를 저장하면 저장소 캐시 한도(10GB)를 넘어 서로 밀어내서
+      # 결국 모두 처음부터 빌드하게 된다 (스택 PR 10여 개를 한꺼번에 돌렸을 때 실제로 그랬음).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: clang 21과 glib, X11 헤더, 화면 라이브러리 설치 (Linux만)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libglib2.0-dev libx11-dev libxext-dev \
+            libxkbcommon-dev libxkbcommon-x11-0 libfontconfig1-dev libegl1 libgl1-mesa-dri xvfb
+          wget -q https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 21
+          echo "CC=clang-21" >> "$GITHUB_ENV"
+          echo "CXX=clang++-21" >> "$GITHUB_ENV"
+      - name: probe
+        shell: bash
+        run: bash .github/probe.sh
