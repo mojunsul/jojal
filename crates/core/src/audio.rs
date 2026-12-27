@@ -111,4 +111,45 @@ mod tests {
         assert!((hz - 440.0).abs() < 5.0, "{hz}");
         assert!(peak(&samples) > 9000);
     }
+
+    #[test]
+    fn tone_has_the_asked_volume_and_no_clicks() {
+        // 두 프레임으로 나눠 만들어도 이어지는 소리여야 한다: 샘플 사이가 크게 튀지 않음
+        let mut tone = ToneGenerator::new(700.0, 0.5);
+        let samples: Vec<i16> = (0..50).flat_map(|_| tone.next_frame()).collect();
+        assert_eq!(samples.len(), 50 * AUDIO_FRAME_SAMPLES);
+        assert!(
+            (16_000..=16_384).contains(&peak(&samples)),
+            "{}",
+            peak(&samples)
+        );
+        let largest_step = samples
+            .windows(2)
+            .map(|w| (w[1] as i32 - w[0] as i32).abs())
+            .max()
+            .unwrap();
+        // 사인파의 가장 가파른 곳: 크기 × 2π × 700 / 48000
+        assert!(largest_step < 1600, "{largest_step}");
+        assert_eq!(samples[0], 0);
+        // 오래 울려도 각도가 커지지 않아야 소리가 거칠어지지 않는다
+        assert!((0.0..=6.3).contains(&tone.phase), "{}", tone.phase);
+        assert!(samples[10] > 0, "올라가는 쪽으로 시작");
+    }
+
+    #[test]
+    fn volume_is_limited() {
+        assert_eq!(peak(&ToneGenerator::new(1000.0, 9.0).next_frame()), 32767);
+        assert_eq!(peak(&ToneGenerator::new(1000.0, -1.0).next_frame()), 0);
+    }
+
+    #[test]
+    fn measuring_short_or_silent_sound() {
+        assert_eq!(estimate_hz(&[]), 0.0);
+        assert_eq!(estimate_hz(&[5]), 0.0);
+        assert_eq!(estimate_hz(&[0; 480]), 0.0);
+        // 샘플 두 개에서 한 번 지나감: 반 바퀴 / (2/48000초)
+        assert_eq!(estimate_hz(&[-1, 1]), 12_000.0);
+        assert_eq!(peak(&[]), 0);
+        assert_eq!(peak(&[3, i16::MIN]), 32768);
+    }
 }

@@ -85,4 +85,18 @@ mod tests {
         assert_eq!(AppSettings::load(&test), base);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn broken_or_old_files_do_not_stop_the_app() {
+        let dir = crate::testing::TempDir::new();
+        fs::write(dir.0.join(FILE), "{깨짐").unwrap();
+        assert_eq!(AppSettings::load(&dir.0), AppSettings::default());
+        // 예전 판이 쓴 파일에는 없는 칸이 있다
+        fs::write(dir.0.join(FILE), r#"{"room":"우리방","모르는칸":1}"#).unwrap();
+        let s = AppSettings::load(&dir.0);
+        assert_eq!((s.room.as_str(), s.tone_mode), ("우리방", false));
+        // 폴더를 만들 수 없어도 멈추지 않는다
+        s.save(&dir.0.join(FILE));
+        assert_eq!(AppSettings::load(&dir.0), s);
+    }
 }

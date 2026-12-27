@@ -24,9 +24,14 @@ pub struct CallView {
 
 /// 닉네임을 정하지 않았을 때 임시로 쓸 이름: 컴퓨터 사용자 이름.
 pub fn default_nickname() -> String {
+    user_name(|k| std::env::var(k).ok())
+}
+
+/// Mac과 Linux는 `USER`, Windows는 `USERNAME`에 있다.
+fn user_name(var: impl Fn(&str) -> Option<String>) -> String {
     ["USER", "USERNAME"]
-        .iter()
-        .find_map(|k| std::env::var(k).ok())
+        .into_iter()
+        .find_map(var)
         .unwrap_or_default()
 }
 
@@ -243,7 +248,16 @@ pub fn wire(window: &AppWindow, lobby: &LobbyHandle, commands: &UnboundedSender<
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use jojal_core::lobby::{FriendStatus, Person, SentStatus};
+    use jojal_core::profile::{Friends, Profile};
+    use jojal_core::protocol::Tag;
+    use jojal_core::{Handle, Identity};
+    use slint::Model;
+
     use super::*;
+    use crate::testing::{key, on_ui, quiet_lobby, runtime, state, wait_state, window, TempDir};
 
     #[test]
     fn friend_actions() {
@@ -259,5 +273,241 @@ mod tests {
         assert_eq!(action(false, "가", &call), "in-call");
         assert_eq!(action(true, "나", &call), "ringing");
         assert_eq!(action(true, "다", &call), "invite");
+    }
+
+    #[test]
+    fn nickname_starts_as_the_user_name_of_the_computer() {
+        let var = |want: &'static str| move |k: &str| (k == want).then(|| format!("{k} 값"));
+        assert_eq!(user_name(var("USER")), "USER 값");
+        assert_eq!(user_name(var("USERNAME")), "USERNAME 값");
+        assert_eq!(user_name(|_| None), "");
+        assert_eq!(default_nickname(), user_name(|k| std::env::var(k).ok()));
+    }
+
+    fn friend(name: &str, server: Option<&str>) -> FriendStatus {
+        let key = key();
+        FriendStatus {
+            name: name.into(),
+            key,
+            tag: Tag::of(&key),
+            server: server.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn friends_who_are_on_come_first() {
+        on_ui(|| {
+            let w = window();
+            let mut s = state(&key());
+            s.friends = vec![
+                friend("가", None),
+                friend("나", Some("ws://a")),
+                friend("다", None),
+                friend("라", Some("ws://a")),
+                friend("마#ABCDEF", Some("ws://a")),
+            ];
+            render(&w, &s, &CallView::default(), &[]);
+            let rows: Vec<_> = w.get_friends().iter().collect();
+            let names: Vec<_> = rows.iter().map(|f| f.name.to_string()).collect();
+            assert_eq!(names, ["나", "라", "마#ABCDEF", "가", "다"]);
+            let actions: Vec<_> = rows.iter().map(|f| f.action.to_string()).collect();
+            assert_eq!(actions, ["call", "call", "call", "offline", "offline"]);
+            assert_eq!(rows[0].tag, format!("#{}", s.friends[1].tag).as_str());
+            assert_eq!(rows[2].tag, "", "이름에 태그가 있으면 두 번 보이지 않음");
+        });
+    }
+
+    #[test]
+    fn my_name_is_shown_and_typing_is_not_overwritten() {
+        on_ui(|| {
+            let w = window();
+            let me = key();
+            let mut s = state(&me);
+            s.nickname_chosen = false;
+            render(&w, &s, &CallView::default(), &[]);
+            assert!(!w.get_nickname_chosen());
+            assert_eq!(
+                w.get_my_handle(),
+                Handle::of(&me, "나").unwrap().to_string().as_str()
+            );
+            assert_eq!(w.get_nickname_edit(), "나");
+
+            // 고치는 중에 다른 까닭으로 상태가 와도 치던 글이 남는다
+            w.set_nickname_edit("나래".into());
+            render(&w, &s, &CallView::default(), &[]);
+            assert_eq!(w.get_nickname_edit(), "나래");
+
+            s.nickname_chosen = true;
+            render(&w, &s, &CallView::default(), &[]);
+            assert!(w.get_nickname_chosen());
+
+            // 닉네임을 바꾸는 칸을 연 채로 두었다가 새 닉네임이 정해지면 닫힌다
+            w.set_nickname_chosen(false);
+            render(&w, &s, &CallView::default(), &[]);
+            assert!(w.get_nickname_chosen());
+            s.me = Handle::of(&me, "나래").unwrap();
+            render(&w, &s, &CallView::default(), &[]);
+            assert_eq!(w.get_my_nickname(), "나래");
+        });
+    }
+
+    #[test]
+    fn calls_come_before_introductions_and_requests() {
+        on_ui(|| {
+            let w = window();
+            let mut s = state(&key());
+            let person = |name: &str, by: Option<&str>| {
+                let key = key();
+                Person {
+                    key,
+                    handle: Handle::of(&key, name).unwrap(),
+                    introduced_by: by.map(Into::into),
+                }
+            };
+            s.requests = vec![person("요청", None)];
+            s.introductions = vec![person("소개", Some("나래")), person("소개2", None)];
+            let call = |id: &str, others| IncomingCall {
+                call: id.into(),
+                name: "가온".into(),
+                key: key(),
+                others,
+                server: "ws://a".into(),
+                room: "r".into(),
+            };
+            render(
+                &w,
+                &s,
+                &CallView::default(),
+                &[call("c1", 0), call("c2", 3)],
+            );
+            let n: Vec<_> = w.get_notices().iter().collect();
+            let kinds: Vec<_> = n.iter().map(|x| x.kind.to_string()).collect();
+            assert_eq!(
+                kinds,
+                ["call", "call", "introduction", "introduction", "request"]
+            );
+            assert_eq!((n[0].id.as_str(), n[0].detail.as_str()), ("c1", ""));
+            assert_eq!(n[0].title, "가온 님의 전화");
+            assert!(n[1].detail.contains("3명과 통화 중"));
+            assert_eq!(n[2].id, s.introductions[0].key.to_string().as_str());
+            assert!(n[2].detail.starts_with("나래 님의 친구예요"));
+            assert!(n[3].detail.starts_with("통화 상대 님의 친구예요"));
+            assert_eq!(n[4].id, s.requests[0].key.to_string().as_str());
+        });
+    }
+
+    #[test]
+    fn sent_requests_blocked_people_and_settings() {
+        on_ui(|| {
+            let w = window();
+            let mut s = state(&key());
+            let sent = |name: &str, delivered| SentStatus {
+                handle: Handle::of(&key(), name).unwrap(),
+                delivered,
+            };
+            s.sent = vec![sent("가", true), sent("나", false)];
+            s.blocked = vec!["다".into()];
+            s.lan = true;
+            s.servers = vec!["ws://10.0.0.2:8787".into()];
+            render(&w, &s, &CallView::default(), &[]);
+            let texts: Vec<_> = w.get_sent().iter().map(|x| x.text.to_string()).collect();
+            assert_eq!(texts, ["수락 기다리는 중", "상대 앱이 켜지면 전달돼요"]);
+            assert_eq!(
+                w.get_sent().row_data(0).unwrap().handle,
+                s.sent[0].handle.to_string().as_str()
+            );
+            assert_eq!(w.get_blocked().iter().collect::<Vec<_>>(), ["다"]);
+            assert!(w.get_lan());
+            assert_eq!(w.get_saved_server(), "ws://10.0.0.2:8787");
+            assert_eq!(w.get_server_edit(), "ws://10.0.0.2:8787");
+
+            // 주소를 고치는 중이면 그대로 두고, 저장된 주소가 바뀌면 따라간다
+            w.set_server_edit("ws://10".into());
+            render(&w, &s, &CallView::default(), &[]);
+            assert_eq!(w.get_server_edit(), "ws://10");
+            s.servers.clear();
+            render(&w, &s, &CallView::default(), &[]);
+            assert_eq!(
+                (w.get_saved_server(), w.get_server_edit()),
+                Default::default()
+            );
+        });
+    }
+
+    #[test]
+    fn server_status_says_where_we_are_connected() {
+        let mut s = state(&key());
+        assert!(server_status(&s).starts_with("서버가 없어요"));
+        s.lan = true;
+        assert_eq!(server_status(&s), "서버를 찾는 중이에요");
+        s.lan = false;
+        s.servers = vec!["ws://10.0.0.1:1".into(), "ws://10.0.0.2:2".into()];
+        assert_eq!(server_status(&s), "서버를 찾는 중이에요");
+        s.connected = vec!["ws://127.0.0.1:3".into()];
+        assert_eq!(server_status(&s), "연결됨 (같은 집의 서버)");
+        s.hosting = true;
+        assert_eq!(server_status(&s), "연결됨 (이 앱이 서버 역할을 해요)");
+        s.connected.push("ws://10.0.0.2:2".into());
+        assert_eq!(server_status(&s), "서버 PC에 연결됨 (10.0.0.2:2)");
+    }
+
+    #[test]
+    fn buttons_reach_the_lobby() {
+        on_ui(|| {
+            let (dir, rt, w) = (TempDir::new(), runtime(), window());
+            let profile = Profile::at(&dir.0);
+            let (friend, bad) = (key(), key());
+            let mut friends = Friends::default();
+            friends.add("나래", friend).unwrap();
+            friends.block_key("나쁜이", bad);
+            profile.save_friends(&friends).unwrap();
+            let me = Arc::new(Identity::generate().unwrap());
+            let (lobby, mut events) = quiet_lobby(&rt, &me, &profile);
+            let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+            wire(&w, &lobby, &tx);
+
+            w.invoke_set_nickname("".into());
+            assert_ne!(w.get_friend_error(), "", "빈 닉네임은 까닭을 보여 줌");
+            w.invoke_set_nickname("동동".into());
+            assert_eq!(w.get_friend_error(), "");
+            wait_state(&mut events, "닉네임", |s| s.me.nickname == "동동");
+
+            w.invoke_add_friend("태그없음".into());
+            assert_ne!(w.get_friend_error(), "");
+            let handle = Handle::of(&key(), "가온").unwrap();
+            w.invoke_add_friend(handle.to_string().into());
+            assert_eq!(w.get_friend_error(), "");
+            wait_state(&mut events, "보낸 요청", |s| s.sent.len() == 1);
+            w.invoke_cancel_request("엉뚱한 글".into());
+            w.invoke_cancel_request(handle.to_string().into());
+            wait_state(&mut events, "요청 취소", |s| s.sent.is_empty());
+
+            w.invoke_add_friend_key("다솜".into(), "키가 아님".into());
+            assert_ne!(w.get_settings_error(), "");
+            w.invoke_add_friend_key("다솜".into(), key().to_string().into());
+            assert_eq!(w.get_settings_error(), "");
+            wait_state(&mut events, "키로 추가", |s| {
+                s.friends.iter().any(|f| f.name == "다솜")
+            });
+
+            w.invoke_unblock("나쁜이".into());
+            wait_state(&mut events, "차단 풀기", |s| s.blocked.is_empty());
+            w.invoke_block_request(friend.to_string().into());
+            wait_state(&mut events, "차단", |s| s.blocked == ["나래"]);
+
+            w.invoke_save_server("ftp://x".into());
+            assert_ne!(w.get_settings_error(), "");
+            // 아무도 듣지 않는 주소라 이 컴퓨터 밖으로 나가지 않는다
+            w.invoke_save_server("ws://127.0.0.1:1".into());
+            assert_eq!(w.get_settings_error(), "");
+            wait_state(&mut events, "서버 주소", |s| {
+                s.servers == ["ws://127.0.0.1:1"]
+            });
+
+            // 통화도 끊어야 해서 통화 쪽으로 보낸다
+            w.invoke_remove_friend("다솜".into());
+            assert!(matches!(commands.try_recv(), Ok(UiCommand::RemoveFriend(n)) if n == "다솜"));
+            rt.block_on(lobby.shutdown());
+        });
     }
 }

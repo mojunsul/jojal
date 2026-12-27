@@ -188,6 +188,15 @@ impl Phone {
         self.render();
     }
 
+    /// 부르던(또는 연결을 기다리던) 사람을 그만 부른다. 부르던 사람이 맞으면 true.
+    fn stop_calling(&mut self, name: &str) -> bool {
+        let before = self.view.ringing.len();
+        self.joining.retain(|(n, _)| n != name);
+        self.view.ringing.retain(|n| n != name);
+        self.render();
+        self.view.ringing.len() < before
+    }
+
     fn connected(&mut self, name: &str) {
         self.joining.retain(|(n, _)| n != name);
         self.view.ringing.retain(|n| n != name);
@@ -250,6 +259,8 @@ async fn run(
     let remote = RemoteSlot::new(window.clone());
     // 상대가 공유 중인지 (통계를 읽을지 정할 때 쓴다)
     let mut remote_sharing = false;
+    // 지난번 통계 때의 내 화면 캡처 숫자 (찍은 fps 계산용)
+    let mut last_capture: Option<(std::time::Instant, jojal_core::capture::CaptureSnapshot)> = None;
     let mut stats_tick = tokio::time::interval(Duration::from_secs(2));
     stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -324,6 +335,10 @@ async fn run(
                         if let (Some((handle, _)), Some(key)) = (&call, key) {
                             let _ = handle.block(key);
                         }
+                        if phone.stop_calling(&name) && phone.alone() {
+                            finish(&mut call, &mut phone, &window, &remote, stopped_calling(&name)).await;
+                            remote_sharing = false;
+                        }
                     }
                     UiCommand::HangUp => {
                         if let Some((handle, _)) = call.take() {
@@ -350,9 +365,10 @@ async fn run(
                             continue;
                         };
                         // 캡처 객체를 만드는 동안 잠깐 막힐 수 있다 (권한 확인 등).
+                        let target = config.target.label();
                         let result = tokio::task::block_in_place(|| handle.start_share(config));
                         if let Err(e) = &result {
-                            log::warn!("화면 공유를 시작하지 못함: {e:#}");
+                            log::warn!("화면 공유를 시작하지 못함 ({target}): {e:#}");
                         }
                         ui(&window, move |w| {
                             w.set_share_starting(false);
@@ -380,6 +396,10 @@ async fn run(
                             if let Some((handle, _)) = &call {
                                 let _ = handle.block(key);
                             }
+                        }
+                        if phone.stop_calling(&name) && phone.alone() {
+                            finish(&mut call, &mut phone, &window, &remote, stopped_calling(&name)).await;
+                            remote_sharing = false;
                         }
                     }
                     UiCommand::StopShare => {
@@ -493,11 +513,22 @@ async fn run(
                     }
                 });
                 let mine = handle.is_sharing();
+                if !mine {
+                    last_capture = None;
+                }
                 if !mine && !remote_sharing {
                     continue;
                 }
                 let mut lines = Vec::new();
                 if mine {
+                    // 찍은 fps를 보낸 fps와 나눠 본다 (화면 쪽이 느린지 인코더 쪽이 느린지).
+                    if let Some(now) = handle.share_counters() {
+                        let at = std::time::Instant::now();
+                        if let Some((t, prev)) = &last_capture {
+                            lines.push(now.rate_line(prev, at.duration_since(*t).as_secs_f64()));
+                        }
+                        last_capture = Some((at, now));
+                    }
                     for p in &peers {
                         if let Some(l) = p.stats.send_line() {
                             lines.push(format!("보내기 → {} {l}", p.name));
@@ -522,7 +553,7 @@ async fn run(
                         tokio::spawn(show_remote(name, video, remote.clone()));
                     }
                     Some(ev) => {
-                        log_event(&ev);
+                        log::info!("{}", log_line(&ev));
                         let stopped = matches!(ev, CallEvent::Stopped { .. });
                         let mut someone_left = None;
                         match &ev {
@@ -619,6 +650,10 @@ async fn finish(
     });
 }
 
+fn stopped_calling(name: &str) -> String {
+    format!("{name} 님을 부르던 통화를 끝냈어요")
+}
+
 /// 상태 줄에 한마디 보여 준다.
 fn say(window: &Weak<AppWindow>, text: String) {
     ui(window, move |w| w.set_status_text(text.into()));
@@ -681,11 +716,11 @@ async fn start(
     }
 }
 
-/// 통화 이벤트를 로그에 남긴다. 채팅 내용은 남기지 않는다.
-fn log_event(ev: &CallEvent) {
+/// 통화 이벤트를 로그에 남길 글. 채팅 내용은 남기지 않는다.
+fn log_line(ev: &CallEvent) -> String {
     match ev {
-        CallEvent::Chat { name, .. } => log::info!("채팅 받음: {name}"),
-        ev => log::info!("{ev:?}"),
+        CallEvent::Chat { name, .. } => format!("채팅 받음: {name}"),
+        ev => format!("{ev:?}"),
     }
 }
 
@@ -927,3 +962,6 @@ fn push_chat(w: &AppWindow, who: &str, text: &str, mine: bool) {
 fn ui(window: &Weak<AppWindow>, f: impl FnOnce(&AppWindow) + Send + 'static) {
     let _ = window.upgrade_in_event_loop(move |w| f(&w));
 }
+
+#[cfg(test)]
+mod tests;

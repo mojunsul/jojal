@@ -85,21 +85,37 @@ pub async fn discover(port: u16, wait: Duration) -> Vec<FoundServer> {
 }
 
 fn query_targets() -> Vec<Ipv4Addr> {
+    let ifaces = if_addrs::get_if_addrs().unwrap_or_default().into_iter();
+    targets_for(
+        ifaces
+            .filter(|i| !i.is_loopback())
+            .filter_map(|i| match i.addr {
+                if_addrs::IfAddr::V4(v4) => Some((v4.ip, v4.broadcast)),
+                _ => None,
+            }),
+    )
+}
+
+/// 네트워크 장치의 (주소, 브로드캐스트 주소)로 질문을 보낼 곳을 고른다. 집 안 네트워크에만 묻는다.
+fn targets_for(ifaces: impl Iterator<Item = (Ipv4Addr, Option<Ipv4Addr>)>) -> Vec<Ipv4Addr> {
     let mut targets = vec![Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST];
-    for iface in if_addrs::get_if_addrs().unwrap_or_default() {
-        if iface.is_loopback() {
-            continue;
-        }
-        if let if_addrs::IfAddr::V4(v4) = iface.addr {
-            // 집 안 네트워크에만 묻는다.
-            if let (true, Some(b)) = (v4.ip.is_private(), v4.broadcast) {
-                if !targets.contains(&b) && targets.len() < 10 {
-                    targets.push(b);
-                }
+    for (ip, broadcast) in ifaces {
+        if let (true, Some(b)) = (ip.is_private(), broadcast) {
+            if !targets.contains(&b) && targets.len() < 10 {
+                targets.push(b);
             }
         }
     }
     targets
+}
+
+/// 앱이 켜는 서버의 설정: 집 안에서 온 접속만, 몇 명만 받는다.
+fn host_config() -> ServerConfig {
+    ServerConfig {
+        max_connections: HOST_MAX_CONNECTIONS,
+        local_only: true,
+        ..ServerConfig::default()
+    }
 }
 
 /// 앱 안에서 켠 시그널링 서버. 버리면 꺼진다.
@@ -126,11 +142,7 @@ impl HostedServer {
             Err(e) => return Err(e).context("시그널링 서버를 켤 수 없음"),
         };
         let port = listener.local_addr()?.port();
-        let config = ServerConfig {
-            max_connections: HOST_MAX_CONNECTIONS,
-            local_only: true,
-            ..ServerConfig::default()
-        };
+        let config = host_config();
         let id = config.server_id.clone();
         let tasks = vec![
             tokio::spawn(answer_discovery(udp, port, id.clone())),
@@ -193,5 +205,83 @@ mod tests {
         let addr = busy.local_addr().unwrap();
         let host = HostedServer::start(addr, 0).await.unwrap();
         assert_ne!(host.port, addr.port());
+    }
+
+    #[test]
+    fn questions_go_to_this_computer_and_the_home_network() {
+        let targets = query_targets();
+        assert_eq!(targets[..2], [Ipv4Addr::LOCALHOST, Ipv4Addr::BROADCAST]);
+        assert!(targets.len() <= 10);
+        assert!(targets[2..].iter().all(|t| t.is_private()));
+    }
+
+    #[test]
+    fn only_home_networks_are_asked_once_each() {
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        let home = (ip("192.168.0.7"), Some(ip("192.168.0.255")));
+        let targets = targets_for(
+            [
+                home,
+                home,
+                (ip("203.0.113.5"), Some(ip("203.0.113.255"))),
+                (ip("10.0.0.2"), None),
+                (ip("10.1.0.2"), Some(ip("10.1.255.255"))),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(targets[2..], [ip("192.168.0.255"), ip("10.1.255.255")]);
+        // 가상 네트워크가 많은 컴퓨터에서도 열 곳까지만 묻는다
+        let many = (0..20).map(|i| {
+            let net = |last| Ipv4Addr::new(192, 168, i, last);
+            (net(2), Some(net(255)))
+        });
+        assert_eq!(targets_for(many).len(), 10);
+    }
+
+    #[test]
+    fn server_in_the_app_is_only_for_the_home() {
+        let config = host_config();
+        assert!(config.local_only);
+        assert_eq!(config.max_connections, HOST_MAX_CONNECTIONS);
+        assert!(config.max_connections < ServerConfig::default().max_connections);
+    }
+
+    #[tokio::test]
+    async fn broken_answers_are_ignored_and_the_list_is_short() {
+        // 질문마다 깨진 답 하나와 서로 다른 서버인 척하는 답 여섯 개를 보내는 가짜 서버
+        let fake = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = fake.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            while let Ok((n, from)) = fake.recv_from(&mut buf).await {
+                if &buf[..n] != QUERY {
+                    continue;
+                }
+                let _ = fake.send_to(b"junk", from).await;
+                for i in 0..6u16 {
+                    let answer = Answer::new(1000 + i, format!("s{i}"));
+                    let _ = fake.send_to(&answer.to_bytes(), from).await;
+                }
+            }
+        });
+        let found = discover(port, Duration::from_millis(1500)).await;
+        server.abort();
+        assert_eq!(found.len(), MAX_SERVERS);
+        for f in &found {
+            let i: u16 = f.id.strip_prefix('s').unwrap().parse().unwrap();
+            assert_eq!(f.url, format!("ws://127.0.0.1:{}", 1000 + i));
+        }
+    }
+
+    #[tokio::test]
+    async fn second_host_on_the_same_computer_is_refused() {
+        let first = HostedServer::start("127.0.0.1:0".parse().unwrap(), 0)
+            .await
+            .unwrap();
+        assert_eq!(first.local_url(), format!("ws://127.0.0.1:{}", first.port));
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let taken = udp.local_addr().unwrap().port();
+        let second = HostedServer::start("127.0.0.1:0".parse().unwrap(), taken).await;
+        assert!(second.is_err());
     }
 }

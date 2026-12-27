@@ -75,7 +75,6 @@ crates/
   app/         jojal-app: Slint 데스크톱 앱. 통화 화면, 화면 공유, 1080p 영상 표시 측정
   signaling/   jojal-signaling: 서버 PC에서 돌릴 시그널링 서버 (libwebrtc 없이 가볍게 빌드됨)
 deploy/signaling/          서버 PC에 시그널링 서버를 설치하고 업데이트하는 스크립트와 systemd 서비스
-spikes/libwebrtc-p2p/      1단계 첫 확인: LiveKit 서버 없이 libwebrtc P2P가 되는지 본 실험
 .github/workflows/ci.yml   macOS, Windows, Linux 빌드·테스트와 의존성 취약점 검사
 .github/workflows/signaling-release.yml   서버 PC가 받아 쓸 서버 실행 파일을 만들어 릴리스에 올림
 ```
@@ -333,7 +332,8 @@ Slint는 GPL-3.0 또는 무료 로열티 프리 라이선스 중 하나를 골�
 터미널에서는 `jojal call ... --share`나 통화 중 `/share`로 켭니다.
 
 - **기본은 "창 하나" 공유:** Mac은 macOS가 띄우는 고르기 화면에서 창을 고르고(macOS 14 이상), Windows는 목록에서 고릅니다.
-- **화질:** 기본은 최대 1920x1080(큰 화면은 비율을 지키며 줄임), 30fps, 최대 3Mbps입니다. 업로드가 모자라면
+- **화질:** 기본은 최대 1920x1080(큰 화면은 비율을 지키며 줄임), 60fps입니다. 최대 비트레이트는 화면 크기와 fps에 맞춰
+  정합니다 (1080p 30fps 3Mbps 기준, 친구 한 명에 1~6Mbps, 1080p 60fps는 6Mbps). 업로드가 모자라면
   libwebrtc 혼잡 제어가 잰 업로드에 맞춰 해상도와 프레임을 자동으로 낮춥니다.
 - **코덱:** H.264를 먼저 씁니다. Mac은 VideoToolbox 하드웨어 인코더를, Windows는 OpenH264 소프트웨어 인코더를 씁니다
   (지금 쓰는 libwebrtc 빌드에 Windows 하드웨어 인코더가 없음).
@@ -424,7 +424,7 @@ M3가 끝나는 조건은 **1080p 30fps를 3Mbps 이하로 보내기**와 **공�
 | --- | --- |
 | `--share-source window\|screen\|picker\|test` | 공유 대상. 기본은 Mac `picker`, 다른 OS `window`. `test`는 화면 대신 시험 영상 |
 | `--share-id 번호` | 화면이나 창 번호 (`jojal sources`로 확인) |
-| `--share-fps 30` | 1초에 찍는 장 수 (1~60) |
+| `--share-fps 60` | 1초에 찍는 장 수 (1~60, 기본 60) |
 | `--share-max 1920x1080` | 이보다 큰 화면은 비율을 지키며 줄임 |
 | `--share-no-cursor` | 마우스 커서를 찍지 않음 |
 | `--share-codec auto\|h264\|vp8\|vp9\|av1` | 먼저 쓸 코덱. 실제 코덱은 두 기기가 협상해서 정함 |
