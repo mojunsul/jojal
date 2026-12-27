@@ -69,8 +69,11 @@ impl ShareQuality {
 pub struct ShareSettings {
     pub codec: ShareCodec,
     pub quality: ShareQuality,
-    /// 화면 공유 최대 비트레이트 (bps). M3 목표는 1080p 30fps를 3Mbps 이하로.
+    /// 화면 공유 최대 비트레이트 (bps). `max_bitrate_auto`이면 1080p 30fps일 때의 값이고,
+    /// 실제 상한은 화면 크기와 fps에 맞춰 바뀐다 ([`ShareSettings::max_bitrate_for`]).
     pub max_bitrate_bps: u64,
+    /// 상한을 화면 크기와 fps에 맞출지. 사용자가 상한을 직접 정하면 `false`.
+    pub max_bitrate_auto: bool,
     /// 연결 직후 대역폭 추정을 시작할 값 (bps). 너무 낮으면 처음 몇 초가 흐리다.
     pub start_bitrate_bps: u64,
     /// 내 업로드 속도 (bps)를 직접 정함. 비워 두면 통화 중에 잰 값을 쓴다.
@@ -87,9 +90,30 @@ impl Default for ShareSettings {
             codec: ShareCodec::Auto,
             quality: ShareQuality::Balanced,
             max_bitrate_bps: DEFAULT_MAX_BITRATE_BPS,
+            max_bitrate_auto: true,
             start_bitrate_bps: 1_000_000,
             upload_bps: None,
         }
+    }
+}
+
+/// 자동 상한의 범위 (bps).
+const AUTO_MAX_BITRATE_RANGE: (u64, u64) = (1_000_000, 8_000_000);
+
+impl ShareSettings {
+    /// 지금 공유하는 화면 크기(`size`, 모르면 1080p로 본다)와 fps에서 쓸 비트레이트 상한 (bps).
+    ///
+    /// 자동이면 1080p 30fps의 `max_bitrate_bps`를 기준으로 화소 수 × fps에 비례해 정하고 1~8Mbps 안으로
+    /// 맞춘다. 화면 공유는 libwebrtc가 해상도를 지키고 fps를 낮추므로, 1080p 60fps에 30fps 기준 상한을
+    /// 쓰면 fps가 떨어진다 (#104, #130).
+    pub fn max_bitrate_for(&self, size: Option<(u32, u32)>, fps: u32) -> u64 {
+        if !self.max_bitrate_auto {
+            return self.max_bitrate_bps;
+        }
+        let (w, h) = size.unwrap_or((1920, 1080));
+        let scale = (w as f64 * h as f64 * fps.max(1) as f64) / (1920.0 * 1080.0 * 30.0);
+        let bps = (self.max_bitrate_bps as f64 * scale).round() as u64;
+        bps.clamp(AUTO_MAX_BITRATE_RANGE.0, AUTO_MAX_BITRATE_RANGE.1)
     }
 }
 
@@ -372,8 +396,10 @@ pub struct VideoSendStats {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
-    /// 지난번에 읽은 뒤로 실제로 보낸 비트레이트 (bps)
+    /// 지난번에 읽은 뒤로 실제로 보낸 비트레이트 (bps). 아직 모르면 0이고 `bitrate_known`이 거짓.
     pub bitrate_bps: f64,
+    /// 비트레이트를 잴 수 있었는지 (첫 측정이면 거짓)
+    pub bitrate_known: bool,
     /// 혼잡 제어가 인코더에 준 목표 비트레이트 (bps)
     pub target_bitrate_bps: f64,
     /// 인코더 이름 (예: "VideoToolbox", "OpenH264", "libvpx")
@@ -420,12 +446,17 @@ impl CallStats {
     /// 보내는 화면 한 줄 요약 (예: "1920x1080 30fps 2.1Mbps H264 VideoToolbox(하드웨어)").
     pub fn send_line(&self) -> Option<String> {
         let s = self.video_send.as_ref().filter(|s| s.width > 0)?;
+        let bitrate = if s.bitrate_known {
+            format!("{:.2}Mbps", s.bitrate_bps / 1e6)
+        } else {
+            "비트레이트 재는 중".to_owned()
+        };
         let mut line = format!(
-            "{}x{} {:.0}fps {:.2}Mbps (목표 {:.2}Mbps) {} {}{}",
+            "{}x{} {:.0}fps {} (목표 {:.2}Mbps) {} {}{}",
             s.width,
             s.height,
             s.fps,
-            s.bitrate_bps / 1e6,
+            bitrate,
             s.target_bitrate_bps / 1e6,
             short_codec(&s.codec),
             s.encoder,
@@ -473,8 +504,32 @@ fn short_codec(mime: &str) -> &str {
 /// 비트레이트를 계산하려고 지난번 값을 기억한다.
 #[derive(Debug, Default)]
 pub(crate) struct StatsHistory {
-    sent: Option<(i64, u64)>,
+    /// 보내는 영상 스트림(통계 id)별 지난 값
+    sent: std::collections::HashMap<String, RateSample>,
     recv: Option<(i64, u64)>,
+}
+
+/// 비트레이트를 계산하려고 기억해 두는 지난 측정.
+#[derive(Debug, Clone, Copy)]
+struct RateSample {
+    ts_us: i64,
+    bytes: u64,
+    /// 지난번에 계산한 비트레이트. 처음이면 `None`.
+    bps: Option<f64>,
+}
+
+/// 지난 측정과 비교해 비트레이트를 낸다. 처음이면 `None`.
+/// libwebrtc는 통계를 잠깐 기억해 두므로, 같은 시각의 통계가 다시 오면 지난번 값을 그대로 낸다.
+fn sample_rate(prev: &mut Option<RateSample>, ts_us: i64, bytes: u64) -> Option<f64> {
+    let bps = match *prev {
+        Some(p) if ts_us == p.ts_us => return p.bps,
+        Some(p) if ts_us > p.ts_us && bytes >= p.bytes => {
+            Some((bytes - p.bytes) as f64 * 8.0 / ((ts_us - p.ts_us) as f64 / 1_000_000.0))
+        }
+        _ => None,
+    };
+    *prev = Some(RateSample { ts_us, bytes, bps });
+    bps
 }
 
 fn rate(prev: &mut Option<(i64, u64)>, ts_us: i64, bytes: u64) -> f64 {
@@ -500,28 +555,42 @@ pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallS
             .unwrap_or_default()
     };
     let mut out = CallStats::default();
+    // 보내는 영상 스트림이 둘 이상이면(예: 멈춘 옛 스트림) 쓰는 중인 스트림, 그중 많이 보낸 쪽을 본다.
+    let send = stats
+        .iter()
+        .filter_map(|s| match s {
+            RtcStats::OutboundRtp(o) if o.stream.kind == "video" => Some(o),
+            _ => None,
+        })
+        .max_by_key(|o| (o.outbound.active, o.sent.bytes_sent));
+    if let Some(o) = send {
+        let limited_by = match o.outbound.quality_limitation_reason {
+            QualityLimitationReason::None => "",
+            QualityLimitationReason::Bandwidth => "대역폭",
+            QualityLimitationReason::Cpu => "CPU",
+            QualityLimitationReason::Other => "기타",
+        };
+        let mut prev = history.sent.get(&o.rtc.id).copied();
+        let bps = sample_rate(&mut prev, o.rtc.timestamp, o.sent.bytes_sent);
+        if let Some(p) = prev {
+            history.sent.insert(o.rtc.id.clone(), p);
+        }
+        out.video_send = Some(VideoSendStats {
+            width: o.outbound.frame_width,
+            height: o.outbound.frame_height,
+            fps: o.outbound.frames_per_second,
+            bitrate_bps: bps.unwrap_or(0.0),
+            bitrate_known: bps.is_some(),
+            target_bitrate_bps: o.outbound.target_bitrate,
+            encoder: o.outbound.encoder_implementation.clone(),
+            hardware: o.outbound.power_efficient_encoder,
+            limited_by: limited_by.into(),
+            codec: codec_of(&o.stream.codec_id),
+        });
+    }
     let mut local_candidate_id = None;
     for s in stats {
         match s {
-            RtcStats::OutboundRtp(o) if o.stream.kind == "video" => {
-                let limited_by = match o.outbound.quality_limitation_reason {
-                    QualityLimitationReason::None => "",
-                    QualityLimitationReason::Bandwidth => "대역폭",
-                    QualityLimitationReason::Cpu => "CPU",
-                    QualityLimitationReason::Other => "기타",
-                };
-                out.video_send = Some(VideoSendStats {
-                    width: o.outbound.frame_width,
-                    height: o.outbound.frame_height,
-                    fps: o.outbound.frames_per_second,
-                    bitrate_bps: rate(&mut history.sent, o.rtc.timestamp, o.sent.bytes_sent),
-                    target_bitrate_bps: o.outbound.target_bitrate,
-                    encoder: o.outbound.encoder_implementation.clone(),
-                    hardware: o.outbound.power_efficient_encoder,
-                    limited_by: limited_by.into(),
-                    codec: codec_of(&o.stream.codec_id),
-                });
-            }
             RtcStats::InboundRtp(i) if i.stream.kind == "video" => {
                 out.video_recv = Some(VideoRecvStats {
                     width: i.inbound.frame_width,
@@ -812,6 +881,91 @@ mod tests {
         // 상대가 보낸 글이라 모양이 틀릴 수 있다. 그래도 멈추지 않는다.
         let short = "m=video\r\na=rtpmap:98 VP8/90000\r\n";
         assert_eq!(move_video_codec_first(short, "VP8"), short);
+    }
+
+    #[test]
+    fn max_bitrate_follows_size_and_fps() {
+        let s = ShareSettings::default();
+        let m = |size, fps| s.max_bitrate_for(size, fps);
+        assert_eq!(m(Some((1920, 1080)), 30), 3_000_000);
+        assert_eq!(m(Some((1920, 1080)), 60), 6_000_000);
+        let hd = m(Some((1280, 720)), 30);
+        assert!((1_330_000..=1_340_000).contains(&hd), "{hd}");
+        assert_eq!(m(Some((3840, 2160)), 60), 8_000_000);
+        assert_eq!(m(Some((640, 360)), 15), 1_000_000);
+        // 아직 크기를 모르면 1080p로 본다
+        assert_eq!(m(None, 30), 3_000_000);
+    }
+
+    #[test]
+    fn explicit_max_bitrate_is_used_as_is() {
+        let s = ShareSettings {
+            max_bitrate_bps: 2_000_000,
+            max_bitrate_auto: false,
+            ..ShareSettings::default()
+        };
+        assert_eq!(s.max_bitrate_for(Some((1920, 1080)), 60), 2_000_000);
+        assert_eq!(s.max_bitrate_for(Some((640, 360)), 15), 2_000_000);
+    }
+
+    fn outbound(id: &str, ts_us: i64, bytes: u64, active: bool) -> RtcStats {
+        let mut o = libwebrtc::stats::OutboundRtpStats::default();
+        o.rtc.id = id.into();
+        o.rtc.timestamp = ts_us;
+        o.stream.kind = "video".into();
+        o.sent.bytes_sent = bytes;
+        o.outbound.active = active;
+        o.outbound.frame_width = 1920;
+        o.outbound.frame_height = 1080;
+        RtcStats::OutboundRtp(o)
+    }
+
+    #[test]
+    fn send_bitrate_uses_the_active_stream_and_survives_repeated_reads() {
+        let mut h = StatsHistory::default();
+        // 첫 측정: 비교할 값이 없으니 비트레이트를 모른다
+        let first = summarize(
+            &[
+                outbound("a", 1_000_000, 0, true),
+                outbound("b", 1_000_000, 900_000, false),
+            ],
+            &mut h,
+        );
+        assert!(!first.video_send.unwrap().bitrate_known);
+        // 1초 뒤: 쓰는 스트림 a는 375,000바이트(3Mbps), 멈춘 스트림 b는 그대로
+        let second = summarize(
+            &[
+                outbound("a", 2_000_000, 375_000, true),
+                outbound("b", 2_000_000, 900_000, false),
+            ],
+            &mut h,
+        )
+        .video_send
+        .unwrap();
+        assert!(second.bitrate_known);
+        assert_eq!(second.bitrate_bps, 3_000_000.0);
+        // 같은 통계(libwebrtc가 잠깐 기억해 둔 값)를 한 번 더 읽어도 그대로
+        let again = summarize(
+            &[
+                outbound("a", 2_000_000, 375_000, true),
+                outbound("b", 2_000_000, 900_000, false),
+            ],
+            &mut h,
+        )
+        .video_send
+        .unwrap();
+        assert_eq!(again.bitrate_bps, 3_000_000.0);
+        // 스트림 순서가 바뀌어도 그대로
+        let swapped = summarize(
+            &[
+                outbound("b", 3_000_000, 900_000, false),
+                outbound("a", 3_000_000, 750_000, true),
+            ],
+            &mut h,
+        )
+        .video_send
+        .unwrap();
+        assert_eq!(swapped.bitrate_bps, 3_000_000.0);
     }
 
     #[test]

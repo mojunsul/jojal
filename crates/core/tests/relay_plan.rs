@@ -133,6 +133,7 @@ async fn forwarder_is_chosen_announced_and_handed_over() {
             audio: AudioMode::Synthetic,
             share: jojal_core::quality::ShareSettings {
                 max_bitrate_bps: 3 * MBPS,
+                max_bitrate_auto: false,
                 upload_bps: Some(mbps * MBPS),
                 codec: jojal_core::quality::ShareCodec::Vp8,
                 ..Default::default()
@@ -339,6 +340,7 @@ async fn rough_candidates_are_probed() {
             audio: AudioMode::Synthetic,
             share: jojal_core::quality::ShareSettings {
                 max_bitrate_bps: 3 * MBPS,
+                max_bitrate_auto: false,
                 // 솔만 업로드를 정한다 (한 명에게만 보낼 수 있음). 민·하는 통화 중에 잰다.
                 upload_bps: (i == 0).then_some(4 * MBPS),
                 codec: jojal_core::quality::ShareCodec::Vp8,
