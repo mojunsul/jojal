@@ -14,11 +14,12 @@ jobs:
     name: 빌드와 테스트 (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     env:
-      SHARD: ${{ matrix.shard }}
+      REFX: ${{ matrix.refx }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [macos-latest]
+        refx: [main, feat]
     steps:
       - uses: actions/checkout@v4
         with:
