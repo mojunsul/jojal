@@ -6,15 +6,23 @@
 //! - [`identity`]: 기기마다 하나씩 갖는 ed25519 신원 키
 //! - [`wire`]: 웹소켓으로 오가는 메시지 형식
 //! - [`envelope`]: 피어끼리 주고받는 서명된 시그널(SDP, ICE 후보)
+//! - [`handle`]: 사람이 주고받는 이름 `닉네임#태그`
+//! - [`lobby`]: 통화 밖에서 주고받는 서명된 메시지 (접속 알림, 친구 요청, 전화)
+//! - [`discovery`]: 같은 네트워크에서 서버 찾기
 //! - [`revoke`]: 기기를 잃어버렸을 때 키를 폐기하는 증명서
 
+pub mod discovery;
 pub mod envelope;
+pub mod handle;
 pub mod identity;
+pub mod lobby;
 pub mod revoke;
 pub mod wire;
 
 pub use envelope::{Envelope, EnvelopeError, SignalBody, SignedSignal};
+pub use handle::{Handle, HandleError, Tag};
 pub use identity::{Identity, IdentityError, PublicKey};
+pub use lobby::{LobbyBody, LobbySignal, RingAnswer};
 pub use revoke::{Revocation, RevocationError};
 
 /// 프로토콜 버전. 서로 호환되지 않게 바뀌면 올린다.

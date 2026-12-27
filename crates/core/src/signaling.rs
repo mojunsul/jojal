@@ -211,6 +211,8 @@ impl SignalingClient {
                             }
                             ServerMessage::Challenge { .. }
                             | ServerMessage::Welcome { .. }
+                            | ServerMessage::Online { .. }
+                            | ServerMessage::Found { .. }
                             | ServerMessage::Revoked { .. } => continue,
                         };
                         if ev_tx.send(event).is_err() {

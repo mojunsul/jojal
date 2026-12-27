@@ -7,17 +7,24 @@
 //! 4. 이후 클라이언트 → `Relay { to, envelope }`, 서버 → `Relay { from, envelope }`
 //! 5. 누가 나가면 남은 피어들에게 `PeerLeft`
 //!
+//! 로비: 앱은 켜져 있는 동안 `Join` 대신 `Online`으로 붙어 있는다. 서버는 `Online`으로 답하고,
+//! `Find`(닉네임#태그로 찾기)와 로비에 있는 사람끼리의 `Relay`를 받는다. 받는 사람이 없어도
+//! 알려 주지 않는다. 그 키가 지금 켜져 있는지를 아무나 알아내지 못하게 하려는 것이다.
+//!
 //! 키 폐기: `Challenge`를 받은 뒤 `Join` 대신 `Revoke`를 보내면, 서버가 증명서를 확인하고
 //! 그 키를 앞으로 들어오지 못하게 한다 (방에 있으면 내보낸다). 서버는 `Revoked`로 답하고 끊는다.
 
 use serde::{Deserialize, Serialize};
 
 use crate::envelope::Envelope;
+use crate::handle::Tag;
 use crate::identity::PublicKey;
 use crate::revoke::Revocation;
 
 /// 입장 서명 앞에 붙이는 구분자.
 const JOIN_DOMAIN: &[u8] = b"jojal-join-v1\0";
+/// 로비 접속 서명 앞에 붙이는 구분자.
+const ONLINE_DOMAIN: &[u8] = b"jojal-online-v1\0";
 
 /// 클라이언트가 보내는 메시지.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +39,15 @@ pub enum ClientMessage {
     },
     /// 같은 방의 피어 `to`에게 봉투를 전달해 달라고 요청
     Relay { to: PublicKey, envelope: Envelope },
+    /// 로비에 들어가기 (방 대신). `signature`는 [`online_signing_bytes`]에 대한 서명이다.
+    Online {
+        protocol: u32,
+        peer: PublicKey,
+        nickname: String,
+        signature: String,
+    },
+    /// 로비에서 닉네임#태그로 사람 찾기
+    Find { nickname: String, tag: Tag },
     /// 잃어버린 기기의 키를 폐기해 달라고 요청 (입장 대신, 아무 키로나 보낼 수 있음)
     Revoke { revocation: Revocation },
 }
@@ -50,6 +66,14 @@ pub enum ServerMessage {
     PeerLeft { peer: PublicKey },
     /// 다른 피어가 보낸 봉투
     Relay { from: PublicKey, envelope: Envelope },
+    /// 로비에 들어옴. `server`는 서버가 켜질 때마다 정하는 임의 값 (같은 서버에 두 번 붙지 않게).
+    Online { server: String },
+    /// 찾은 결과. 받은 쪽은 키마다 태그를 직접 계산해 맞는지 확인해야 한다.
+    Found {
+        nickname: String,
+        tag: Tag,
+        keys: Vec<PublicKey>,
+    },
     /// 키 폐기를 받아들임
     Revoked { key: PublicKey },
     /// 요청을 처리하지 못함
@@ -91,6 +115,18 @@ pub fn join_signing_bytes(nonce: &str, room: &str, peer: &PublicKey) -> Vec<u8> 
     msg.extend_from_slice(nonce.as_bytes());
     msg.push(0);
     msg.extend_from_slice(room.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(peer.as_bytes());
+    msg
+}
+
+/// 로비에 들어갈 때 서명하는 바이트: `ONLINE_DOMAIN || nonce || 0 || 닉네임 || 0 || 공개키`.
+pub fn online_signing_bytes(nonce: &str, nickname: &str, peer: &PublicKey) -> Vec<u8> {
+    let mut msg = Vec::new();
+    msg.extend_from_slice(ONLINE_DOMAIN);
+    msg.extend_from_slice(nonce.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(nickname.as_bytes());
     msg.push(0);
     msg.extend_from_slice(peer.as_bytes());
     msg
