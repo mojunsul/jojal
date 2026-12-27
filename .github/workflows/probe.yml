@@ -19,10 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-latest]
-        refx: [main, feat/gpu-video-frames]
-        include:
-          - os: ubuntu-latest
-            refx: feat/gpu-video-frames
+        refx: [main, feat/gpu-video-frames, loop]
     steps:
       - uses: actions/checkout@v4
         with:
