@@ -1,6 +1,6 @@
 //! `jojal`: Jojal 명령줄 클라이언트.
 //!
-//! 1단계에서는 터미널에서 친구와 1:1 음성 통화를 한다.
+//! 터미널에서 친구와 통화(1:1, 최대 8명 그룹)하고 화면을 공유한다.
 //!
 //! ```text
 //! jojal id                                  내 공개키 보기
@@ -52,7 +52,7 @@ enum Command {
     /// 마이크와 스피커 목록을 보여준다
     Devices,
 
-    /// 친구와 1:1 음성 통화를 한다
+    /// 친구와 통화한다 (같은 방의 친구 모두와 연결, 최대 8명)
     Call(CallArgs),
 
     /// 공유할 수 있는 화면과 창 목록을 보여준다
@@ -290,7 +290,9 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
     if args.share {
         start_share(&handle);
     }
-    let received = std::sync::Arc::new(share::ReceiveCounter::default());
+    // 친구별로 받은 화면 프레임 수
+    let mut received: std::collections::BTreeMap<String, std::sync::Arc<share::ReceiveCounter>> =
+        Default::default();
     let mut probe = probe::ProcessProbe::new();
     let mut stats_tick =
         tokio::time::interval(std::time::Duration::from_secs(args.stats_every.max(1)));
@@ -302,8 +304,10 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
         tokio::select! {
             ev = events.recv() => {
                 let Some(ev) = ev else { break Ok(()) };
-                if let CallEvent::RemoteVideo(video) = ev {
-                    tokio::spawn(share::count_frames(video, received.clone()));
+                if let CallEvent::RemoteVideo { name, video } = ev {
+                    let counter = std::sync::Arc::new(share::ReceiveCounter::default());
+                    received.insert(name, counter.clone());
+                    tokio::spawn(share::count_frames(video, counter));
                     continue;
                 }
                 if let Some(code) = print_event(ev) {
@@ -334,21 +338,26 @@ async fn call(profile: &Profile, args: CallArgs) -> Result<()> {
                 }
             }
             _ = stats_tick.tick(), if args.stats_every > 0 => {
-                let stats = handle.stats().await.unwrap_or_default();
+                let peers = handle.stats().await.unwrap_or_default();
                 if let Some(c) = handle.share_counters() {
                     println!("[내 화면 캡처] 찍은 장 수 {} (캡처 {:.1}ms, 변환 {:.1}ms)", c.frames, c.capture_ms, c.convert_ms);
-                    if let Some(line) = stats.send_line() {
-                        println!("[내 화면 전송] {line}");
+                    for p in &peers {
+                        if let Some(line) = p.stats.send_line() {
+                            println!("[내 화면 → {}] {line}", p.name);
+                        }
                     }
                 }
-                if let Some(line) = received.report() {
-                    println!("[받는 화면] {line}");
-                    if let Some(line) = stats.recv_line() {
-                        println!("[받는 화면 수신] {line}");
+                for (name, counter) in &received {
+                    if let Some(line) = counter.report() {
+                        println!("[{name} 님 화면] {line}");
+                        let stats = peers.iter().find(|p| &p.name == name);
+                        if let Some(line) = stats.and_then(|p| p.stats.recv_line()) {
+                            println!("[{name} 님 화면 수신] {line}");
+                        }
                     }
                 }
                 if let Some((cpu, mem)) = probe.sample() {
-                    if handle.is_sharing() || received.has_frames() {
+                    if handle.is_sharing() || received.values().any(|c| c.has_frames()) {
                         println!("[이 프로그램] CPU {cpu:.0}% (코어 하나 = 100%), 메모리 {mem:.0}MB");
                     }
                 }
@@ -388,7 +397,7 @@ fn print_event(ev: CallEvent) -> Option<Result<()>> {
         }
         CallEvent::ChatReady { .. } => {}
         CallEvent::Chat { name, text } => println!("[{name}] {text}"),
-        CallEvent::RemoteAudio(_) | CallEvent::RemoteVideo(_) => {}
+        CallEvent::RemoteAudio { .. } | CallEvent::RemoteVideo { .. } => {}
         CallEvent::RemoteShare { name, sharing } => {
             if sharing {
                 println!("🖥️  {name} 님이 화면 공유를 시작했어요");

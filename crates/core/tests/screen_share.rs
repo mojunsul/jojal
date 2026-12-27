@@ -62,7 +62,7 @@ impl Peer {
             while let Some(ev) = self.events.recv().await {
                 self.log.push(format!("{ev:?}"));
                 let hit = pred(&ev);
-                if let CallEvent::RemoteVideo(v) = ev {
+                if let CallEvent::RemoteVideo { video: v, .. } = ev {
                     self.video = Some(v);
                 }
                 if hit {
@@ -169,7 +169,7 @@ async fn share_starts_streams_and_stops() {
     // 공유 전에는 영상 자리만 있고 프레임은 오지 않는다.
     if b.video.is_none() {
         b.wait("B 영상 자리", 10, |e| {
-            matches!(e, CallEvent::RemoteVideo(_))
+            matches!(e, CallEvent::RemoteVideo { .. })
         })
         .await;
     }
@@ -232,7 +232,7 @@ async fn share_starts_streams_and_stops() {
     .await;
     if a.video.is_none() {
         a.wait("A 영상 자리", 10, |e| {
-            matches!(e, CallEvent::RemoteVideo(_))
+            matches!(e, CallEvent::RemoteVideo { .. })
         })
         .await;
     }
@@ -297,7 +297,7 @@ async fn share_started_before_connecting_is_announced() {
     .await;
     if b.video.is_none() {
         b.wait("B 영상 자리", 10, |e| {
-            matches!(e, CallEvent::RemoteVideo(_))
+            matches!(e, CallEvent::RemoteVideo { .. })
         })
         .await;
     }
@@ -333,7 +333,7 @@ async fn full_hd_share_uses_h264_under_bitrate_cap() {
     .await;
     if b.video.is_none() {
         b.wait("B 영상 자리", 10, |e| {
-            matches!(e, CallEvent::RemoteVideo(_))
+            matches!(e, CallEvent::RemoteVideo { .. })
         })
         .await;
     }
@@ -343,11 +343,43 @@ async fn full_hd_share_uses_h264_under_bitrate_cap() {
 
     // 대역폭 추정이 올라갈 시간을 준 뒤, 비트레이트를 2초 간격으로 잰다.
     tokio::time::sleep(Duration::from_secs(6)).await;
-    let _ = a.handle.stats().await.unwrap();
-    let _ = b.handle.stats().await.unwrap();
+    let _ = a
+        .handle
+        .stats()
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+        .stats;
+    let _ = b
+        .handle
+        .stats()
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+        .stats;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    let sa = a.handle.stats().await.unwrap();
-    let sb = b.handle.stats().await.unwrap();
+    let sa = a
+        .handle
+        .stats()
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+        .stats;
+    let sb = b
+        .handle
+        .stats()
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+        .stats;
     println!("보내는 쪽: {:?}", sa.send_line());
     println!("받는 쪽: {:?}", sb.recv_line());
     let send = sa.video_send.expect("보내는 통계");
@@ -402,13 +434,21 @@ async fn codec_choice_is_negotiated() {
     a.handle.start_share(pattern(640, 360, 15)).unwrap();
     if b.video.is_none() {
         b.wait("B 영상 자리", 10, |e| {
-            matches!(e, CallEvent::RemoteVideo(_))
+            matches!(e, CallEvent::RemoteVideo { .. })
         })
         .await;
     }
     let (got, _, _) = watch(b.video.as_mut().unwrap(), 3).await;
     assert!(got > 10);
-    let sa = a.handle.stats().await.unwrap();
+    let sa = a
+        .handle
+        .stats()
+        .await
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+        .stats;
     let codec = sa.video_send.map(|s| s.codec).unwrap_or_default();
     assert!(codec.contains("VP8"), "VP8이어야 함: {codec}");
     a.handle.hang_up().await;

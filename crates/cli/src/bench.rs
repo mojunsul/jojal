@@ -140,8 +140,11 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
     let total = Duration::from_secs(args.seconds);
     while started.elapsed() < total {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let s = sender.stats().await.unwrap_or_default();
-        let r = receiver.stats().await.unwrap_or_default();
+        let first = |v: Vec<jojal_core::call::PeerStats>| {
+            v.into_iter().next().map(|p| p.stats).unwrap_or_default()
+        };
+        let s = first(sender.stats().await.unwrap_or_default());
+        let r = first(receiver.stats().await.unwrap_or_default());
         let sample = probe.sample();
         if started.elapsed() < WARMUP {
             continue;
@@ -271,7 +274,7 @@ async fn wait_connected(events: &mut UnboundedReceiver<CallEvent>) -> Result<()>
 /// 받는 쪽: 화면 프레임을 받아 세기만 한다.
 async fn receive(mut events: UnboundedReceiver<CallEvent>, count: tokio::sync::watch::Sender<u64>) {
     while let Some(ev) = events.recv().await {
-        if let CallEvent::RemoteVideo(mut video) = ev {
+        if let CallEvent::RemoteVideo { mut video, .. } = ev {
             let count = count.clone();
             tokio::spawn(async move {
                 while video.next_frame().await.is_some() {

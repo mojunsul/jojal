@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -124,13 +124,19 @@ impl SignalingClient {
         let (ev_tx, ev_rx) = mpsc::unbounded_channel::<SignalingEvent>();
         let mut guard = ReplayGuard::new(me, room);
         tokio::spawn(async move {
+            let mut pace = Pacer::new(SEND_RATE, SEND_BURST);
             let reason = loop {
+                let wait = pace.wait(Instant::now());
                 tokio::select! {
-                    out = out_rx.recv() => {
+                    // 서버의 초당 메시지 제한에 걸리면 그 메시지는 버려진다.
+                    // 8명 방에 들어가면 ICE 후보가 한꺼번에 수십 개 나오므로, 여기서 줄 세워 천천히 보낸다.
+                    _ = tokio::time::sleep(wait), if !wait.is_zero() => {}
+                    out = out_rx.recv(), if wait.is_zero() => {
                         let Some(out) = out else {
                             let _ = ws.close(None).await;
                             break "클라이언트가 닫음".to_owned();
                         };
+                        pace.take(Instant::now());
                         let text = serde_json::to_string(&out).expect("직렬화는 실패하지 않음");
                         if let Err(e) = ws.send(Message::text(text)).await {
                             break format!("보내기 실패: {e}");
@@ -166,6 +172,7 @@ impl SignalingClient {
                                 }
                             }
                             ServerMessage::Error { code, message } => {
+                                log::warn!("시그널링 서버 오류 {code:?}: {message}");
                                 SignalingEvent::ServerError { code, message }
                             }
                             ServerMessage::Challenge { .. } | ServerMessage::Welcome { .. } => continue,
@@ -225,6 +232,50 @@ impl SignalingClient {
     }
 }
 
+/// 보내는 속도: 서버 기본 제한(초당 20개, 한 번에 100개)보다 조금 낮게 잡는다.
+const SEND_RATE: f64 = 16.0;
+const SEND_BURST: f64 = 80.0;
+
+/// 토큰 통 방식으로 보내는 속도를 맞춘다.
+struct Pacer {
+    tokens: f64,
+    rate: f64,
+    burst: f64,
+    last: Instant,
+}
+
+impl Pacer {
+    fn new(rate: f64, burst: f64) -> Self {
+        Self {
+            tokens: burst,
+            rate,
+            burst,
+            last: Instant::now(),
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let gained = now.saturating_duration_since(self.last).as_secs_f64() * self.rate;
+        self.tokens = (self.tokens + gained).min(self.burst);
+        self.last = now;
+    }
+
+    /// 지금 하나를 보내려면 얼마나 기다려야 하는지 (0이면 바로 보내도 됨).
+    fn wait(&mut self, now: Instant) -> Duration {
+        self.refill(now);
+        if self.tokens >= 1.0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64((1.0 - self.tokens) / self.rate)
+        }
+    }
+
+    fn take(&mut self, now: Instant) {
+        self.refill(now);
+        self.tokens -= 1.0;
+    }
+}
+
 fn base64_session() -> Result<String> {
     let bytes = random_bytes::<12>()?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -244,5 +295,24 @@ where
             Message::Close(_) => bail!("서버가 연결을 닫음"),
             _ => continue,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacer_allows_burst_then_spaces_messages() {
+        let start = Instant::now();
+        let mut p = Pacer::new(10.0, 3.0);
+        for _ in 0..3 {
+            assert!(p.wait(start).is_zero());
+            p.take(start);
+        }
+        let wait = p.wait(start);
+        assert!(wait > Duration::from_millis(90) && wait <= Duration::from_millis(100));
+        // 0.1초 지나면 하나 더 보낼 수 있다.
+        assert!(p.wait(start + Duration::from_millis(101)).is_zero());
     }
 }
