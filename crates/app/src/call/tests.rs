@@ -1010,6 +1010,59 @@ fn blocking_and_removing_also_end_the_connection() {
 }
 
 #[test]
+fn blocking_or_removing_who_i_am_calling_stops_the_call() {
+    on_ui(|| {
+        for cmd in [
+            UiCommand::Block("나래".into()),
+            UiCommand::RemoveFriend("나래".into()),
+        ] {
+            let r = Rig::new();
+            r.send(call_friend());
+            r.wait("거는 중", |w| {
+                w.get_call_phase() == "in-call"
+                    && w.get_friends().row_data(0).unwrap().action == "ringing"
+            });
+            r.send(cmd);
+            r.idle();
+            r.wait_text("나래 님을 부르던 통화를 끝냈어요");
+            r.quit();
+        }
+    });
+}
+
+#[test]
+fn blocking_or_removing_one_of_many_keeps_calling_the_others() {
+    on_ui(|| {
+        for cmd in [
+            UiCommand::Block("나래".into()),
+            UiCommand::RemoveFriend("나래".into()),
+        ] {
+            let mut r = Rig::new();
+            r.state.friends.push(status("다솜", key(), Some(&r.url)));
+            r.tell(LobbyEvent::State(Box::new(r.state.clone())));
+            r.wait("친구 둘", |w| w.get_friends().row_count() == 2);
+            let actions = |w: &AppWindow| -> Vec<_> {
+                w.get_friends()
+                    .iter()
+                    .map(|f| f.action.to_string())
+                    .collect()
+            };
+            r.send(call_friend());
+            r.send(UiCommand::CallFriend {
+                name: "다솜".into(),
+                audio: AUDIO,
+                muted: false,
+            });
+            r.wait("둘 다 부름", |w| actions(w) == ["ringing", "ringing"]);
+            r.send(cmd);
+            r.wait("한 명만 부름", |w| actions(w) == ["invite", "ringing"]);
+            assert_eq!(r.w.get_call_phase(), "in-call");
+            r.quit();
+        }
+    });
+}
+
+#[test]
 fn the_host_sends_someone_out() {
     on_ui(|| {
         let r = Rig::new();
