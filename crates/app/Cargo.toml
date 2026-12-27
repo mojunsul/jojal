@@ -36,6 +36,10 @@ slint = { version = "1.19", default-features = false, features = [
     # "accessibility",
 ] }
 
+# Windows 알림 (전화, 친구 요청). Mac은 osascript, Linux는 notify-send를 써서 의존성이 없다.
+[target.'cfg(windows)'.dependencies]
+tauri-winrt-notification = "0.9"
+
 [build-dependencies]
 slint-build = "1.19"
 

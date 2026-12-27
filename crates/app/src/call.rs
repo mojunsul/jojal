@@ -4,28 +4,53 @@
 //! 둘 사이는 채널(UI → 엔진)과 `upgrade_in_event_loop`(엔진 → UI)로만 오간다.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jojal_core::call::{start_call, AudioMode, CallConfig, CallEvent, CallHandle};
 use jojal_core::capture::CaptureConfig;
+use jojal_core::lobby::{
+    new_room, start_lobby, CallPlace, IncomingCall, LobbyEvent, LobbyHandle, LobbyOptions,
+    LobbyState, RingResult,
+};
 use jojal_core::media_key::MediaEncryption;
 use jojal_core::profile::Profile;
 use jojal_core::Identity;
 use slint::{Model, VecModel, Weak};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
+use crate::friends::{self, CallView};
+use crate::notify;
 use crate::share::{show_remote, RemoteSlot};
-use crate::{AppWindow, ChatLine, FriendItem, PeerItem};
+use crate::{AppWindow, ChatLine, PeerItem};
 
 /// UI가 통화 조종 태스크에 보내는 일.
 #[derive(Debug)]
 pub enum UiCommand {
+    /// 서버 주소와 방 이름을 직접 정해 통화를 시작한다 (설정의 직접 연결)
     Start {
         server_url: String,
         room: String,
         audio: AudioMode,
         muted: bool,
     },
+    /// 친구에게 전화를 건다. 이미 통화 중이면 이 통화로 부른다.
+    CallFriend {
+        name: String,
+        audio: AudioMode,
+        muted: bool,
+    },
+    /// 걸려 온 전화를 받거나 거절한다
+    AnswerCall {
+        call: String,
+        accept: bool,
+        audio: AudioMode,
+        muted: bool,
+    },
+    /// 앱을 닫는다: 통화를 끊고 친구들에게 꺼진다고 알린 뒤 태스크를 끝낸다
+    Quit,
+    /// 친구 목록에서 지운다 (통화 중이면 연결도 끊는다)
+    RemoveFriend(String),
     HangUp,
     SetMuted(bool),
     /// 친구를 내보낸다 (방장만, 이름으로)
@@ -37,16 +62,168 @@ pub enum UiCommand {
     StopShare,
 }
 
-/// 통화 조종 태스크를 시작하고, 일을 보낼 입구를 돌려준다.
+/// 통화 조종 태스크와 로비를 시작하고, 일을 보낼 입구를 돌려준다.
+/// 끝낼 때는 [`UiCommand::Quit`]을 보내고 태스크를 기다린다.
 pub fn spawn_controller(
     rt: &tokio::runtime::Handle,
     window: Weak<AppWindow>,
     identity: Arc<Identity>,
     profile: Profile,
-) -> mpsc::UnboundedSender<UiCommand> {
+) -> anyhow::Result<(
+    mpsc::UnboundedSender<UiCommand>,
+    LobbyHandle,
+    JoinHandle<()>,
+)> {
     let (tx, rx) = mpsc::unbounded_channel();
-    rt.spawn(run(rx, window, identity, profile));
-    tx
+    let _in_runtime = rt.enter();
+    let (lobby, lobby_events) = start_lobby(
+        identity.clone(),
+        profile.clone(),
+        LobbyOptions {
+            default_nickname: friends::default_nickname(),
+            ..LobbyOptions::default()
+        },
+    )?;
+    let task = rt.spawn(run(
+        rx,
+        window,
+        identity,
+        profile,
+        lobby.clone(),
+        lobby_events,
+    ));
+    Ok((tx, lobby, task))
+}
+
+/// 지금 통화와 전화의 상황. 바뀌면 화면과 로비에 알린다.
+struct Phone {
+    window: Weak<AppWindow>,
+    lobby: LobbyHandle,
+    state: Option<LobbyState>,
+    incoming: Vec<IncomingCall>,
+    /// 지금 통화의 서버와 방
+    place: Option<(String, String)>,
+    /// 친구에게 건(또는 받은) 통화인지. 이런 통화는 혼자 남으면 저절로 끝난다.
+    by_phone: bool,
+    view: CallView,
+    /// 전화를 받아(또는 상대가 받아) 연결을 기다리는 친구와 그만 기다릴 시각
+    joining: Vec<(String, Instant)>,
+}
+
+impl Phone {
+    /// 받기로 한 친구와 연결되기를 기다린다. 그동안은 부르는 중으로 보인다.
+    fn expect(&mut self, name: &str) {
+        self.joining.retain(|(n, _)| n != name);
+        self.joining
+            .push((name.to_owned(), Instant::now() + JOIN_PATIENCE));
+        if !self.view.ringing.iter().any(|n| n == name) {
+            self.view.ringing.push(name.to_owned());
+        }
+        self.render();
+    }
+
+    /// 끝내 연결되지 않은 사람은 그만 기다린다. 그런 사람이 있었으면 true.
+    fn give_up_waiting(&mut self) -> bool {
+        let now = Instant::now();
+        let late: Vec<String> = self
+            .joining
+            .iter()
+            .filter(|(_, at)| *at <= now)
+            .map(|(n, _)| n.clone())
+            .collect();
+        if late.is_empty() {
+            return false;
+        }
+        self.joining.retain(|(n, _)| !late.contains(n));
+        self.view.ringing.retain(|n| !late.contains(n));
+        self.render();
+        true
+    }
+
+    fn render(&self) {
+        let Some(state) = self.state.clone() else {
+            return;
+        };
+        let (view, incoming) = (self.view.clone(), self.incoming.clone());
+        ui(&self.window, move |w| {
+            friends::render(w, &state, &view, &incoming)
+        });
+    }
+
+    /// 통화가 시작됨.
+    fn started(&mut self, server: String, room: String, by_phone: bool) {
+        self.place = Some((server, room));
+        self.by_phone = by_phone;
+        self.view = CallView {
+            in_call: true,
+            ..CallView::default()
+        };
+        self.tell_lobby();
+    }
+
+    fn ended(&mut self) {
+        self.place = None;
+        self.joining.clear();
+        self.view = CallView::default();
+        self.lobby.set_call(None);
+        self.render();
+    }
+
+    fn tell_lobby(&self) {
+        if let Some((server, room)) = &self.place {
+            self.lobby.set_call(Some(CallPlace {
+                server: server.clone(),
+                room: room.clone(),
+                members: self.view.members.clone(),
+            }));
+        }
+        self.render();
+    }
+
+    fn ring(&mut self, name: &str) {
+        if !self.view.ringing.iter().any(|n| n == name) {
+            self.view.ringing.push(name.to_owned());
+        }
+        self.lobby.ring(name);
+        self.render();
+    }
+
+    fn connected(&mut self, name: &str) {
+        self.joining.retain(|(n, _)| n != name);
+        self.view.ringing.retain(|n| n != name);
+        if !self.view.members.iter().any(|n| n == name) {
+            self.view.members.push(name.to_owned());
+        }
+        self.tell_lobby();
+    }
+
+    fn left(&mut self, name: &str) {
+        self.view.members.retain(|n| n != name);
+        self.tell_lobby();
+    }
+
+    /// 전화로 시작한 통화에 나만 남았고 부르는 사람도 없는지.
+    fn alone(&self) -> bool {
+        self.place.is_some()
+            && self.by_phone
+            && self.view.members.is_empty()
+            && self.view.ringing.is_empty()
+    }
+
+    /// 통화하던 서버가 꺼졌다. 같은 주소에 새 서버가 떠도 그 방은 없으므로 더는 부를 수 없게 한다.
+    fn server_lost(&mut self) {
+        if let Some((server, _)) = &mut self.place {
+            server.clear();
+        }
+        self.view.ringing.clear();
+        self.joining.clear();
+        self.tell_lobby();
+    }
+
+    fn server_of(&self, name: &str) -> Option<String> {
+        let friends = &self.state.as_ref()?.friends;
+        friends.iter().find(|f| f.name == name)?.server.clone()
+    }
 }
 
 async fn run(
@@ -54,8 +231,22 @@ async fn run(
     window: Weak<AppWindow>,
     identity: Arc<Identity>,
     profile: Profile,
+    lobby: LobbyHandle,
+    mut lobby_events: mpsc::UnboundedReceiver<LobbyEvent>,
 ) {
-    let mut call: Option<(CallHandle, mpsc::UnboundedReceiver<CallEvent>)> = None;
+    let mut phone = Phone {
+        window: window.clone(),
+        lobby: lobby.clone(),
+        state: None,
+        incoming: vec![],
+        place: None,
+        by_phone: false,
+        view: CallView::default(),
+        joining: vec![],
+    };
+    // 마지막으로 쓴 소리 설정 (동시에 전화를 걸어 상대 방으로 옮겨 갈 때 다시 쓴다)
+    let mut last_audio: Option<(AudioMode, bool)> = None;
+    let mut call: Call = None;
     let remote = RemoteSlot::new(window.clone());
     // 상대가 공유 중인지 (통계를 읽을지 정할 때 쓴다)
     let mut remote_sharing = false;
@@ -72,11 +263,67 @@ async fn run(
             cmd = commands.recv() => {
                 let Some(cmd) = cmd else { break };
                 match cmd {
+                    UiCommand::Quit => break,
                     UiCommand::Start { server_url, room, audio, muted } => {
                         if call.is_some() {
                             continue;
                         }
-                        call = start(&window, &identity, &profile, server_url, room, audio, muted).await;
+                        call = start(&window, &identity, &profile, &server_url, &room, audio, muted).await;
+                        if call.is_some() {
+                            phone.started(server_url, room, false);
+                        }
+                    }
+                    UiCommand::CallFriend { name, audio, muted } => {
+                        if call.is_none() {
+                            let Some(server) = phone.server_of(&name) else {
+                                ui(&window, move |w| w.set_status_text(format!("{name} 님의 앱이 지금 꺼져 있어요").into()));
+                                continue;
+                            };
+                            let Ok(room) = new_room() else { continue };
+                            last_audio = Some((audio.clone(), muted));
+                            call = start(&window, &identity, &profile, &server, &room, audio, muted).await;
+                            if call.is_none() {
+                                continue;
+                            }
+                            phone.started(server, room, true);
+                        }
+                        phone.ring(&name);
+                        ui(&window, move |w| {
+                            let text: slint::SharedString = format!("{name} 님을 부르는 중...").into();
+                            w.set_status_text(text.clone());
+                            w.set_idle_text(text);
+                        });
+                    }
+                    UiCommand::AnswerCall { call: id, accept, audio, muted } => {
+                        let Some(pos) = phone.incoming.iter().position(|c| c.call == id) else { continue };
+                        let info = phone.incoming.remove(pos);
+                        phone.render();
+                        if !accept {
+                            lobby.answer_call(&id, false);
+                            continue;
+                        }
+                        if let Some((handle, _)) = call.take() {
+                            handle.hang_up().await;
+                            remote_sharing = false;
+                            remote.clear();
+                            ui(&window, |w| { reset_share(w); reset_peer(w); });
+                            phone.ended();
+                        }
+                        last_audio = Some((audio.clone(), muted));
+                        call = start(&window, &identity, &profile, &info.server, &info.room, audio, muted).await;
+                        // 통화를 준비하지 못했으면(마이크가 없는 등) 상대가 기다리지 않게 거절로 답한다.
+                        lobby.answer_call(&id, call.is_some());
+                        if call.is_some() {
+                            phone.started(info.server, info.room, true);
+                            phone.expect(&info.name);
+                        }
+                    }
+                    UiCommand::RemoveFriend(name) => {
+                        let key = phone.state.as_ref().and_then(|s| s.friends.iter().find(|f| f.name == name)).map(|f| f.key);
+                        lobby.remove_friend(&name);
+                        if let (Some((handle, _)), Some(key)) = (&call, key) {
+                            let _ = handle.block(key);
+                        }
                     }
                     UiCommand::HangUp => {
                         if let Some((handle, _)) = call.take() {
@@ -84,6 +331,7 @@ async fn run(
                         }
                         remote_sharing = false;
                         remote.clear();
+                        phone.ended();
                         ui(&window, |w| {
                             reset_share(w);
                             reset_peer(w);
@@ -123,31 +371,12 @@ async fn run(
                         }
                     }
                     UiCommand::Block(name) => {
-                        let result = profile.load_friends().and_then(|mut f| {
-                            let key = f.block(&name)?;
-                            profile.save_friends(&f)?;
-                            Ok((key, f))
-                        });
-                        match result {
-                            Ok((key, friends)) => {
-                                if let Some((handle, _)) = &call {
-                                    let _ = handle.block(key);
-                                }
-                                let items: Vec<(String, String)> = friends
-                                    .friends
-                                    .iter()
-                                    .map(|f| (f.name.clone(), format!("{}…", f.key.short())))
-                                    .collect();
-                                ui(&window, move |w| {
-                                    let model: Vec<FriendItem> = items
-                                        .iter()
-                                        .map(|(n, k)| FriendItem { name: n.into(), short_key: k.into() })
-                                        .collect();
-                                    w.set_friends(std::rc::Rc::new(VecModel::from(model)).into());
-                                    w.set_status_text(format!("{name} 님을 차단했어요. 친구 목록에서도 뺐어요").into());
-                                });
+                        let key = phone.state.as_ref().and_then(|s| s.friends.iter().find(|f| f.name == name)).map(|f| f.key);
+                        if let Some(key) = key {
+                            lobby.block(key);
+                            if let Some((handle, _)) = &call {
+                                let _ = handle.block(key);
                             }
-                            Err(e) => ui(&window, move |w| w.set_status_text(format!("차단하지 못했어요: {e:#}").into())),
                         }
                     }
                     UiCommand::StopShare => {
@@ -164,7 +393,88 @@ async fn run(
                     }
                 }
             }
+            ev = lobby_events.recv() => {
+                let Some(ev) = ev else { break };
+                match ev {
+                    LobbyEvent::State(state) => {
+                        phone.state = Some(*state);
+                        phone.render();
+                    }
+                    LobbyEvent::IncomingCall(info) => {
+                        notify::show(format!("{} 님의 전화", info.name), "Jojal에서 받을 수 있어요");
+                        phone.incoming.push(info);
+                        phone.render();
+                    }
+                    LobbyEvent::CallMissed { call: id, name } => {
+                        if phone.incoming.iter().any(|c| c.call == id) {
+                            phone.incoming.retain(|c| c.call != id);
+                            notify::show("받지 못한 전화", format!("{name} 님"));
+                            say(&window, format!("{name} 님의 전화를 받지 못했어요"));
+                            phone.render();
+                        }
+                    }
+                    LobbyEvent::MissedWhileBusy { name } => {
+                        notify::show("통화 중에 온 전화", format!("{name} 님"));
+                        say(&window, format!("통화 중에 {name} 님이 전화했어요. 친구 목록에서 부를 수 있어요"));
+                    }
+                    LobbyEvent::Ring { name, result } => {
+                        let text = match result {
+                            RingResult::Accepted => format!("{name} 님이 받았어요. 연결하는 중..."),
+                            RingResult::Declined => format!("{name} 님이 받지 않았어요"),
+                            RingResult::Busy => format!("{name} 님은 다른 통화 중이에요"),
+                            RingResult::NoAnswer => format!("{name} 님이 응답하지 않아요"),
+                            RingResult::Offline => format!("{name} 님의 앱이 지금 꺼져 있어요"),
+                            RingResult::Unreachable => format!("{name} 님은 이 통화로 부를 수 없어요. 끊고 새로 걸어 주세요"),
+                        };
+                        if result == RingResult::Accepted {
+                            phone.expect(&name);
+                        } else {
+                            phone.view.ringing.retain(|n| *n != name);
+                            phone.render();
+                        }
+                        say(&window, text.clone());
+                        if phone.alone() {
+                            finish(&mut call, &mut phone, &window, &remote, text).await;
+                            remote_sharing = false;
+                        }
+                    }
+                    LobbyEvent::JoinInstead(info) => {
+                        // 서로 동시에 걸었다. 내 방을 닫고 상대 방으로 간다.
+                        let Some((audio, muted)) = last_audio.clone() else { continue };
+                        if let Some((handle, _)) = call.take() {
+                            handle.hang_up().await;
+                        }
+                        phone.incoming.retain(|c| c.key != info.key);
+                        call = start(&window, &identity, &profile, &info.server, &info.room, audio, muted).await;
+                        if call.is_some() {
+                            phone.started(info.server, info.room, true);
+                            phone.expect(&info.name);
+                        } else {
+                            phone.ended();
+                        }
+                    }
+                    LobbyEvent::FriendAdded { name, key } => {
+                        if let Some((handle, _)) = &call {
+                            let _ = handle.add_friend(&name, key);
+                        }
+                        notify::show("친구가 됐어요", format!("{name} 님"));
+                        say(&window, format!("{name} 님과 친구가 됐어요"));
+                    }
+                    LobbyEvent::Request(p) => {
+                        notify::show("친구 요청", format!("{} 님이 친구가 되고 싶어 해요", p.handle));
+                    }
+                    LobbyEvent::Introduced(p) => {
+                        notify::show("같은 통화에 있는 사람", format!("{} 님과 친구가 되면 서로 들려요", p.handle));
+                    }
+                    LobbyEvent::Notice(text) => say(&window, text),
+                }
+            }
             _ = stats_tick.tick() => {
+                if phone.give_up_waiting() && phone.alone() {
+                    let text = "연결하지 못했어요. 잠시 뒤 다시 걸어 보세요".to_owned();
+                    finish(&mut call, &mut phone, &window, &remote, text).await;
+                    remote_sharing = false;
+                }
                 let Some((handle, _)) = &call else { continue };
                 let peers = handle.stats().await.unwrap_or_default();
                 let secure: Vec<(String, bool)> = peers
@@ -204,6 +514,7 @@ async fn run(
                     }
                     Some(ev) => {
                         let stopped = matches!(ev, CallEvent::Stopped { .. });
+                        let mut someone_left = None;
                         match &ev {
                             CallEvent::RemoteShare { name, sharing } => {
                                 remote.set_sharing(name, *sharing);
@@ -222,7 +533,22 @@ async fn run(
                             }
                             _ => {}
                         }
-                        show_event(&window, ev);
+                        match &ev {
+                            CallEvent::Connected { name, .. } => phone.connected(name),
+                            CallEvent::ServerLost => phone.server_lost(),
+                            CallEvent::ConnectionLost { name, .. } => phone.left(name),
+                            CallEvent::PeerLeft { name }
+                            | CallEvent::PeerKicked { name, .. }
+                            | CallEvent::PeerBlocked { name } => {
+                                phone.left(name);
+                                someone_left = Some(name.clone());
+                            }
+                            _ => {}
+                        }
+                        // 전화를 거는 동안에는 "부르는 중" 안내를 그대로 둔다.
+                        if !(phone.by_phone && matches!(ev, CallEvent::WaitingForFriend)) {
+                            show_event(&window, ev);
+                        }
                         let showing = remote_sharing;
                         let sharer = remote.sharer().unwrap_or_default();
                         ui(&window, move |w| {
@@ -234,10 +560,17 @@ async fn run(
                         });
                         if stopped {
                             call = None;
+                            phone.ended();
+                        }
+                        if let Some(name) = someone_left.filter(|_| phone.alone()) {
+                            let text = format!("{name} 님이 나가서 통화가 끝났어요");
+                            finish(&mut call, &mut phone, &window, &remote, text).await;
+                            remote_sharing = false;
                         }
                     }
                     None => {
                         call = None;
+                        phone.ended();
                         ui(&window, |w| w.set_call_phase("idle".into()));
                     }
                 }
@@ -247,17 +580,49 @@ async fn run(
     if let Some((handle, _)) = call.take() {
         handle.hang_up().await;
     }
+    lobby.shutdown().await;
+}
+
+/// 전화를 받은 뒤 연결될 때까지 기다리는 시간.
+const JOIN_PATIENCE: Duration = Duration::from_secs(40);
+
+type Call = Option<(CallHandle, mpsc::UnboundedReceiver<CallEvent>)>;
+
+/// 통화를 끝내고 까닭을 보여 준다.
+async fn finish(
+    call: &mut Call,
+    phone: &mut Phone,
+    window: &Weak<AppWindow>,
+    remote: &RemoteSlot,
+    why: String,
+) {
+    if let Some((handle, _)) = call.take() {
+        handle.hang_up().await;
+    }
+    remote.clear();
+    phone.ended();
+    ui(window, move |w| {
+        reset_share(w);
+        reset_peer(w);
+        w.set_call_phase("idle".into());
+        w.set_status_text(why.into());
+    });
+}
+
+/// 상태 줄에 한마디 보여 준다.
+fn say(window: &Weak<AppWindow>, text: String) {
+    ui(window, move |w| w.set_status_text(text.into()));
 }
 
 async fn start(
     window: &Weak<AppWindow>,
     identity: &Arc<Identity>,
     profile: &Profile,
-    server_url: String,
-    room: String,
+    server_url: &str,
+    room: &str,
     audio: AudioMode,
     muted: bool,
-) -> Option<(CallHandle, mpsc::UnboundedReceiver<CallEvent>)> {
+) -> Call {
     let fail = |msg: String| {
         ui(window, move |w| {
             w.set_call_phase("idle".into());
@@ -267,7 +632,7 @@ async fn start(
     let friends = match profile.load_friends() {
         Ok(f) if !f.friends.is_empty() => f,
         Ok(_) => {
-            fail("친구가 없어요. 왼쪽에서 친구 공개키를 먼저 추가하세요".into());
+            fail("친구가 없어요. 왼쪽에서 친구를 먼저 추가하세요".into());
             return None;
         }
         Err(e) => {
@@ -280,8 +645,8 @@ async fn start(
         w.set_status_text("서버에 접속하는 중...".into());
     });
     let config = CallConfig {
-        server_url,
-        room: room.clone(),
+        server_url: server_url.to_owned(),
+        room: room.to_owned(),
         ice_servers: vec![],
         audio,
         share: Default::default(),
@@ -292,9 +657,9 @@ async fn start(
             if muted {
                 let _ = handle.set_muted(true);
             }
-            ui(window, move |w| {
+            ui(window, |w| {
                 w.set_call_phase("in-call".into());
-                w.set_status_text(format!("방 '{room}'에 들어왔어요").into());
+                w.set_status_text("통화를 시작했어요".into());
             });
             Some((handle, events))
         }
@@ -319,14 +684,11 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
             w.set_status_text("친구를 기다리는 중...".into());
             w.set_idle_text("친구를 기다리는 중".into());
         }),
-        CallEvent::StrangerIgnored { key } => {
-            let short = key.short();
-            ui(window, move |w| {
-                w.set_status_text(
-                    format!("친구 목록에 없는 키({short}…)가 방에 있어요. 연결하지 않아요").into(),
-                )
-            });
-        }
+        CallEvent::StrangerIgnored { .. } => ui(window, |w| {
+            w.set_status_text(
+                "아직 친구가 아닌 사람이 통화에 있어요. 서로 친구가 되면 들려요".into(),
+            )
+        }),
         CallEvent::Connecting { name } => ui(window, move |w| {
             upsert_peer(w, &name, "연결하는 중", false);
             w.set_status_text(format!("{name} 님과 연결하는 중...").into());
@@ -404,6 +766,11 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         }),
         // 포워더를 거쳐 오는 화면은 공유한 사람 이름의 RemoteVideo로 따로 오므로 여기서 할 일은 없다.
         CallEvent::RelayPlan { .. } => {}
+        CallEvent::ServerLost => ui(window, |w| {
+            w.set_status_text(
+                "서버가 꺼졌어요. 이어진 통화는 계속되지만 새로 부를 수는 없어요".into(),
+            )
+        }),
         CallEvent::Warning(msg) => ui(window, move |w| w.set_status_text(msg.into())),
         CallEvent::Stopped { reason } => ui(window, move |w| {
             reset_share(w);
