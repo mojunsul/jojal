@@ -14,8 +14,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
-        order: [old, new]
+        os: [ubuntu-latest]
+        order: [mutants]
         part: [0]
     defaults:
       run:
@@ -37,5 +37,4 @@ jobs:
           sudo bash llvm.sh 21
           echo "CC=clang-21" >> "$GITHUB_ENV"
           echo "CXX=clang++-21" >> "$GITHUB_ENV"
-      - run: cargo test -p jojal-core --test screen_share --no-run
       - run: bash .github/probe.sh ${{ matrix.order }} ${{ matrix.part }}
