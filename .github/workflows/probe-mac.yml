@@ -1,0 +1,27 @@
+name: probe-mac
+on:
+  push:
+    branches: ['probe/**']
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: build
+        run: cargo build --release -p jojal-cli
+      - name: share-bench
+        shell: bash
+        run: |
+          b=target/release/jojal
+          for c in h264 vp8; do
+            for s in 1920x1080 1280x720; do
+              echo "===== $c $s"
+              $b share-bench --share-source test --share-codec $c --share-max $s --seconds 15 2>&1 | grep -v dcsctp | tail -n 40 || true
+            done
+          done
