@@ -64,6 +64,8 @@ const STRANGER_BURST: f64 = 10.0;
 const DISCOVERY_WAIT: Duration = Duration::from_millis(700);
 const DISCOVERY_EVERY: Duration = Duration::from_secs(15);
 const DISCOVERY_RETRY: Duration = Duration::from_secs(1);
+/// 같은 집에서 찾아 저절로 붙는 서버 수. 누군가 가짜 서버를 계속 늘려도 접속이 끝없이 늘지 않게 한다.
+const MAX_LAN_CONNS: usize = 8;
 /// 서버가 이만큼 아무 말이 없으면 끊긴 것으로 본다 (서버는 20초마다 ping을 보낸다).
 const SERVER_SILENCE: Duration = Duration::from_secs(50);
 
@@ -686,7 +688,8 @@ impl Lobby {
                 .values()
                 .any(|c| c.server.as_deref() == Some(&f.id) || c.url == f.url)
                 || self.host.as_ref().is_some_and(|h| h.id == f.id);
-            if !known {
+            let lan_conns = self.conns.values().filter(|c| !c.manual).count();
+            if !known && lan_conns < MAX_LAN_CONNS {
                 self.connect(f.url, false);
             }
         }
@@ -847,6 +850,10 @@ impl Lobby {
         }
         if now >= self.next_presence {
             self.next_presence = now + PRESENCE_EVERY;
+            // 터미널(`jojal`)에서 차단하거나 키를 폐기했을 수 있으므로 친구 목록을 다시 읽는다.
+            if let Ok(friends) = self.profile.load_friends() {
+                self.friends = friends;
+            }
             for key in self.friend_keys() {
                 // 아직 모르는 친구에게는 답을 달라고 한다.
                 let reply = self.reachable(&key).is_none();
@@ -1149,24 +1156,34 @@ impl Lobby {
                 }
             } else {
                 self.reply_ring(conn, from, call, RingAnswer::Busy);
-                self.emit(LobbyEvent::MissedWhileBusy { name: info.name });
+                if !self.rings_too_often(from) {
+                    self.emit(LobbyEvent::MissedWhileBusy { name: info.name });
+                }
             }
             return;
         }
+        if self.rings_too_often(from) {
+            self.reply_ring(conn, from, call, RingAnswer::Declined);
+            return;
+        }
+        self.incoming.push(Incoming {
+            info: info.clone(),
+            conn,
+            heard: Instant::now(),
+        });
+        self.emit(LobbyEvent::IncomingCall(info));
+    }
+
+    /// 이 친구가 새 전화를 너무 자주 거는지. 아니면 이번 전화를 세어 둔다.
+    fn rings_too_often(&mut self, from: PublicKey) -> bool {
         let now = Instant::now();
         let log = self.ring_log.entry(from).or_default();
         log.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
         if log.len() >= RINGS_PER_MINUTE {
-            self.reply_ring(conn, from, call, RingAnswer::Declined);
-            return;
+            return true;
         }
         log.push_back(now);
-        self.incoming.push(Incoming {
-            info: info.clone(),
-            conn,
-            heard: now,
-        });
-        self.emit(LobbyEvent::IncomingCall(info));
+        false
     }
 
     fn reply_ring(&mut self, conn: u64, to: PublicKey, call: String, answer: RingAnswer) {

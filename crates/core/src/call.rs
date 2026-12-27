@@ -51,8 +51,8 @@ use crate::capture::{CaptureConfig, CaptureEvent, CaptureSnapshot};
 use crate::media_key::{encode_hex, MediaEncryption, MediaKeys};
 use crate::profile::{Friend, Friends};
 use crate::quality::{
-    codec_order, encoder_info_from, receiver_video_codecs, sort_codecs, summarize, CallStats,
-    EncoderInfo, ShareSettings, StatsHistory,
+    encoder_info_from, receiver_video_codecs, screen_codecs, summarize, CallStats, EncoderInfo,
+    ShareSettings, StatsHistory,
 };
 mod forward;
 mod probe;
@@ -1133,7 +1133,7 @@ impl Engine {
             return;
         }
         let size = match &body {
-            SignalBody::Offer { sdp } | SignalBody::Answer { sdp } => sdp.len(),
+            SignalBody::Offer { sdp, .. } | SignalBody::Answer { sdp } => sdp.len(),
             SignalBody::Candidate { candidate, .. } => candidate.len(),
             SignalBody::Bye => {
                 self.held.remove(&from);
@@ -1438,7 +1438,7 @@ impl Engine {
         body: SignalBody,
     ) -> Result<()> {
         match body {
-            SignalBody::Offer { sdp } => {
+            SignalBody::Offer { sdp, prefer } => {
                 if self.i_offer_to(&from) {
                     bail!("내가 제안하는 쪽인데 상대가 제안을 보냄 (버전이 다를 수 있음)");
                 }
@@ -1453,6 +1453,13 @@ impl Engine {
                 }
                 self.retry.remove(&from);
                 let pc = self.new_session(from, false)?;
+                // 응답하는 쪽은 상대 제안에 적힌 순서로 보낸다. 내가 화면 공유 코덱을 직접 골랐으면
+                // 제안에서 그 코덱을 맨 앞으로 옮겨 그 코덱으로 보내게 한다 (내 쪽에서만 바꾸는 사본).
+                let offered = crate::quality::sdp_video_codecs(&sdp);
+                let sdp = match self.share_settings.codec.sdp_name() {
+                    Some(mine) => crate::quality::move_video_codec_first(&sdp, mine),
+                    None => sdp,
+                };
                 let offer = SessionDescription::parse(&sdp, SdpType::Offer)
                     .map_err(|e| anyhow!("제안 SDP 해석 실패: {e:?}"))?;
                 pc.set_remote_description(offer)
@@ -1460,7 +1467,7 @@ impl Engine {
                     .map_err(|e| anyhow!("원격 SDP 설정 실패: {e:?}"))?;
                 self.set_remote_session(&from, &session);
                 self.add_audio_track(&from, &pc)?;
-                self.add_screen_track(&from, &pc)?;
+                self.add_screen_track(&from, &pc, Some((prefer.as_deref(), &offered)))?;
                 self.open_control_channel(&from, &pc)?;
                 let answer = pc
                     .create_answer(Default::default())
@@ -1575,7 +1582,14 @@ impl Engine {
     ///
     /// 모든 연결의 트랙이 같은 영상 소스를 쓴다. 공유하지 않을 때는 소스에 프레임이 들어가지 않아
     /// 영상 데이터가 나가지 않는다. 연결마다 인코더가 따로 있어서, 친구마다 그 회선에 맞는 화질로 간다.
-    fn add_screen_track(&mut self, peer: &PublicKey, pc: &PeerConnection) -> Result<()> {
+    ///
+    /// `offer`는 내가 응답하는 쪽일 때 상대가 고른 코덱과 제안에 든 코덱 이름이다 ([`screen_codecs`]).
+    fn add_screen_track(
+        &mut self,
+        peer: &PublicKey,
+        pc: &PeerConnection,
+        offer: Option<(Option<&str>, &[String])>,
+    ) -> Result<()> {
         let track = self
             .factory
             .create_video_track("jojal-screen", self.share.source.clone());
@@ -1584,9 +1598,13 @@ impl Engine {
         let sender = pc
             .add_track(MediaStreamTrack::Video(track), &["jojal"])
             .map_err(|e| anyhow!("화면 공유 트랙 추가 실패: {e:?}"))?;
-        // 먼저 쓸 코덱 순서를 정한다. 두 기기가 협상해서 실제 코덱을 고른다.
-        let order = codec_order(self.share_settings.codec, &self.encoders);
-        let codecs = sort_codecs(receiver_video_codecs(&self.factory), &order);
+        // 코덱 순서를 정한다. 두 기기가 협상해서 실제 코덱을 고른다.
+        let codecs = screen_codecs(
+            receiver_video_codecs(&self.factory),
+            self.share_settings.codec,
+            &self.encoders,
+            offer,
+        );
         let transceiver = pc
             .transceivers()
             .into_iter()
@@ -1845,7 +1863,7 @@ impl Engine {
     async fn start_offer(&mut self, peer: PublicKey) -> Result<()> {
         let pc = self.new_session(peer, true)?;
         self.add_audio_track(&peer, &pc)?;
-        self.add_screen_track(&peer, &pc)?;
+        self.add_screen_track(&peer, &pc, None)?;
         let dc = pc
             .create_data_channel("jojal", DataChannelInit::default())
             .map_err(|e| anyhow!("데이터 채널 만들기 실패: {e:?}"))?;
@@ -1868,6 +1886,7 @@ impl Engine {
                 peer,
                 SignalBody::Offer {
                     sdp: offer.to_string(),
+                    prefer: self.share_settings.codec.sdp_name().map(str::to_owned),
                 },
             )
             .context("제안 보내기 실패")

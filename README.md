@@ -31,12 +31,29 @@ crates/
   cli/         jojal-cli: 터미널에서 1:1 음성 통화와 화면 공유, 캡처·화면 공유 측정 (실행 파일 이름 `jojal`)
   app/         jojal-app: Slint 데스크톱 앱. 통화 화면, 화면 공유, 1080p 영상 표시 측정
   signaling/   jojal-signaling: 서버 PC에서 돌릴 시그널링 서버 (libwebrtc 없이 가볍게 빌드됨)
+deploy/signaling/          서버 PC에 시그널링 서버를 설치하고 업데이트하는 스크립트와 systemd 서비스
 spikes/libwebrtc-p2p/      1단계 첫 확인: LiveKit 서버 없이 libwebrtc P2P가 되는지 본 실험
 .github/workflows/ci.yml   macOS, Windows, Linux 빌드·테스트와 의존성 취약점 검사
+.github/workflows/signaling-release.yml   서버 PC가 받아 쓸 서버 실행 파일을 만들어 릴리스에 올림
 ```
 
 앱(`crates/app`)은 화면을 그리는 일만 하고 나머지는 모두 `jojal-core`가 맡기 때문에,
 UI를 바꾸거나 모바일로 옮겨도 코어는 그대로 씁니다. 화면 모양은 `crates/app/ui/app.slint` 한 파일에 있습니다.
+
+## 앱 빌드하고 켜기 (Mac, Windows)
+
+[rustup.rs](https://rustup.rs)로 Rust를 설치합니다(1.95 이상, 오래됐으면 `rustup update`). 그다음:
+
+```sh
+git clone https://github.com/mojunsul/jojal.git
+cd jojal
+cargo build --release      # 앱만 빌드
+cargo run --release        # 앱 켜기 (바뀐 코드가 있으면 빌드까지)
+```
+
+옵션 없이 쓰면 **앱(`jojal-app`)만** 빌드합니다. 시그널링 서버와 터미널 도구(`jojal`)는 빌드하지 않습니다.
+처음에는 libwebrtc 미리 빌드된 파일(100~260MB)을 내려받아서 몇 분 걸립니다.
+실행 파일은 `target/release/jojal-app`(Windows는 `jojal-app.exe`)입니다. Linux는 [따로 준비할 것](#linux에서-빌드할-때)이 있습니다.
 
 ## 앱으로 친구 추가하고 전화하기
 
@@ -57,7 +74,7 @@ UI를 바꾸거나 모바일로 옮겨도 코어는 그대로 씁니다. 화면 
 
 앱은 같은 네트워크에서 시그널링 서버를 저절로 찾고, 없으면 자기가 서버가 됩니다(8787 포트, TCP와 UDP).
 Windows가 방화벽을 물어보면 "개인 네트워크"를 허용하세요. 서버가 된 앱이 꺼져도 이어져 있던 통화는 계속됩니다.
-원하지 않으면 **설정**에서 끌 수 있습니다.
+앱이 켠 서버는 집 안 주소에서 온 접속만 받습니다. 원하지 않으면 **설정**에서 끌 수 있습니다.
 
 서버 PC에 시그널링 서버를 켜 두었다면 같은 집에서는 이것도 저절로 찾습니다. 못 찾으면 **설정**에 주소를 한 번만 넣으세요. 앱이 기억합니다.
 서버 PC의 방화벽에서는 TCP 8787과 함께 UDP 8787도 열어야 저절로 찾을 수 있습니다.
@@ -65,7 +82,7 @@ Windows가 방화벽을 물어보면 "개인 네트워크"를 허용하세요. �
 ### 닉네임#태그와 보안
 
 - 태그는 서버가 나눠 주는 번호가 아니라 내 공개키에서 계산한 값입니다. 닉네임을 바꿔도 태그는 그대로이고, 서버가 다른 사람의 키를 내 것이라고 알려 주면 받는 앱이 알아챕니다.
-- 태그는 짧아서, 큰 계산 자원으로 같은 태그가 나오는 키를 일부러 만들면 속일 수 있습니다. 그래서 태그는 처음 친구를 찾을 때만 쓰고, 친구가 된 뒤에는 공개키 전체를 저장해 그것만 믿습니다.
+- 태그는 짧아서, 좋은 그래픽 카드가 있는 사람이 작정하면 같은 태그가 나오는 키를 만들어 처음 보내는 친구 요청을 가로챌 수 있습니다(집 밖 접속을 열기 전에 [#115](https://github.com/mojunsul/jojal/issues/115)에서 막습니다). 그래서 태그는 처음 친구를 찾을 때만 쓰고, 친구가 된 뒤에는 공개키 전체를 저장해 그것만 믿습니다.
 - 모르는 사람이 보낼 수 있는 것은 친구 요청뿐이고, 수락하기 전에는 전화도 통화도 되지 않습니다. 차단하면 요청과 전화가 모두 오지 않고, 상대에게는 꺼진 것처럼 보입니다.
 - 서버를 돌리는 사람과 같은 네트워크에서 엿보는 사람은 누가 켜져 있고 누가 누구에게 전화했는지 볼 수 있습니다. 통화 소리, 화면, 채팅은 볼 수 없습니다.
 
@@ -78,23 +95,24 @@ Windows가 방화벽을 물어보면 "개인 네트워크"를 허용하세요. �
 
 ### 준비 (두 컴퓨터 모두)
 
-1. Rust를 설치합니다: [rustup.rs](https://rustup.rs)
-2. 저장소를 받아 빌드합니다. 처음에는 libwebrtc 미리 빌드된 파일(100~260MB)을 내려받아서 몇 분 걸립니다.
+터미널 도구는 앱과 따로 빌드합니다. Rust 설치와 저장소 받기는 [위](#앱-빌드하고-켜기-mac-windows)와 같습니다.
 
-   ```sh
-   git clone https://github.com/mojunsul/jojal.git
-   cd jojal
-   cargo build --release -p jojal-cli -p jojal-signaling
-   ```
+```sh
+cargo build --release -p jojal-cli
+```
 
-   실행 파일은 `target/release/jojal`(Windows는 `jojal.exe`)입니다. 아래에서는 `jojal`로 줄여 씁니다.
-   macOS, Windows는 추가 준비가 없습니다. Linux는 [아래](#linux에서-빌드할-때)를 보세요.
+실행 파일은 `target/release/jojal`(Windows는 `jojal.exe`)입니다. 아래에서는 `jojal`로 줄여 씁니다.
+macOS, Windows는 추가 준비가 없습니다. Linux는 [아래](#linux에서-빌드할-때)를 보세요.
 
 ### 1. 시그널링 서버 켜기 (한 대에서만)
+
+**서버 PC에 계속 켜 두려면** [deploy/signaling](deploy/signaling/README.md)을 따라 하세요. 다 만들어진 파일만 받으므로 빌드하지 않고,
+한 번 설치하면 이 절은 건너뛰어도 됩니다. 아래는 서버 PC 없이 잠깐 시험할 때 쓰는 방법입니다.
 
 둘 중 한 컴퓨터에서 서버를 켭니다. 서버는 서로를 찾아 주는 일만 하고, 통화 음성은 거치지 않습니다.
 
 ```sh
+cargo build --release -p jojal-signaling
 target/release/jojal-signaling          # 기본: 0.0.0.0:8787
 ```
 
@@ -151,7 +169,7 @@ jojal call --server ws://192.168.0.10:8787 --room 우리방
 - 서버는 접속 수, 메시지 크기(64KB), 메시지 속도, 방 인원(8명)에 상한이 있습니다.
 
 아직 안 되는 것: 시그널링 서버와의 연결이 암호화(wss)되지 않습니다. 메시지가 서명되어 있어 가로채기는 막지만,
-누가 어느 방에 들어왔는지는 같은 네트워크에서 보일 수 있습니다. 서버 PC에 올릴 때 HTTPS(TLS)를 붙입니다.
+누가 어느 방에 들어왔는지는 같은 네트워크에서 보일 수 있습니다. 집 밖에서 접속하게 열 때 HTTPS(TLS)를 붙입니다.
 
 ### Quick start (English)
 
@@ -173,7 +191,7 @@ Same local network only for now; calls between homes need the signaling server o
 ```sh
 sudo apt-get install libglib2.0-dev libx11-dev libxext-dev
 wget https://apt.llvm.org/llvm.sh && sudo bash llvm.sh 21
-CC=clang-21 CXX=clang++-21 cargo build --release -p jojal-cli -p jojal-signaling
+CC=clang-21 CXX=clang++-21 cargo build --release -p jojal-cli
 ```
 
 시그널링 서버만 빌드할 때는 libwebrtc가 필요 없어서 이 준비 없이 `cargo build --release -p jojal-signaling`로 됩니다.
@@ -186,13 +204,7 @@ UI를 Slint로 확정할지 정합니다(끊기면 Flutter로 같은 화면을 �
 
 ### 빌드
 
-Slint가 Rust 1.95 이상을 요구합니다. 오래된 Rust면 먼저 `rustup update`를 실행하세요.
-
-```sh
-cargo build --release -p jojal-app
-```
-
-실행 파일은 `target/release/jojal-app`(Windows는 `jojal-app.exe`)입니다.
+[앱 빌드하고 켜기](#앱-빌드하고-켜기-mac-windows)대로 `cargo build --release`를 실행합니다.
 신원 키와 친구 목록은 CLI(`jojal`)와 같은 폴더를 쓰므로, 1단계에서 추가한 친구가 그대로 보입니다.
 
 ### 앱으로 통화하기
@@ -287,7 +299,8 @@ Slint는 GPL-3.0 또는 무료 로열티 프리 라이선스 중 하나를 골�
 ### 준비
 
 ```sh
-cargo build --release -p jojal-cli -p jojal-signaling -p jojal-app
+cargo build --release                  # 앱
+cargo build --release -p jojal-cli     # 터미널에서 재 볼 때만
 ```
 
 **Mac은 화면 기록 권한이 필요합니다.** 처음 공유하거나 `jojal sources`를 실행하면 권한을 물어봅니다.
@@ -395,7 +408,7 @@ M3가 끝나는 조건은 **1080p 30fps를 3Mbps 이하로 보내기**와 **공�
 
 ### 1. 세 명 이상으로 통화하기
 
-1. 한 대에서 시그널링 서버를 켭니다: `target/release/jojal-signaling`
+1. 시그널링 서버가 켜져 있어야 합니다([켜는 법](#1-시그널링-서버-켜기-한-대에서만)).
 2. 모든 기기가 서로를 친구로 추가합니다 (`jojal friend add 이름 공개키`, 앱은 왼쪽 친구 칸).
    기기가 두 대뿐이면 한 대에서 `--home`으로 신원을 하나 더 만들어 세 번째 사람으로 씁니다.
    ```sh
@@ -433,7 +446,8 @@ target/release/jojal revoke jojal-폐기증명서.txt --server ws://서버PC주�
 ```
 
 친구들에게는 증명서 파일을 보내 `jojal revoke 파일`을 실행해 달라고 합니다. 친구 목록에서 그 키가 "(폐기된 기기)"로 차단됩니다.
-서버를 다시 켜도 폐기가 유지되게 하려면 서버를 `jojal-signaling --revoked 폐기목록.txt`로 켜 둡니다.
+서버 PC에 [deploy/signaling](deploy/signaling/README.md)으로 설치한 서버는 다시 켜거나 업데이트해도 폐기 목록이 남습니다.
+직접 켤 때는 `jojal-signaling --revoked 폐기목록.txt`로 켜야 남습니다.
 증명서는 그 키의 주인만 만들 수 있어서 남이 내 키를 폐기할 수 없습니다. 증명서가 새면 누구나 그 키를 폐기할 수는 있지만, 키를 훔치거나 나인 척할 수는 없습니다.
 
 ### 4. 한 대에서 그룹 통화 측정하기
@@ -532,7 +546,8 @@ target/release/jojal call --server ws://192.168.0.10:8787 --room 우리방 --upl
 Rust stable이 필요합니다 ([rustup](https://rustup.rs)으로 설치). Rust 1.85 이상, 앱(`jojal-app`)은 1.95 이상.
 
 ```sh
-cargo build --workspace     # 빌드
+cargo build                 # 앱만 빌드 (Cargo.toml의 default-members)
+cargo build --workspace     # 전부 빌드 (서버, 터미널 도구까지)
 cargo test --workspace      # 테스트 (두 피어가 로컬 시그널링 서버를 거쳐 통화하는 테스트 포함)
 cargo fmt --all             # 포맷
 cargo clippy --workspace --all-targets -- -D warnings   # 린트
@@ -544,7 +559,7 @@ Windows는 libwebrtc가 C 런타임을 정적으로(/MT) 링크하므로 `.cargo
 ## 단계별 계획
 
 0. **준비:** 저장소, 워크스페이스, CI
-1. **1:1 음성 (CLI):** 신원 키, 친구 추가, libwebrtc 직접 연결과 음성, 서버 PC의 시그널링·coturn (같은 공유기 안 통화까지 됨, 서버 PC 배포와 coturn은 다음)
+1. **1:1 음성 (CLI):** 신원 키, 친구 추가, libwebrtc 직접 연결과 음성, 서버 PC의 시그널링·coturn (같은 공유기 안 통화와 서버 PC 배포까지 됨, 집 밖 접속(wss)과 coturn은 다음)
 2. **Slint UI 검증:** 통화 화면과 1080p 영상 표시 성능 측정 (끝: Mac·Windows 모두 1080p 60fps 끊김 없음, Slint 확정)
 3. **1:1 화면 공유:** 화면 캡처, 하드웨어 인코딩, 화질 자동 조절
 4. **그룹 통화 (최대 8명):** 메시 연결, 그룹 키, simulcast, 차단·강퇴

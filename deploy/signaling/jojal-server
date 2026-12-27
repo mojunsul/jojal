@@ -1,0 +1,292 @@
+#!/usr/bin/env bash
+# jojal-server: 서버 PC에 Jojal 시그널링 서버를 설치하고 관리한다.
+#
+#   sudo bash jojal-server install [--port 8787]   처음 설치
+#   sudo jojal-server update                       새 판으로 업데이트 (안 켜지면 앞 판으로 되돌림)
+#   sudo jojal-server rollback                     바로 앞 판으로 되돌리기
+#   jojal-server status                            잘 켜져 있는지, 앱에 넣을 주소가 무엇인지
+#   sudo jojal-server uninstall [--purge]          지우기 (--purge는 데이터와 설정까지)
+#
+# 서버 PC에서는 아무것도 빌드하지 않는다. CI가 만들어 GitHub 릴리스에 올린 파일만 받는다.
+# 인터넷에서 받는 일은 권한 없는 nobody 사용자로 하고, 파일을 제자리에 두고 서비스를 켜는 일만 관리자 권한으로 한다.
+set -euo pipefail
+umask 022
+
+RELEASE_URL=${JOJAL_RELEASE_URL:-https://github.com/mojunsul/jojal/releases/download/signaling-latest}
+SERVICE=jojal-signaling
+SVC_USER=jojal
+OPT=/opt/jojal                       # versions/<판>/, current -> 지금 판, previous -> 앞 판
+CONF=/etc/jojal/signaling.env
+DATA=/var/lib/jojal
+BACKUP=/var/backups/jojal
+UNIT=/etc/systemd/system/$SERVICE.service
+SELF=/usr/local/bin/jojal-server
+VERSION_RE='[0-9]{8}-[0-9a-f]{7,40}'
+KEEP=3                               # 남겨 둘 판과 데이터 백업 수
+
+say() { printf '%s\n' "$*"; }
+die() { printf '오류: %s\n' "$*" >&2; exit 1; }
+
+need_root() { [ "$(id -u)" = 0 ] || die "관리자 권한이 필요해요. 앞에 sudo를 붙여 다시 실행해 주세요."; }
+
+need_system() {
+  [ "$(uname -s)" = Linux ] || die "Linux에서만 설치할 수 있어요."
+  [ "$(uname -m)" = x86_64 ] || die "지금은 x86_64용 파일만 있어요 (이 컴퓨터: $(uname -m))."
+  [ -d /run/systemd/system ] || die "systemd로 도는 Linux가 필요해요."
+  local c
+  for c in curl tar sha256sum runuser ss ip; do
+    command -v "$c" >/dev/null || die "$c 명령이 없어요. 'sudo apt install curl tar iproute2' 후 다시 해 주세요."
+  done
+}
+
+version_of() { if [ -r "$OPT/$1/VERSION" ]; then cat "$OPT/$1/VERSION"; fi; }
+
+# 설정 파일의 듣는 주소를 이 컴퓨터에서 접속할 주소로 바꾼다
+listen_value() { sed -n 's/^JOJAL_SIGNALING_LISTEN=//p' "$CONF" 2>/dev/null | tail -n 1; }
+listen_port() { local v; v=$(listen_value); v=${v:-0.0.0.0:8787}; echo "${v##*:}"; }
+local_addr() {
+  local v host; v=$(listen_value); v=${v:-0.0.0.0:8787}; host=${v%:*}
+  case "$host" in 0.0.0.0) host=127.0.0.1 ;; '[::]') host='[::1]' ;; esac
+  echo "$host:${v##*:}"
+}
+
+# 진짜로 웹소켓 접속을 받아 주는지 본다 (받아 주면 HTTP 101)
+answers() {
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' --max-time 1 --http1.1 \
+    -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+    -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: am9qYWwtc3RhdHVzLWNoaw==' \
+    "http://$(local_addr)/") || true
+  [ "$code" = 101 ]
+}
+healthy() { systemctl is-active --quiet "$SERVICE" && answers; }
+wait_healthy() {
+  local _
+  for _ in $(seq 1 15); do
+    if healthy; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+fetch() { # 파일이름 저장할곳
+  local proto=(--proto '=https' --tlsv1.2)
+  # JOJAL_RELEASE_URL은 CI 시험에서 이 컴퓨터 안의 파일 서버를 쓸 때만 바꾼다
+  case "$RELEASE_URL" in http://127.0.0.1:*) proto=(--noproxy '*') ;; esac
+  runuser -u nobody -- curl -fsSL "${proto[@]}" --retry 3 --connect-timeout 10 --max-time 300 \
+    "$RELEASE_URL/$1" > "$2"
+}
+
+# 이 판을 켠다: 서비스 파일을 두고, current를 바꾸고, 다시 켜서 응답까지 확인한다
+activate() { # 판
+  local dir="$OPT/versions/$1"
+  install -m 0644 "$dir/$SERVICE.service" "$UNIT"
+  install -m 0755 "$dir/jojal-server" "$SELF"
+  ln -sfn "versions/$1" "$OPT/current.new"
+  mv -T "$OPT/current.new" "$OPT/current"
+  systemctl daemon-reload
+  systemctl enable --quiet "$SERVICE"
+  systemctl restart "$SERVICE" || true
+  wait_healthy
+}
+
+backup_data() { # 지금 판
+  [ -n "$(ls -A "$DATA" 2>/dev/null)" ] || return 0
+  install -d -m 0700 "$BACKUP"
+  (umask 077; tar -czf "$BACKUP/data-$(date +%Y%m%d-%H%M%S)-before-$1.tar.gz" -C "$DATA" .)
+  # shellcheck disable=SC2012  # 이름은 이 스크립트가 정한 것뿐이다
+  ls -1 "$BACKUP"/data-*.tar.gz | sort -r | tail -n +$((KEEP + 1)) | xargs -r rm -f --
+}
+
+prune_versions() {
+  local cur prev v
+  cur=$(version_of current); prev=$(version_of previous)
+  # shellcheck disable=SC2012
+  ls -1t "$OPT/versions" | tail -n +$((KEEP + 1)) | while read -r v; do
+    [[ $v =~ ^$VERSION_RE$ ]] || continue
+    if [ "$v" != "$cur" ] && [ "$v" != "$prev" ]; then rm -rf -- "/opt/jojal/versions/${v:?}"; fi
+  done
+}
+
+# 받아서 확인한 폴더를 설치한다. 새로 받은 판의 스크립트가 실행하므로 설치 방법이 바뀌어도 따라간다.
+apply() { # 폴더 포트
+  local src=$1 port=$2 new old
+  new=$(cat "$src/VERSION")
+  [[ $new =~ ^$VERSION_RE$ ]] || die "받은 파일의 판 이름이 이상해요."
+  old=$(version_of current)
+
+  if ! getent passwd "$SVC_USER" >/dev/null; then
+    useradd --system --user-group --home-dir "$DATA" --no-create-home --shell /usr/sbin/nologin "$SVC_USER"
+  fi
+  install -d -m 0755 "$OPT" "$OPT/versions" "$OPT/versions/$new" /etc/jojal
+  install -m 0755 "$src/jojal-signaling" "$src/jojal-server" "$OPT/versions/$new/"
+  install -m 0644 "$src/$SERVICE.service" "$src/VERSION" "$src/THIRD-PARTY-LICENSES.txt" "$OPT/versions/$new/"
+  if [ ! -e "$CONF" ]; then
+    printf '%s\n' \
+      '# Jojal 시그널링 서버 설정. 바꾼 뒤에는: sudo systemctl restart jojal-signaling' \
+      '# 들을 주소와 포트. 0.0.0.0은 같은 집 안의 다른 기기도 접속할 수 있다는 뜻이다.' \
+      "JOJAL_SIGNALING_LISTEN=0.0.0.0:$port" \
+      '# 자세한 로그가 필요하면 아래 줄의 #을 지운다' \
+      '#RUST_LOG=debug' > "$CONF"
+  fi
+
+  if [ -n "$old" ]; then
+    systemctl stop "$SERVICE" || true
+    backup_data "$new"
+    if [ "$old" != "$new" ]; then ln -sfn "versions/$old" "$OPT/previous"; fi
+  fi
+  if activate "$new"; then
+    prune_versions
+    say "✅ $new 판이 켜졌어요."
+    return 0
+  fi
+
+  say "❌ $new 판이 켜지지 않았어요. 마지막 로그:" >&2
+  journalctl -u "$SERVICE" -n 15 --no-pager -o cat >&2 || true
+  if [ -n "$old" ] && [ "$old" != "$new" ]; then
+    systemctl stop "$SERVICE" || true
+    if activate "$old"; then
+      die "앞 판($old)으로 되돌려 놓았어요. 서버는 앞 판으로 계속 돌고 있어요."
+    fi
+    die "앞 판($old)도 켜지지 않았어요. 데이터 백업은 $BACKUP에 있어요."
+  fi
+  die "포트나 설정($CONF)을 확인한 뒤 다시 실행해 주세요."
+}
+
+TMP=
+cleanup() { if [ -n "$TMP" ]; then rm -rf -- "${TMP:?}"; fi; }
+
+download_and_apply() { # 포트
+  TMP=$(mktemp -d /tmp/jojal-server.XXXXXXXX)
+  trap cleanup EXIT
+  local version sum file extra
+  fetch latest.txt "$TMP/latest.txt" || die "최신 판 정보를 받지 못했어요. 인터넷 연결을 확인하고 잠시 뒤 다시 해 주세요."
+  read -r version sum file extra < "$TMP/latest.txt" || true
+  if ! [[ $version =~ ^$VERSION_RE$ && $sum =~ ^[0-9a-f]{64}$ && -z $extra &&
+    $file == "jojal-signaling-$version-x86_64-linux.tar.gz" ]]; then
+    die "최신 판 정보의 형식이 이상해서 멈췄어요."
+  fi
+  if [ "$version" = "$(version_of current)" ] && healthy; then
+    say "이미 최신 판이에요 ($version)."
+    return 0
+  fi
+  say "받는 중: $file"
+  fetch "$file" "$TMP/$file" || die "파일을 받지 못했어요. 잠시 뒤 다시 해 주세요."
+  printf '%s  %s\n' "$sum" "$TMP/$file" | sha256sum --check --quiet --status ||
+    die "받은 파일의 체크섬이 달라서 설치하지 않았어요. 잠시 뒤 다시 해 주세요."
+  mkdir "$TMP/pkg"
+  tar -xzf "$TMP/$file" -C "$TMP/pkg" --no-same-owner \
+    VERSION jojal-signaling jojal-server "$SERVICE.service" THIRD-PARTY-LICENSES.txt
+  [ "$(cat "$TMP/pkg/VERSION")" = "$version" ] || die "받은 파일의 판이 달라서 설치하지 않았어요."
+  bash "$TMP/pkg/jojal-server" __apply "$TMP/pkg" "$1"
+}
+
+lan_ip() { ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1; }
+lan_net() {
+  local dev; dev=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
+  [ -n "$dev" ] || return 0
+  ip -4 route show dev "$dev" scope link | awk '$1 ~ /\// {print $1; exit}'
+}
+
+print_address() {
+  local addr; addr=$(lan_ip)
+  say "앱에 넣을 서버 주소: ws://${addr:-서버PC주소}:$(listen_port)"
+}
+
+print_firewall_hint() {
+  command -v ufw >/dev/null || return 0
+  LC_ALL=C ufw status 2>/dev/null | grep -q '^Status: active' || return 0
+  local net; net=$(lan_net)
+  # proto를 적지 않으면 TCP(접속)와 UDP(앱이 서버를 저절로 찾기)를 함께 연다
+  say "방화벽(ufw)이 켜져 있어요. 집 안의 다른 기기에만 열리게 이 줄을 실행하세요 (TCP와 UDP 모두):"
+  say "  sudo ufw allow from ${net:-192.168.0.0/16} to any port $(listen_port)"
+}
+
+cmd_install() {
+  local port=8787
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --port) port=${2:-}; shift 2 || die "--port 뒤에 숫자를 적어 주세요." ;;
+      *) die "모르는 옵션: $1" ;;
+    esac
+  done
+  [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] ||
+    die "포트는 1024부터 65535 사이 숫자로 적어 주세요."
+  need_root; need_system
+  if [ -e "$CONF" ] && [ "$port" != 8787 ] && [ "$port" != "$(listen_port)" ]; then
+    die "이미 설치되어 있어요. 포트는 $CONF에서 바꾸고 'sudo systemctl restart $SERVICE'를 실행하세요."
+  fi
+  if [ -e "$CONF" ]; then port=$(listen_port); fi
+  if ! systemctl is-active --quiet "$SERVICE" && [ -n "$(ss -H -ltn "sport = :$port")" ]; then
+    die "$port 포트를 다른 프로그램이 쓰고 있어요. 그 프로그램을 끄거나 'install --port 8790'처럼 다른 포트를 주세요."
+  fi
+  download_and_apply "$port"
+  print_address
+  if [ "$port" != 8787 ]; then say "8787이 아닌 포트에서는 앱이 서버를 저절로 찾지 못해요. 위 주소를 앱에 직접 넣어 주세요."; fi
+  print_firewall_hint
+}
+
+cmd_update() {
+  need_root; need_system
+  [ -e "$OPT/current" ] || die "아직 설치되지 않았어요. install을 먼저 실행해 주세요."
+  download_and_apply "$(listen_port)"
+}
+
+cmd_rollback() {
+  need_root; need_system
+  local cur prev
+  cur=$(version_of current); prev=$(version_of previous)
+  [ -n "$prev" ] && [ "$prev" != "$cur" ] || die "되돌릴 앞 판이 없어요."
+  systemctl stop "$SERVICE" || true
+  backup_data "$prev"
+  ln -sfn "versions/$cur" "$OPT/previous"
+  activate "$prev" || die "$prev 판이 켜지지 않았어요. 로그: journalctl -u $SERVICE -n 50"
+  say "✅ $prev 판으로 되돌렸어요. 다시 최신 판으로 가려면 update를 실행하세요."
+}
+
+cmd_status() {
+  [ -e "$OPT/current" ] || die "아직 설치되지 않았어요."
+  local boot=아니요
+  if systemctl is-enabled --quiet "$SERVICE"; then boot=예; fi
+  say "판: $(version_of current)"
+  say "부팅할 때 자동으로 켜짐: $boot"
+  if healthy; then
+    say "✅ 켜져 있고 접속을 받아요."
+    print_address
+  else
+    say "❌ 접속을 받지 않아요. 로그: sudo journalctl -u $SERVICE -n 50"
+    return 1
+  fi
+}
+
+cmd_uninstall() {
+  need_root
+  systemctl disable --now "$SERVICE" 2>/dev/null || true
+  rm -f -- "$UNIT" "$SELF"
+  systemctl daemon-reload
+  rm -rf -- /opt/jojal
+  if [ "${1:-}" = --purge ]; then
+    rm -rf -- /etc/jojal /var/lib/jojal /var/backups/jojal
+    userdel "$SVC_USER" 2>/dev/null || true
+    say "서버와 데이터, 설정을 모두 지웠어요."
+  else
+    say "서버를 지웠어요. 데이터($DATA)와 설정($CONF)은 남겨 두었어요. 이것도 지우려면 --purge를 붙이세요."
+  fi
+}
+
+usage() { sed -n '3,9s/^# \{0,1\}//p' "$0"; }
+
+main() {
+  local cmd=${1:-}
+  shift || true
+  case "$cmd" in
+    install) cmd_install "$@" ;;
+    update) cmd_update ;;
+    rollback) cmd_rollback ;;
+    status) cmd_status ;;
+    uninstall) cmd_uninstall "$@" ;;
+    __apply) need_root; apply "$@" ;;
+    *) usage; [ -z "$cmd" ] || [ "$cmd" = help ] || [ "$cmd" = --help ] || exit 2 ;;
+  esac
+}
+main "$@"; exit
