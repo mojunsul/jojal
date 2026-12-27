@@ -56,6 +56,14 @@ fn shader_header(embedded: bool, major: u32, minor: u32) -> Option<&'static str>
     }
 }
 
+/// 그래픽 카드 없이 CPU로 흉내 내는 OpenGL인지. 여기서는 셰이더도 CPU가 돌려서 오히려 더 바쁘다.
+fn is_emulated(renderer: &str) -> bool {
+    let renderer = renderer.to_lowercase();
+    ["llvmpipe", "softpipe", "swrast", "software"]
+        .iter()
+        .any(|name| renderer.contains(name))
+}
+
 pub struct GlConverter {
     gl: glow::Context,
     program: glow::Program,
@@ -77,16 +85,22 @@ struct Textures {
 
 impl GlConverter {
     /// 셰이더를 만든다. OpenGL 판을 함께 준다. 못 쓰는 OpenGL이면 까닭을 준다.
+    /// `force`면 흉내 내는 OpenGL도 쓴다.
     pub fn new(
         get_proc_address: &dyn Fn(&CStr) -> *const c_void,
+        force: bool,
     ) -> Result<(Self, String), String> {
         // SAFETY: Slint가 지금 잡혀 있는 OpenGL의 함수 주소를 준다.
         unsafe {
             let gl = glow::Context::from_loader_function_cstr(get_proc_address);
-            let version = gl.get_parameter_string(glow::VERSION);
+            let renderer = gl.get_parameter_string(glow::RENDERER);
+            let version = format!("{}, {renderer}", gl.get_parameter_string(glow::VERSION));
             let v = gl.version();
             let header = shader_header(v.is_embedded, v.major, v.minor)
                 .ok_or_else(|| format!("OpenGL이 오래됨: {version}"))?;
+            if is_emulated(&renderer) && !force {
+                return Err(format!("그래픽 카드를 쓰지 않는 OpenGL: {version}"));
+            }
             let state = State::save(&gl);
             let made = Self::with_context(&gl, header);
             state.restore(&gl);
@@ -424,12 +438,31 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::shader_header;
+    use super::{is_emulated, shader_header};
 
     #[test]
     fn old_opengl_is_not_used() {
         for (embedded, major, minor) in [(false, 2, 1), (true, 2, 0), (false, 1, 4)] {
             assert_eq!(shader_header(embedded, major, minor), None);
+        }
+    }
+
+    #[test]
+    fn opengl_run_by_the_cpu_is_recognized() {
+        for renderer in [
+            "llvmpipe (LLVM 21.1.8, 256 bits)",
+            "softpipe",
+            "Apple Software Renderer",
+        ] {
+            assert!(is_emulated(renderer), "{renderer}");
+        }
+        for renderer in [
+            "Apple M4",
+            "NVIDIA GeForce RTX 4070/PCIe/SSE2",
+            "AMD Radeon RX 6800",
+            "Intel(R) UHD Graphics 770",
+        ] {
+            assert!(!is_emulated(renderer), "{renderer}");
         }
     }
 

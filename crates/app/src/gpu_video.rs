@@ -8,7 +8,7 @@
 //! OpenGL은 Slint가 화면을 그리는 동안에만 쓸 수 있다. 그래서 [`show`]는 프레임을 놓아두고 다시
 //! 그려 달라고만 하고, 그리기 직전([`on_render`])에 텍스처로 옮긴다.
 //!
-//! GPU를 쓸 수 없으면(CPU 그리기, 오래된 OpenGL, 중간에 실패) [`show`]가 `false`를 돌려준다. 그러면
+//! GPU를 쓸 수 없으면(CPU 그리기, 오래되거나 CPU로 흉내 내는 OpenGL, 중간에 실패) [`show`]가 `false`를 돌려준다. 그러면
 //! 보내는 쪽이 다음 프레임부터 예전처럼 작업 스레드에서 RGBA로 바꿔 넘긴다. 그래서 첫 장은 늘 RGBA다.
 
 mod gl;
@@ -175,13 +175,15 @@ pub fn is_on() -> bool {
 }
 
 /// Slint의 그리기 알림마다 부른다. 이 안에서만 OpenGL을 쓸 수 있다.
-pub fn on_render(window: &Weak<AppWindow>, state: &RenderingState, api: &GraphicsAPI) {
+///
+/// `force`면 CPU로 흉내 내는 OpenGL에서도 GPU 길을 쓴다 (그래픽 카드가 없는 CI의 시험용).
+pub fn on_render(window: &Weak<AppWindow>, state: &RenderingState, api: &GraphicsAPI, force: bool) {
     SCREEN.with_borrow_mut(|s| match state {
         RenderingState::RenderingSetup => {
             let GraphicsAPI::NativeOpenGL { get_proc_address } = api else {
                 return;
             };
-            match gl::GlConverter::new(get_proc_address) {
+            match gl::GlConverter::new(get_proc_address, force) {
                 Ok((converter, version)) => {
                     log::info!("영상 색 바꾸기: GPU ({version})");
                     s.converter = Some(Box::new(converter));
