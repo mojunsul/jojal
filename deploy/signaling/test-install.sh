@@ -38,6 +38,32 @@ systemctl is-enabled jojal-signaling || fail "부팅할 때 켜지지 않음"
 systemd-analyze security jojal-signaling --no-pager | tail -n 1
 ok "처음 설치"
 
+step "같은 네트워크에서 저절로 찾기 (UDP)"
+if "$bin" --help | grep -q -- --no-discovery; then
+  python3 -I - "$sport" <<'PY' || fail "systemd 제한 안에서 UDP 답이 오지 않음"
+import json, socket, subprocess, sys
+port = int(sys.argv[1])
+query = b"jojal-find-v1\0".ljust(128, b"\0")
+out = subprocess.run(["ip", "-4", "-o", "addr", "show", "scope", "global"], capture_output=True, text=True, check=True).stdout
+brd = [w[w.index("brd") + 1] for w in map(str.split, out.splitlines()) if "brd" in w and w[1].startswith(("e", "w"))]
+for target in ["127.0.0.1", *brd]:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.settimeout(3)
+    s.sendto(query, (target, port))
+    data, addr = s.recvfrom(256)
+    assert json.loads(data)["port"] == port, data
+    print(f"{target} 로 물으니 {addr[0]} 이 답함: {data.decode()}")
+PY
+else
+  echo "이 판의 서버에는 찾기 기능이 없어 건너뜀"
+fi
+# 안내하는 방화벽 명령이 맞는 문법이고 TCP와 UDP를 모두 여는지 (실제로 바꾸지는 않음)
+sudo ufw --dry-run allow from 192.168.0.0/24 to any port "$sport" | tee /tmp/ufw.txt
+grep -q -- "-p tcp --dport $sport -s 192.168.0.0/24" /tmp/ufw.txt && grep -q -- "-p udp --dport $sport -s 192.168.0.0/24" /tmp/ufw.txt ||
+  fail "ufw 명령이 TCP와 UDP를 함께 열지 않음"
+ok "저절로 찾기와 방화벽 안내"
+
 step "죽으면 저절로 다시 켜짐"
 old_pid=$(systemctl show -P MainPID jojal-signaling)
 sudo kill -9 "$old_pid"; sleep 6
