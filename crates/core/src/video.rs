@@ -60,7 +60,11 @@ pub struct YuvFrame(BoxVideoBuffer);
 impl YuvFrame {
     /// I420이면 복사하지 않고 그대로 쓰고, 다른 형식이면 I420으로 바꾼다.
     pub fn new(buffer: BoxVideoBuffer) -> Self {
-        Self(Box::new(buffer.to_i420()))
+        if buffer.as_i420().is_some() {
+            Self(buffer)
+        } else {
+            Self(Box::new(buffer.to_i420()))
+        }
     }
 
     pub fn i420(&self) -> &I420Buffer {
@@ -229,8 +233,16 @@ impl TestPattern {
 
     /// 색을 바꾸지 않은 프레임에서 번호를 읽는다. 기준은 [`Self::read_counter`]와 같은 밝기다.
     pub fn read_counter_i420(frame: &I420Buffer) -> Option<u16> {
-        let _ = frame;
-        None
+        let (luma, _, _) = frame.data();
+        let stride = frame.strides().0 as usize;
+        read_cells(frame.width(), frame.height(), |x, y| {
+            // RGB 0..=60, 200..=255에 맞는 영상 밝기 (16이 검정, 235가 흰색)
+            match luma[y * stride + x] {
+                0..=67 => Some(false),
+                188..=255 => Some(true),
+                _ => None,
+            }
+        })
     }
 }
 

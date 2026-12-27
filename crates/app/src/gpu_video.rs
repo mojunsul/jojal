@@ -11,8 +11,7 @@
 //! GPU를 쓸 수 없으면(CPU 그리기, 오래된 OpenGL, 중간에 실패) [`show`]가 `false`를 돌려준다. 그러면
 //! 보내는 쪽이 다음 프레임부터 예전처럼 작업 스레드에서 RGBA로 바꿔 넘긴다. 그래서 첫 장은 늘 RGBA다.
 
-// 아직 구현하지 않음: 시험이 먼저 실패하는지 보려는 빈 틀.
-#![allow(dead_code, unused_variables)]
+mod gl;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -38,7 +37,9 @@ pub enum Picture {
 impl Picture {
     /// 작업 스레드에서 부른다. GPU를 쓸 수 있으면 프레임을 그대로 두고, 아니면 여기서 RGBA로 바꾼다.
     pub fn new(buffer: BoxVideoBuffer, gpu: bool) -> Self {
-        {
+        if gpu {
+            Self::Yuv(YuvFrame::new(buffer))
+        } else {
             let mut rgba = SharedPixelBuffer::new(buffer.width(), buffer.height());
             write_rgba(buffer.as_ref(), rgba.make_mut_bytes());
             Self::Rgba(rgba)
@@ -119,10 +120,43 @@ impl Screen {
     }
 
     /// 기다리는 프레임을 텍스처로 옮긴다. 실패하면 이 장부터 CPU로 바꾼다.
-    fn convert_waiting(&mut self, w: &AppWindow) {}
+    fn convert_waiting(&mut self, w: &AppWindow) {
+        for place in Place::ALL {
+            let i = place as usize;
+            let Some(frame) = self.waiting[i].take() else {
+                continue;
+            };
+            let converted = match &mut self.converter {
+                Some(c) => c.convert(place, frame.i420()),
+                None => Err("앞 자리에서 실패함".into()),
+            };
+            match converted {
+                Ok(image) => {
+                    self.borrowed[i] = true;
+                    place.set(w, image);
+                }
+                Err(why) => {
+                    log::warn!("GPU에서 영상 색을 바꾸지 못해 CPU로 바꿈: {why}");
+                    self.set_cpu(w, place, cpu_image(frame.i420()));
+                    self.stop_gpu(Some(w));
+                }
+            }
+        }
+    }
 
     /// 텍스처를 지운다. 지운 텍스처를 가리키는 그림이 화면 속성에 남지 않게 한다.
-    fn stop_gpu(&mut self, w: Option<&AppWindow>) {}
+    fn stop_gpu(&mut self, w: Option<&AppWindow>) {
+        for place in Place::ALL {
+            if std::mem::take(&mut self.borrowed[place as usize]) {
+                if let Some(w) = w {
+                    place.set(w, Image::default());
+                }
+            }
+        }
+        if let Some(mut converter) = self.converter.take() {
+            converter.free();
+        }
+    }
 }
 
 thread_local! {
@@ -147,7 +181,13 @@ pub fn on_render(window: &Weak<AppWindow>, state: &RenderingState, api: &Graphic
             let GraphicsAPI::NativeOpenGL { get_proc_address } = api else {
                 return;
             };
-            let _ = get_proc_address;
+            match gl::GlConverter::new(get_proc_address) {
+                Ok((converter, version)) => {
+                    log::info!("영상 색 바꾸기: GPU ({version})");
+                    s.converter = Some(Box::new(converter));
+                }
+                Err(why) => log::info!("영상 색 바꾸기: CPU ({why})"),
+            }
         }
         RenderingState::BeforeRendering => {
             if let Some(w) = window.upgrade() {
