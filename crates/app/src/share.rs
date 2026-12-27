@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use jojal_core::call::RemoteVideo;
 use jojal_core::capture::{
-    has_system_picker, list_sources, CaptureConfig, CaptureTarget, SourceInfo, SourceKind,
-    DEFAULT_FPS,
+    can_capture_screen_without_list, has_system_picker, list_sources, share_targets, CaptureConfig,
+    CaptureTarget, SourceKind, DEFAULT_FPS,
 };
 use jojal_core::video::write_rgba;
 use slint::{
@@ -115,48 +115,33 @@ fn set_targets(window: &AppWindow, targets: Vec<(String, CaptureTarget)>) {
 /// 창과 화면 목록을 다시 읽는다 (백그라운드).
 fn refresh(weak: Weak<AppWindow>, rt: &tokio::runtime::Handle) {
     rt.spawn_blocking(move || {
-        let windows = list_sources(SourceKind::Window).unwrap_or_default();
-        let screens = list_sources(SourceKind::Screen).unwrap_or_default();
-        let targets = found_targets(has_system_picker(), windows, screens);
-        let _ = weak.upgrade_in_event_loop(move |w| set_targets(&w, targets));
+        let t = share_targets(
+            has_system_picker(),
+            list_sources(SourceKind::Window),
+            list_sources(SourceKind::Screen),
+            can_capture_screen_without_list(),
+        );
+        let notice = t.notice();
+        if let Some(n) = &notice {
+            log::warn!("공유 목록을 다 읽지 못함: {n}");
+        }
+        let _ = weak.upgrade_in_event_loop(move |w| {
+            set_targets(&w, t.items);
+            if let Some(n) = notice {
+                w.set_status_text(n.into());
+            }
+        });
     });
 }
 
+/// 읽은 창과 화면으로 공유 목록을 만든다 (시험용, 운영체제와 상관없이 같은 결과).
+#[cfg(test)]
 fn found_targets(
     picker: bool,
-    windows: Vec<SourceInfo>,
-    screens: Vec<SourceInfo>,
+    windows: Vec<jojal_core::capture::SourceInfo>,
+    screens: Vec<jojal_core::capture::SourceInfo>,
 ) -> Vec<(String, CaptureTarget)> {
-    let mut targets = Vec::new();
-    if picker {
-        targets.push(("창 고르기 (macOS)".to_owned(), CaptureTarget::Picker));
-    }
-    for w in windows {
-        targets.push((
-            format!("창: {}", w.title),
-            CaptureTarget::Window(Some(w.id)),
-        ));
-    }
-    let many = screens.len() > 1;
-    for (i, s) in screens.into_iter().enumerate() {
-        let label = if many {
-            format!("화면 {}", i + 1)
-        } else {
-            "화면 전체".to_owned()
-        };
-        targets.push((label, CaptureTarget::Screen(Some(s.id))));
-    }
-    if targets.is_empty() {
-        targets.push(("첫 번째 창".to_owned(), CaptureTarget::Window(None)));
-    }
-    targets.push((
-        "시험 영상 1080p".to_owned(),
-        CaptureTarget::TestPattern {
-            width: 1920,
-            height: 1080,
-        },
-    ));
-    targets
+    share_targets(picker, Ok(windows), Ok(screens), false).items
 }
 
 /// 상대 화면을 그릴 자리 (한 칸). UI가 바쁘면 오래된 프레임은 버린다.
@@ -248,6 +233,7 @@ mod tests {
 
     use super::*;
     use crate::testing::{on_ui, pump, window};
+    use jojal_core::capture::SourceInfo;
 
     const PATTERN: CaptureTarget = CaptureTarget::TestPattern {
         width: 1920,

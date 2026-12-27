@@ -213,6 +213,133 @@ pub fn has_system_picker() -> bool {
     cfg!(target_os = "macos")
 }
 
+/// 화면 목록 없이도 화면 전체를 찍을 수 있는지.
+///
+/// Mac의 ScreenCaptureKit 화면 캡처기는 고르기 화면을 쓰지 않으면 목록을 늘 비워 돌려주고,
+/// 화면을 고르지 않고 시작하면 첫 번째 디스플레이를 찍는다.
+pub fn can_capture_screen_without_list() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// 목록에서 찍을 대상을 고른다. `Ok(None)`은 고르지 않고 시작한다는 뜻이다
+/// (화면 전체를 원하는데 목록이 비었고, 운영체제가 목록 없이도 찍을 수 있을 때).
+pub(crate) fn pick_source<S>(
+    kind: SourceKind,
+    wanted: Option<u64>,
+    list: Vec<S>,
+    id_of: impl Fn(&S) -> u64,
+    title_of: impl Fn(&S) -> String,
+    screen_without_list: bool,
+) -> Result<Option<S>> {
+    let empty = list.is_empty();
+    let found = match wanted {
+        Some(id) => list.into_iter().find(|s| id_of(s) == id),
+        None => list.into_iter().find(|s| can_show(kind, &title_of(s))),
+    };
+    match (found, wanted) {
+        (Some(s), _) => Ok(Some(s)),
+        (None, Some(id)) => bail!(
+            "{} {id}번을 찾을 수 없음 (`jojal sources`로 번호 확인)",
+            kind.label()
+        ),
+        (None, None) if kind == SourceKind::Screen && empty && screen_without_list => Ok(None),
+        (None, None) => bail!(
+            "찍을 수 있는 {}이 없음 (Mac이면 화면 기록 권한을 확인해 주세요)",
+            kind.label()
+        ),
+    }
+}
+
+/// 공유할 수 있는 대상 목록과, 목록을 읽다가 생긴 문제.
+#[derive(Debug, Default)]
+pub struct ShareTargets {
+    /// (보여 줄 이름, 대상)
+    pub items: Vec<(String, CaptureTarget)>,
+    /// 못 읽은 목록과 이유
+    pub problems: Vec<String>,
+}
+
+impl ShareTargets {
+    /// 목록을 다 읽지 못했으면 이유와 할 일을 한 줄로.
+    pub fn notice(&self) -> Option<String> {
+        if self.problems.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}. Mac이면 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 기록에서 \
+             화면 기록 권한을 확인하고 앱을 다시 열어 주세요.",
+            self.problems.join(", ")
+        ))
+    }
+}
+
+/// 창과 화면 목록을 읽은 결과로 공유 대상 목록을 만든다.
+///
+/// 목록을 못 읽어도 항목을 말없이 빼지 않고 `problems`에 이유를 남긴다.
+pub fn share_targets(
+    picker: bool,
+    windows: Result<Vec<SourceInfo>>,
+    screens: Result<Vec<SourceInfo>>,
+    screen_without_list: bool,
+) -> ShareTargets {
+    let mut t = ShareTargets::default();
+    if picker {
+        t.items
+            .push(("창 고르기 (macOS)".to_owned(), CaptureTarget::Picker));
+    }
+    match windows {
+        Ok(list) => {
+            for w in list {
+                t.items.push((
+                    format!("창: {}", w.title),
+                    CaptureTarget::Window(Some(w.id)),
+                ));
+            }
+        }
+        Err(e) => t.problems.push(format!("창 목록을 읽지 못함 ({e:#})")),
+    }
+    let whole = || ("화면 전체".to_owned(), CaptureTarget::Screen(None));
+    match screens {
+        Ok(list) if list.is_empty() => {
+            if screen_without_list {
+                t.items.push(whole());
+            } else {
+                t.problems
+                    .push("화면 목록이 비어 있음 (찍을 수 있는 화면이 없음)".to_owned());
+            }
+        }
+        Ok(list) => {
+            let many = list.len() > 1;
+            for (i, s) in list.into_iter().enumerate() {
+                let label = if many {
+                    format!("화면 {}", i + 1)
+                } else {
+                    "화면 전체".to_owned()
+                };
+                t.items.push((label, CaptureTarget::Screen(Some(s.id))));
+            }
+        }
+        Err(e) => {
+            // 시작할 때 다시 시도해 볼 수 있게 화면 전체는 남긴다 (실패하면 그때 이유가 나온다).
+            t.items.push(whole());
+            t.problems.push(format!("화면 목록을 읽지 못함 ({e:#})"));
+        }
+    }
+    // 아무것도 읽지 못해도 창을 공유해 볼 수는 있다.
+    if t.items.is_empty() {
+        t.items
+            .push(("첫 번째 창".to_owned(), CaptureTarget::Window(None)));
+    }
+    t.items.push((
+        "시험 영상 1080p".to_owned(),
+        CaptureTarget::TestPattern {
+            width: 1920,
+            height: 1080,
+        },
+    ));
+    t
+}
+
 fn new_capturer(kind: SourceKind, picker: bool, cursor: bool) -> Result<DesktopCapturer> {
     let mut options = DesktopCapturerOptions::new(kind.to_libwebrtc());
     options.set_include_cursor(cursor);
@@ -382,22 +509,14 @@ impl Worker {
         let source: Option<CaptureSource> = if picker {
             None
         } else {
-            let list = capturer.get_source_list();
-            let found = match wanted {
-                Some(id) => list.into_iter().find(|s| s.id() == id),
-                None => list.into_iter().find(|s| can_show(kind, &s.title())),
-            };
-            match (found, wanted) {
-                (Some(s), _) => Some(s),
-                (None, Some(id)) => bail!(
-                    "{} {id}번을 찾을 수 없음 (`jojal sources`로 번호 확인)",
-                    kind.label()
-                ),
-                (None, None) => bail!(
-                    "찍을 수 있는 {}이 없음 (Mac이면 화면 기록 권한을 확인해 주세요)",
-                    kind.label()
-                ),
-            }
+            pick_source(
+                kind,
+                wanted,
+                capturer.get_source_list(),
+                |s| s.id(),
+                |s| s.title(),
+                can_capture_screen_without_list(),
+            )?
         };
         let mailbox: Mailbox = Arc::new(Mutex::new(None));
         let slot = mailbox.clone();
@@ -596,6 +715,154 @@ mod tests {
     use super::*;
     use crate::video::{rgba_len, write_rgba};
     use std::sync::mpsc;
+
+    fn src(kind: SourceKind, id: u64, title: &str) -> SourceInfo {
+        SourceInfo {
+            kind,
+            id,
+            title: title.into(),
+        }
+    }
+
+    fn pick(
+        kind: SourceKind,
+        wanted: Option<u64>,
+        list: Vec<SourceInfo>,
+        without_list: bool,
+    ) -> Result<Option<SourceInfo>> {
+        pick_source(
+            kind,
+            wanted,
+            list,
+            |s| s.id,
+            |s| s.title.clone(),
+            without_list,
+        )
+    }
+
+    #[test]
+    fn whole_screen_starts_without_a_list_where_the_os_allows_it() {
+        // Mac(ScreenCaptureKit)은 화면 목록을 비워 주지만 고르지 않고 시작하면 첫 화면을 찍는다.
+        let got = pick(SourceKind::Screen, None, vec![], true).expect("Mac이면 시작해야 함");
+        assert_eq!(got, None, "고르지 않고 시작");
+        // 다른 운영체제에서 목록이 비면 이유를 담아 실패한다.
+        let err = pick(SourceKind::Screen, None, vec![], false).unwrap_err();
+        assert!(
+            err.to_string().contains("찍을 수 있는 화면이 없음"),
+            "{err}"
+        );
+        // 창은 목록 없이 시작하지 않는다.
+        assert!(pick(SourceKind::Window, None, vec![], true).is_err());
+    }
+
+    #[test]
+    fn chosen_or_first_source_is_picked_and_missing_numbers_fail() {
+        let screens = vec![
+            src(SourceKind::Screen, 7, ""),
+            src(SourceKind::Screen, 9, ""),
+        ];
+        let got = pick(SourceKind::Screen, Some(9), screens.clone(), true).unwrap();
+        assert_eq!(got.map(|s| s.id), Some(9));
+        let got = pick(SourceKind::Screen, None, screens.clone(), false).unwrap();
+        assert_eq!(got.map(|s| s.id), Some(7));
+        // 번호를 지정했는데 없으면 목록 없이 찍지 않고 실패한다.
+        let err = pick(SourceKind::Screen, Some(3), screens, true).unwrap_err();
+        assert!(err.to_string().contains("3번을 찾을 수 없음"), "{err}");
+        // 제목 없는 창은 건너뛴다.
+        let windows = vec![
+            src(SourceKind::Window, 1, " "),
+            src(SourceKind::Window, 2, "메모"),
+        ];
+        let got = pick(SourceKind::Window, None, windows, false).unwrap();
+        assert_eq!(got.map(|s| s.id), Some(2));
+    }
+
+    fn labels(t: &ShareTargets) -> Vec<&str> {
+        t.items.iter().map(|(l, _)| l.as_str()).collect()
+    }
+
+    #[test]
+    fn whole_screen_stays_in_the_list_when_the_screen_list_is_empty_on_mac() {
+        let windows = Ok(vec![src(SourceKind::Window, 5, "Chrome")]);
+        let t = share_targets(true, windows, Ok(vec![]), true);
+        assert_eq!(
+            labels(&t),
+            [
+                "창 고르기 (macOS)",
+                "창: Chrome",
+                "화면 전체",
+                "시험 영상 1080p"
+            ]
+        );
+        assert!(t
+            .items
+            .contains(&("화면 전체".into(), CaptureTarget::Screen(None))));
+        assert_eq!(t.notice(), None, "Mac에서 화면 목록이 빈 것은 정상");
+    }
+
+    #[test]
+    fn screens_are_listed_by_number_when_there_are_several() {
+        let one = share_targets(
+            false,
+            Ok(vec![]),
+            Ok(vec![src(SourceKind::Screen, 4, "")]),
+            false,
+        );
+        assert!(one
+            .items
+            .contains(&("화면 전체".into(), CaptureTarget::Screen(Some(4)))));
+        let two = share_targets(
+            false,
+            Ok(vec![]),
+            Ok(vec![
+                src(SourceKind::Screen, 4, ""),
+                src(SourceKind::Screen, 6, ""),
+            ]),
+            false,
+        );
+        assert!(two
+            .items
+            .contains(&("화면 1".into(), CaptureTarget::Screen(Some(4)))));
+        assert!(two
+            .items
+            .contains(&("화면 2".into(), CaptureTarget::Screen(Some(6)))));
+        // 아무것도 없을 때만 첫 번째 창을 넣는다 (예전처럼). 화면이 있으면 넣지 않는다.
+        assert!(!labels(&one).contains(&"첫 번째 창"));
+        let none = share_targets(false, Ok(vec![]), Ok(vec![]), false);
+        assert_eq!(
+            none.items[0],
+            ("첫 번째 창".into(), CaptureTarget::Window(None))
+        );
+    }
+
+    #[test]
+    fn unreadable_lists_keep_entries_and_say_why() {
+        let t = share_targets(
+            true,
+            Err(anyhow!("창 캡처를 시작할 수 없음")),
+            Err(anyhow!("화면 캡처를 시작할 수 없음")),
+            true,
+        );
+        // 화면 전체는 말없이 사라지지 않는다.
+        assert!(t
+            .items
+            .contains(&("화면 전체".into(), CaptureTarget::Screen(None))));
+        assert!(t
+            .items
+            .contains(&("창 고르기 (macOS)".into(), CaptureTarget::Picker)));
+        let notice = t.notice().expect("못 읽은 이유를 보여 줘야 함");
+        assert!(notice.contains("창 목록"), "{notice}");
+        assert!(notice.contains("화면 목록"), "{notice}");
+        assert!(notice.contains("화면 기록 권한"), "{notice}");
+        // 다른 운영체제에서 화면 목록이 비면 그것도 알려 준다.
+        let t = share_targets(
+            false,
+            Ok(vec![src(SourceKind::Window, 1, "a")]),
+            Ok(vec![]),
+            false,
+        );
+        assert!(t.notice().expect("이유").contains("화면 목록"));
+    }
 
     #[test]
     fn fit_keeps_aspect_and_even_sizes() {

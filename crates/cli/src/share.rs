@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use jojal_core::call::RemoteVideo;
 use jojal_core::capture::{
-    has_system_picker, list_sources, CaptureConfig, CaptureEvent, CaptureTarget, ScreenCapture,
-    SourceKind, DEFAULT_FPS,
+    can_capture_screen_without_list, has_system_picker, list_sources, CaptureConfig, CaptureEvent,
+    CaptureTarget, ScreenCapture, SourceKind, DEFAULT_FPS,
 };
 use jojal_core::quality::{encoder_info, ShareCodec, ShareQuality, ShareSettings};
 use jojal_core::video::{rgba_len, write_rgba, I420Buffer, VideoBuffer};
@@ -186,7 +186,13 @@ pub fn sources() -> Result<()> {
     for kind in [SourceKind::Screen, SourceKind::Window] {
         println!("{}:", kind.label());
         match list_sources(kind) {
-            Ok(list) if list.is_empty() => println!("  (없음)"),
+            Ok(list) if list.is_empty() => {
+                if kind == SourceKind::Screen && can_capture_screen_without_list() {
+                    println!("  (목록은 비어 있지만 번호 없이 공유하면 첫 번째 화면을 찍어요)");
+                } else {
+                    println!("  (없음)");
+                }
+            }
             Ok(list) => {
                 for s in list {
                     if s.title.is_empty() {
