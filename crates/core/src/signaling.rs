@@ -82,7 +82,12 @@ pub(crate) async fn open(url: &str) -> Result<(Ws, String)> {
         .max_frame_size(Some(MAX_MESSAGE_BYTES));
     let (mut ws, _) = tokio::time::timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async_with_config(url, Some(config), true),
+        tokio_tungstenite::connect_async_tls_with_config(
+            url,
+            Some(config),
+            true,
+            Some(crate::tls::connector()),
+        ),
     )
     .await
     .map_err(|_| anyhow!("시그널링 서버 접속 시간 초과: {url}"))?
@@ -120,7 +125,7 @@ pub async fn submit_revocation(url: &str, revocation: &Revocation) -> Result<()>
 }
 
 impl SignalingClient {
-    /// 서버(`ws://호스트:포트`)에 접속해 `room` 방에 들어간다.
+    /// 서버(`ws://호스트:포트`나 `wss://도메인`)에 접속해 `room` 방에 들어간다.
     pub async fn connect(url: &str, room: &str, identity: Arc<Identity>) -> Result<Joined> {
         if !is_valid_room_name(room) {
             bail!("방 이름은 글자, 숫자, -, _ 로 1~64자여야 함");

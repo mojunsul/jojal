@@ -965,7 +965,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: 6px;
                     LineEdit {
-                        placeholder-text: "서버 PC 주소 (한 번만, 예: 192.168.0.10)";
+                        placeholder-text: "서버 주소 (예: 192.168.0.10, jojal.example.com)";
                         text <=> root.server-edit;
                         accepted(t) => { root.save-server(t); }
                     }

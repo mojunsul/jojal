@@ -337,12 +337,18 @@ pub fn new_room() -> Result<String> {
     Ok(format!("call-{}", random_hex()?))
 }
 
-/// 사용자가 넣은 서버 주소를 `ws://호스트:포트`로 다듬는다.
+/// 사용자가 넣은 서버 주소를 `ws://호스트:포트`나 `wss://도메인`으로 다듬는다.
+///
+/// `jojal.example.com`처럼 공개 도메인만 넣으면 인터넷에 연 서버로 보고 `wss://`로 읽는다.
+/// IP 주소, 집 안이나 Tailscale에서 쓰는 이름, 포트를 붙인 주소는 `ws://`로 읽는다.
 pub fn normalize_server(s: &str) -> Result<String> {
     let s = s.trim();
     let (scheme, rest) = match s.split_once("://") {
         Some((scheme @ ("ws" | "wss"), rest)) => (scheme, rest),
-        Some(_) => bail!("서버 주소는 ws://로 시작해야 해요 (예: ws://192.168.0.10:8787)"),
+        Some(_) => {
+            bail!("서버 주소는 ws://나 wss://로 시작해야 해요 (예: wss://jojal.example.com)")
+        }
+        None if is_public_domain(s.trim_end_matches('/')) => ("wss", s),
         None => ("ws", s),
     };
     let rest = rest.trim_end_matches('/');
@@ -352,17 +358,44 @@ pub fn normalize_server(s: &str) -> Result<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']' | '/'));
     if !ok {
-        bail!("서버 주소를 읽을 수 없어요 (예: 192.168.0.10)");
+        bail!("서버 주소를 읽을 수 없어요 (예: 192.168.0.10, jojal.example.com)");
     }
     let has_port = rest
         .rsplit(']')
         .next()
         .is_some_and(|tail| tail.contains(':'));
+    // 호스트 이름은 대소문자를 가리지 않는다. 같은 서버가 두 주소로 보이지 않게 맞춘다.
+    let rest = match rest.split_once('/') {
+        Some((host, path)) => format!("{}/{path}", host.to_ascii_lowercase()),
+        None => rest.to_ascii_lowercase(),
+    };
     Ok(if scheme == "ws" && !has_port && !rest.contains('/') {
         format!("ws://{rest}:{DEFAULT_PORT}")
     } else {
         format!("{scheme}://{rest}")
     })
+}
+
+/// 인터넷에서 쓰는 도메인 이름인지. 집 안에서만 통하는 이름과 IP 주소는 아니다.
+fn is_public_domain(host: &str) -> bool {
+    const HOME_ONLY: [&str; 7] = [
+        ".local",
+        ".lan",
+        ".home",
+        ".home.arpa",
+        ".internal",
+        ".localdomain",
+        ".ts.net", // Tailscale MagicDNS
+    ];
+    let host = host.to_ascii_lowercase();
+    let is_name = host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+    // 맨 끝이 숫자면 IPv4 주소다.
+    let has_domain = host
+        .rsplit_once('.')
+        .is_some_and(|(_, last)| last.starts_with(|c: char| c.is_ascii_alphabetic()));
+    is_name && has_domain && !HOME_ONLY.iter().any(|end| host.ends_with(end))
 }
 
 /// 로비를 시작한다. 반드시 tokio 런타임 안에서 부른다.
@@ -1700,6 +1733,30 @@ mod tests {
         assert!(normalize_server(&"a".repeat(201)).is_err());
         for bad in ["", "http://a", "a b", "ws://", "a?b"] {
             assert!(normalize_server(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_bare_public_domain_means_wss() {
+        let ok = |s: &str| normalize_server(s).unwrap();
+        // 도메인만 넣으면 인터넷에 연 서버로 보고 암호화해서 붙는다.
+        assert_eq!(ok("jojal.example.com"), "wss://jojal.example.com");
+        assert_eq!(ok(" Jojal.Example.com/ "), "wss://jojal.example.com");
+        // 집 안과 Tailscale에서 쓰는 이름, IP, 포트를 붙인 주소는 전처럼 읽는다.
+        for (typed, url) in [
+            ("server.local", "ws://server.local:8787"),
+            ("server.lan", "ws://server.lan:8787"),
+            ("server.home.arpa", "ws://server.home.arpa:8787"),
+            ("server.internal", "ws://server.internal:8787"),
+            ("server.tail1234.ts.net", "ws://server.tail1234.ts.net:8787"),
+            ("server", "ws://server:8787"),
+            ("100.101.102.103", "ws://100.101.102.103:8787"),
+            ("[fd7a:115c:a1e0::1]", "ws://[fd7a:115c:a1e0::1]:8787"),
+            ("jojal.example.com:8787", "ws://jojal.example.com:8787"),
+            ("ws://jojal.example.com", "ws://jojal.example.com:8787"),
+            ("wss://jojal.example.com", "wss://jojal.example.com"),
+        ] {
+            assert_eq!(ok(typed), url, "{typed}");
         }
     }
 

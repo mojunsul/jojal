@@ -25,6 +25,7 @@ pub mod quality;
 pub mod relay;
 pub mod share;
 pub mod signaling;
+mod tls;
 pub mod video;
 
 pub use jojal_protocol as protocol;

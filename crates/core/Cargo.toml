@@ -19,12 +19,19 @@ if-addrs = "0.16"
 # 고친 사본(vendor/libwebrtc)과 같은 버전으로 고정한다. 판 올리는 법은 vendor/PATCHES.md.
 libwebrtc = "=0.5.2"
 log = "0.4"
+# wss:// 접속 (tls.rs). 암호 계산은 ring을 쓴다: C 빌드 도구가 따로 필요 없고 libwebrtc의 BoringSSL과 이름이 겹치지 않는다.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
-tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+# 브라우저가 믿는 인증 기관 목록. 운영체제 설정과 상관없이 세 OS에서 똑같이 확인한다.
+webpki-roots = "1"
 
 [dev-dependencies]
+# wss:// 시험용 가짜 인증 기관과 TLS 프록시 (tls.rs)
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tempfile = "3"
 env_logger = { version = "0.11", default-features = false }
 
