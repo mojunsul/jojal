@@ -302,7 +302,8 @@ async fn share_started_before_connecting_is_announced() {
         })
         .await;
     }
-    let (got, _, _) = watch(b.video.as_mut().unwrap(), 3).await;
+    let (got, read, _) = watch(b.video.as_mut().unwrap(), 3).await;
+    println!("PROBE got={got} read={read} watcher_offers={}", b_id.public_key() < a_id.public_key());
     assert!(got >= 5, "프레임이 와야 함 ({got}개)");
     a.handle.hang_up().await;
     b.handle.hang_up().await;

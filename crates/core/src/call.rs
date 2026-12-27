@@ -1564,8 +1564,12 @@ impl Engine {
                 pc.set_remote_description(answer)
                     .await
                     .map_err(|e| anyhow!("원격 SDP 설정 실패: {e:?}"))?;
+                if let Some(ms) = std::env::var("JOJAL_PROBE_PAUSE_MS").ok().and_then(|v| v.parse().ok()) {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
                 self.set_remote_session(&from, &session);
                 self.apply_video_params(&from);
+                self.attach_cryptors(&from);
                 self.flush_pending(&from).await;
             }
             SignalBody::Candidate {
@@ -1991,7 +1995,9 @@ impl Engine {
         pc.set_local_description(offer.clone())
             .await
             .map_err(|e| anyhow!("내 SDP 설정 실패: {e:?}"))?;
-        self.attach_cryptors(&peer);
+        if std::env::var_os("JOJAL_PROBE_OLD").is_none() {
+            self.attach_cryptors(&peer);
+        }
         self.signaling
             .send(
                 peer,
