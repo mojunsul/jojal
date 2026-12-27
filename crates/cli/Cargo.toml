@@ -18,7 +18,6 @@ jojal-signaling = { path = "../signaling" }
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
-log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # 이 프로세스의 CPU 사용률과 메모리만 읽는다 (캡처·화면 공유 측정용).

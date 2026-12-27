@@ -173,6 +173,10 @@ impl Write for LogFile {
 
 /// 파일이나 폴더를 운영체제의 기본 프로그램으로 연다.
 pub fn open_path(path: &Path) -> io::Result<()> {
+    spawn(&mut open_command(path))
+}
+
+fn open_command(path: &Path) -> Command {
     let opener = if cfg!(target_os = "macos") {
         "/usr/bin/open"
     } else if cfg!(windows) {
@@ -180,7 +184,9 @@ pub fn open_path(path: &Path) -> io::Result<()> {
     } else {
         "xdg-open"
     };
-    spawn(Command::new(opener).arg(path))
+    let mut cmd = Command::new(opener);
+    cmd.arg(path);
+    cmd
 }
 
 /// 창을 띄우지 못했을 때. 터미널이 없으면 오류를 볼 곳이 없으므로 로그 파일을 열어 보여 준다.
@@ -192,17 +198,21 @@ pub fn show_startup_error(home: &Home) {
 
 /// 같은 컴퓨터에서 시험용 사람으로 앱을 하나 더 연다.
 pub fn open_test_person(base: &Path) -> io::Result<()> {
-    let exe = std::env::current_exe()?;
-    let mut cmd = match app_bundle(&exe) {
+    spawn(&mut test_person_command(&std::env::current_exe()?, base))
+}
+
+fn test_person_command(exe: &Path, base: &Path) -> Command {
+    let mut cmd = match app_bundle(exe) {
         // Mac: 실행 파일을 바로 띄우면 이 앱에 딸린 프로그램이 된다. 앱으로 새로 연다(-n).
         Some(bundle) => {
             let mut c = Command::new("/usr/bin/open");
             c.arg("-n").arg(bundle).arg("--args");
             c
         }
-        None => Command::new(&exe),
+        None => Command::new(exe),
     };
-    spawn(cmd.arg("--home").arg(base).arg("--test-person"))
+    cmd.arg("--home").arg(base).arg("--test-person");
+    cmd
 }
 
 /// `Jojal.app/Contents/MacOS/Jojal`이면 `Jojal.app`.
@@ -304,5 +314,118 @@ mod tests {
         assert_eq!(app_bundle(&exe), Some(app.as_path()));
         assert_eq!(app_bundle(Path::new("/x/target/release/jojal-app")), None);
         let _ = fs::remove_dir_all(app.parent().unwrap());
+    }
+
+    #[test]
+    fn eight_people_at_most_including_me() {
+        let base = temp("people");
+        let mut open: Vec<_> = (2..=MAX_PERSON)
+            .map(|_| Home::open(base.clone(), true).unwrap())
+            .collect();
+        assert_eq!(open.last().unwrap().person, 8);
+        let full = Home::open(base.clone(), true).err().unwrap().to_string();
+        assert!(full.contains("7명까지만"), "{full}");
+        open.remove(3);
+        assert_eq!(Home::open(base.clone(), true).unwrap().person, 5);
+        drop(open);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn log_folder_is_inside_the_persons_folder() {
+        let base = temp("logdir");
+        let home = Home::open(base.clone(), true).unwrap();
+        assert_eq!(home.log_dir(), base.join("test-2").join("logs"));
+        drop(home);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn folder_that_cannot_be_made_is_an_error() {
+        let base = temp("blocked");
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("file"), "").unwrap();
+        assert!(Home::open(base.join("file"), false).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_second_app_keeps_writing_after_the_first() {
+        let dir = temp("append");
+        for text in ["하나", "둘"] {
+            let mut log = LogFile::open(&dir, false).unwrap();
+            write!(log, "{text} ").unwrap();
+            log.flush().unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("jojal.log")).unwrap(),
+            "하나 둘 "
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_line_that_just_fits_is_kept() {
+        let dir = temp("fits");
+        let mut log = LogFile::open(&dir, false).unwrap();
+        assert_eq!(log.left, 10_485_760, "파일 하나에 10MB까지");
+        log.left = 8;
+        assert_eq!(log.write(b"12345678").unwrap(), 8);
+        assert_eq!(log.write(b"9").unwrap(), 1, "넘쳐도 앱에는 쓴 것으로 알림");
+        assert_eq!(
+            fs::read_to_string(dir.join("jojal.log")).unwrap(),
+            "12345678"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn label_has_the_version() {
+        let label = build_label();
+        assert!(label.starts_with(env!("CARGO_PKG_VERSION")), "{label}");
+        assert!(label.ends_with(')') && !label.ends_with("()"), "{label}");
+    }
+
+    fn args(cmd: &Command) -> Vec<&Path> {
+        cmd.get_args().map(Path::new).collect()
+    }
+
+    #[test]
+    fn folder_is_opened_by_the_system() {
+        let cmd = open_command(Path::new("/a b/logs"));
+        assert_eq!(args(&cmd), [Path::new("/a b/logs")]);
+        let program = if cfg!(target_os = "macos") {
+            "/usr/bin/open"
+        } else if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        };
+        assert_eq!(cmd.get_program(), program);
+    }
+
+    #[test]
+    fn another_person_opens_as_a_new_app() {
+        let (exe, base) = (Path::new("/x/jojal-app"), Path::new("/내 폴더"));
+        let person = [Path::new("--home"), base, Path::new("--test-person")];
+        let cmd = test_person_command(exe, base);
+        assert_eq!(cmd.get_program(), exe);
+        assert_eq!(args(&cmd), person);
+
+        let app = temp("open").join("Jojal.app");
+        fs::create_dir_all(app.join("Contents")).unwrap();
+        fs::write(app.join("Contents/Info.plist"), "").unwrap();
+        let cmd = test_person_command(&app.join("Contents/MacOS/Jojal"), base);
+        assert_eq!(cmd.get_program(), "/usr/bin/open");
+        let mut want = vec![Path::new("-n"), &app, Path::new("--args")];
+        want.extend(person);
+        assert_eq!(args(&cmd), want);
+        let _ = fs::remove_dir_all(app.parent().unwrap());
+    }
+
+    #[test]
+    fn missing_program_is_an_error() {
+        assert!(spawn(&mut Command::new("/없는/프로그램")).is_err());
     }
 }

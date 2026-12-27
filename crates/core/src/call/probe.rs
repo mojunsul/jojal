@@ -39,6 +39,31 @@ pub(super) struct ProbeRx {
     mark: Option<(Instant, u64)>,
 }
 
+impl ProbeRx {
+    /// 조각을 센다. 다 받았으면 잰 속도(bps)를 준다. 너무 짧아 잴 수 없었으면 0.
+    fn add(&mut self, now: Instant, len: usize) -> Option<f64> {
+        self.got += len as u64;
+        if self.mark.is_none() && self.got >= self.expected / WARMUP_FRACTION {
+            self.mark = Some((now, self.got));
+        }
+        if self.got < self.expected {
+            return None;
+        }
+        Some(match self.mark {
+            Some((at, base)) if now > at => {
+                (self.got - base) as f64 * 8.0 / now.duration_since(at).as_secs_f64()
+            }
+            _ => 0.0,
+        })
+    }
+}
+
+/// 공유하는 사람의 업로드로는 모두에게 보낼 수 없어 포워더가 필요한지.
+fn needs_forwarder(sharer_bps: u64, need_bps: u64, viewers: usize) -> bool {
+    let slots = (sharer_bps as f64 / (need_bps.max(1) as f64 * HEADROOM)).floor() as usize;
+    viewers >= 2 && slots < viewers
+}
+
 impl Engine {
     /// 연결마다 재기용 채널을 연다 (제어 채널처럼 두 쪽이 같은 번호로 각자 만든다).
     pub(super) fn open_probe_channel(&mut self, peer: &PublicKey, pc: &PeerConnection) {
@@ -76,8 +101,7 @@ impl Engine {
         need_bps: u64,
         viewers: &[Viewer<PublicKey>],
     ) {
-        let slots = (sharer_bps as f64 / (need_bps.max(1) as f64 * HEADROOM)).floor() as usize;
-        if slots >= viewers.len() || viewers.len() < 2 {
+        if !needs_forwarder(sharer_bps, need_bps, viewers.len()) {
             return;
         }
         let now = Instant::now();
@@ -127,19 +151,8 @@ impl Engine {
         let Some(rx) = s.probe_rx.as_mut() else {
             return;
         };
-        let now = Instant::now();
-        rx.got += len as u64;
-        if rx.mark.is_none() && rx.got >= rx.expected / WARMUP_FRACTION {
-            rx.mark = Some((now, rx.got));
-        }
-        if rx.got < rx.expected {
+        let Some(bps) = rx.add(Instant::now(), len) else {
             return;
-        }
-        let bps = match rx.mark {
-            Some((at, base)) if now > at => {
-                (rx.got - base) as f64 * 8.0 / now.duration_since(at).as_secs_f64()
-            }
-            _ => 0.0,
         };
         s.probe_rx = None;
         self.probing = None;
@@ -223,5 +236,44 @@ async fn send_probe(dc: DataChannel) {
             return;
         }
         sent += CHUNK as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwarder_is_needed_only_when_upload_is_short_for_two_or_more() {
+        // 한 명에게 3Mbps면 여유를 두어 3.75Mbps가 든다
+        let needs = |sharer, viewers| needs_forwarder(sharer, 3_000_000, viewers);
+        assert!(!needs(7_500_000, 2));
+        assert!(needs(7_499_999, 2));
+        assert!(!needs(7_500_000, 1) && !needs(0, 1) && !needs(0, 0));
+        assert!(needs(7_500_000, 3));
+        assert!(
+            !needs_forwarder(10, 0, 2),
+            "필요한 양을 모르면(0) 나누다 멈추지 않는다"
+        );
+    }
+
+    #[test]
+    fn speed_is_measured_after_the_warm_up() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let rx = || ProbeRx {
+            expected: 4000,
+            got: 0,
+            mark: None,
+        };
+        let mut a = rx();
+        assert_eq!(a.add(t0, 999), None);
+        assert_eq!(a.add(at(50), 1), None, "여기서부터 잰다");
+        assert_eq!(a.add(at(150), 2999), None);
+        // 3000바이트를 200ms에 받았다
+        let bps = a.add(at(250), 1).unwrap();
+        assert!((bps - 120_000.0).abs() < 0.01, "{bps}");
+        // 한꺼번에 와서 시간이 흐르지 않았으면 잴 수 없다
+        assert_eq!(rx().add(t0, 4000), Some(0.0));
     }
 }

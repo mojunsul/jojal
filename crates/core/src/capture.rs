@@ -118,8 +118,9 @@ impl Default for CaptureConfig {
 
 /// 화면 공유 기본 프레임 수.
 ///
-/// 60fps는 업로드가 1.5~2배 들고 화면 공유(글자, 문서)에서는 차이가 작아 30을 기본으로 한다.
-pub const DEFAULT_FPS: u32 = 30;
+/// 움직이는 화면도 매끄럽게 보이도록 60을 기본으로 한다 (동균 님 결정). 1080p 60fps는 자동 비트레이트
+/// 상한이 친구 한 명에 6Mbps로 30fps의 두 배이고, 업로드가 모자라면 포워딩이나 fps 낮추기로 맞춘다.
+pub const DEFAULT_FPS: u32 = 60;
 /// 고를 수 있는 프레임 수 범위.
 pub const FPS_RANGE: std::ops::RangeInclusive<u32> = 1..=60;
 
@@ -165,6 +166,18 @@ pub struct CaptureSnapshot {
     pub capture_ms: f64,
 }
 
+impl CaptureSnapshot {
+    /// `prev`부터 `secs`초 동안 찍은 fps와 새 화면이 없던 횟수를 한 줄로.
+    pub fn rate_line(&self, prev: &CaptureSnapshot, secs: f64) -> String {
+        if secs <= 0.0 || self.frames < prev.frames || self.skipped < prev.skipped {
+            return "찍기 재는 중".to_owned();
+        }
+        let fps = (self.frames - prev.frames) as f64 / secs;
+        let skips = (self.skipped - prev.skipped) as f64 / secs;
+        format!("찍기 {fps:.0}fps, 새 화면 없음 {skips:.0}번/초")
+    }
+}
+
 impl CaptureCounters {
     pub fn snapshot(&self) -> CaptureSnapshot {
         let frames = self.frames.load(Ordering::Relaxed);
@@ -198,14 +211,146 @@ pub fn list_sources(kind: SourceKind) -> Result<Vec<SourceInfo>> {
             id: s.id(),
             title: s.title(),
         })
-        .filter(|s| kind == SourceKind::Screen || !s.title.trim().is_empty())
+        .filter(|s| can_show(kind, &s.title))
         .collect();
     Ok(list)
+}
+
+/// 제목이 빈 창은 메뉴 막대처럼 사용자가 고를 창이 아니다. 화면에는 제목이 없어도 된다.
+fn can_show(kind: SourceKind, title: &str) -> bool {
+    kind == SourceKind::Screen || !title.trim().is_empty()
 }
 
 /// 이 운영체제가 운영체제의 고르기 화면을 지원하는지.
 pub fn has_system_picker() -> bool {
     cfg!(target_os = "macos")
+}
+
+/// 화면 목록 없이도 화면 전체를 찍을 수 있는지.
+///
+/// Mac의 ScreenCaptureKit 화면 캡처기는 고르기 화면을 쓰지 않으면 목록을 늘 비워 돌려주고,
+/// 화면을 고르지 않고 시작하면 첫 번째 디스플레이를 찍는다.
+pub fn can_capture_screen_without_list() -> bool {
+    cfg!(target_os = "macos")
+}
+
+/// 목록에서 찍을 대상을 고른다. `Ok(None)`은 고르지 않고 시작한다는 뜻이다
+/// (화면 전체를 원하는데 목록이 비었고, 운영체제가 목록 없이도 찍을 수 있을 때).
+pub(crate) fn pick_source<S>(
+    kind: SourceKind,
+    wanted: Option<u64>,
+    list: Vec<S>,
+    id_of: impl Fn(&S) -> u64,
+    title_of: impl Fn(&S) -> String,
+    screen_without_list: bool,
+) -> Result<Option<S>> {
+    let empty = list.is_empty();
+    let found = match wanted {
+        Some(id) => list.into_iter().find(|s| id_of(s) == id),
+        None => list.into_iter().find(|s| can_show(kind, &title_of(s))),
+    };
+    match (found, wanted) {
+        (Some(s), _) => Ok(Some(s)),
+        (None, Some(id)) => bail!(
+            "{} {id}번을 찾을 수 없음 (`jojal sources`로 번호 확인)",
+            kind.label()
+        ),
+        (None, None) if kind == SourceKind::Screen && empty && screen_without_list => Ok(None),
+        (None, None) => bail!(
+            "찍을 수 있는 {}이 없음 (Mac이면 화면 기록 권한을 확인해 주세요)",
+            kind.label()
+        ),
+    }
+}
+
+/// 공유할 수 있는 대상 목록과, 목록을 읽다가 생긴 문제.
+#[derive(Debug, Default)]
+pub struct ShareTargets {
+    /// (보여 줄 이름, 대상)
+    pub items: Vec<(String, CaptureTarget)>,
+    /// 못 읽은 목록과 이유
+    pub problems: Vec<String>,
+}
+
+impl ShareTargets {
+    /// 목록을 다 읽지 못했으면 이유와 할 일을 한 줄로.
+    pub fn notice(&self) -> Option<String> {
+        if self.problems.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}. Mac이면 시스템 설정 > 개인정보 보호 및 보안 > 화면 및 시스템 오디오 기록에서 \
+             화면 기록 권한을 확인하고 앱을 다시 열어 주세요.",
+            self.problems.join(", ")
+        ))
+    }
+}
+
+/// 창과 화면 목록을 읽은 결과로 공유 대상 목록을 만든다.
+///
+/// 목록을 못 읽어도 항목을 말없이 빼지 않고 `problems`에 이유를 남긴다.
+pub fn share_targets(
+    picker: bool,
+    windows: Result<Vec<SourceInfo>>,
+    screens: Result<Vec<SourceInfo>>,
+    screen_without_list: bool,
+) -> ShareTargets {
+    let mut t = ShareTargets::default();
+    if picker {
+        t.items
+            .push(("창 고르기 (macOS)".to_owned(), CaptureTarget::Picker));
+    }
+    match windows {
+        Ok(list) => {
+            for w in list {
+                t.items.push((
+                    format!("창: {}", w.title),
+                    CaptureTarget::Window(Some(w.id)),
+                ));
+            }
+        }
+        Err(e) => t.problems.push(format!("창 목록을 읽지 못함 ({e:#})")),
+    }
+    let whole = || ("화면 전체".to_owned(), CaptureTarget::Screen(None));
+    match screens {
+        Ok(list) if list.is_empty() => {
+            if screen_without_list {
+                t.items.push(whole());
+            } else {
+                t.problems
+                    .push("화면 목록이 비어 있음 (찍을 수 있는 화면이 없음)".to_owned());
+            }
+        }
+        Ok(list) => {
+            let many = list.len() > 1;
+            for (i, s) in list.into_iter().enumerate() {
+                let label = if many {
+                    format!("화면 {}", i + 1)
+                } else {
+                    "화면 전체".to_owned()
+                };
+                t.items.push((label, CaptureTarget::Screen(Some(s.id))));
+            }
+        }
+        Err(e) => {
+            // 시작할 때 다시 시도해 볼 수 있게 화면 전체는 남긴다 (실패하면 그때 이유가 나온다).
+            t.items.push(whole());
+            t.problems.push(format!("화면 목록을 읽지 못함 ({e:#})"));
+        }
+    }
+    // 아무것도 읽지 못해도 창을 공유해 볼 수는 있다.
+    if t.items.is_empty() {
+        t.items
+            .push(("첫 번째 창".to_owned(), CaptureTarget::Window(None)));
+    }
+    t.items.push((
+        "시험 영상 1080p".to_owned(),
+        CaptureTarget::TestPattern {
+            width: 1920,
+            height: 1080,
+        },
+    ));
+    t
 }
 
 fn new_capturer(kind: SourceKind, picker: bool, cursor: bool) -> Result<DesktopCapturer> {
@@ -228,7 +373,6 @@ pub struct ScreenCapture {
     stop: Arc<AtomicBool>,
     counters: Arc<CaptureCounters>,
     thread: Option<JoinHandle<()>>,
-    target: CaptureTarget,
 }
 
 impl ScreenCapture {
@@ -257,7 +401,6 @@ impl ScreenCapture {
         }
         let stop = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(CaptureCounters::default());
-        let target = config.target.clone();
 
         // 캡처 객체는 스레드 안에서 만든다. 만들기 결과를 먼저 받아서 오류를 바로 돌려준다.
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
@@ -284,7 +427,6 @@ impl ScreenCapture {
                 stop,
                 counters,
                 thread: Some(thread),
-                target,
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -295,11 +437,6 @@ impl ScreenCapture {
                 Err(anyhow!("캡처 스레드가 갑자기 끝남"))
             }
         }
-    }
-
-    /// 찍고 있는 대상.
-    pub fn target(&self) -> &CaptureTarget {
-        &self.target
     }
 
     /// 지금까지의 숫자.
@@ -385,24 +522,14 @@ impl Worker {
         let source: Option<CaptureSource> = if picker {
             None
         } else {
-            let list = capturer.get_source_list();
-            let found = match wanted {
-                Some(id) => list.into_iter().find(|s| s.id() == id),
-                None => list
-                    .into_iter()
-                    .find(|s| kind == SourceKind::Screen || !s.title().trim().is_empty()),
-            };
-            match (found, wanted) {
-                (Some(s), _) => Some(s),
-                (None, Some(id)) => bail!(
-                    "{} {id}번을 찾을 수 없음 (`jojal sources`로 번호 확인)",
-                    kind.label()
-                ),
-                (None, None) => bail!(
-                    "찍을 수 있는 {}이 없음 (Mac이면 화면 기록 권한을 확인해 주세요)",
-                    kind.label()
-                ),
-            }
+            pick_source(
+                kind,
+                wanted,
+                capturer.get_source_list(),
+                |s| s.id(),
+                |s| s.title(),
+                can_capture_screen_without_list(),
+            )?
         };
         let mailbox: Mailbox = Arc::new(Mutex::new(None));
         let slot = mailbox.clone();
@@ -602,6 +729,182 @@ mod tests {
     use crate::video::{rgba_len, write_rgba};
     use std::sync::mpsc;
 
+    fn src(kind: SourceKind, id: u64, title: &str) -> SourceInfo {
+        SourceInfo {
+            kind,
+            id,
+            title: title.into(),
+        }
+    }
+
+    fn pick(
+        kind: SourceKind,
+        wanted: Option<u64>,
+        list: Vec<SourceInfo>,
+        without_list: bool,
+    ) -> Result<Option<SourceInfo>> {
+        pick_source(
+            kind,
+            wanted,
+            list,
+            |s| s.id,
+            |s| s.title.clone(),
+            without_list,
+        )
+    }
+
+    #[test]
+    fn whole_screen_starts_without_a_list_where_the_os_allows_it() {
+        // Mac(ScreenCaptureKit)은 화면 목록을 비워 주지만 고르지 않고 시작하면 첫 화면을 찍는다.
+        let got = pick(SourceKind::Screen, None, vec![], true).expect("Mac이면 시작해야 함");
+        assert_eq!(got, None, "고르지 않고 시작");
+        // 다른 운영체제에서 목록이 비면 이유를 담아 실패한다.
+        let err = pick(SourceKind::Screen, None, vec![], false).unwrap_err();
+        assert!(
+            err.to_string().contains("찍을 수 있는 화면이 없음"),
+            "{err}"
+        );
+        // 창은 목록 없이 시작하지 않는다.
+        assert!(pick(SourceKind::Window, None, vec![], true).is_err());
+    }
+
+    #[test]
+    fn chosen_or_first_source_is_picked_and_missing_numbers_fail() {
+        let screens = vec![
+            src(SourceKind::Screen, 7, ""),
+            src(SourceKind::Screen, 9, ""),
+        ];
+        let got = pick(SourceKind::Screen, Some(9), screens.clone(), true).unwrap();
+        assert_eq!(got.map(|s| s.id), Some(9));
+        let got = pick(SourceKind::Screen, None, screens.clone(), false).unwrap();
+        assert_eq!(got.map(|s| s.id), Some(7));
+        // 번호를 지정했는데 없으면 목록 없이 찍지 않고 실패한다.
+        let err = pick(SourceKind::Screen, Some(3), screens, true).unwrap_err();
+        assert!(err.to_string().contains("3번을 찾을 수 없음"), "{err}");
+        // 제목 없는 창은 건너뛴다.
+        let windows = vec![
+            src(SourceKind::Window, 1, " "),
+            src(SourceKind::Window, 2, "메모"),
+        ];
+        let got = pick(SourceKind::Window, None, windows, false).unwrap();
+        assert_eq!(got.map(|s| s.id), Some(2));
+    }
+
+    fn labels(t: &ShareTargets) -> Vec<&str> {
+        t.items.iter().map(|(l, _)| l.as_str()).collect()
+    }
+
+    #[test]
+    fn whole_screen_stays_in_the_list_when_the_screen_list_is_empty_on_mac() {
+        let windows = Ok(vec![src(SourceKind::Window, 5, "Chrome")]);
+        let t = share_targets(true, windows, Ok(vec![]), true);
+        assert_eq!(
+            labels(&t),
+            [
+                "창 고르기 (macOS)",
+                "창: Chrome",
+                "화면 전체",
+                "시험 영상 1080p"
+            ]
+        );
+        assert!(t
+            .items
+            .contains(&("화면 전체".into(), CaptureTarget::Screen(None))));
+        assert_eq!(t.notice(), None, "Mac에서 화면 목록이 빈 것은 정상");
+    }
+
+    #[test]
+    fn screens_are_listed_by_number_when_there_are_several() {
+        let one = share_targets(
+            false,
+            Ok(vec![]),
+            Ok(vec![src(SourceKind::Screen, 4, "")]),
+            false,
+        );
+        assert!(one
+            .items
+            .contains(&("화면 전체".into(), CaptureTarget::Screen(Some(4)))));
+        let two = share_targets(
+            false,
+            Ok(vec![]),
+            Ok(vec![
+                src(SourceKind::Screen, 4, ""),
+                src(SourceKind::Screen, 6, ""),
+            ]),
+            false,
+        );
+        assert!(two
+            .items
+            .contains(&("화면 1".into(), CaptureTarget::Screen(Some(4)))));
+        assert!(two
+            .items
+            .contains(&("화면 2".into(), CaptureTarget::Screen(Some(6)))));
+        // 아무것도 없을 때만 첫 번째 창을 넣는다 (예전처럼). 화면이 있으면 넣지 않는다.
+        assert!(!labels(&one).contains(&"첫 번째 창"));
+        let none = share_targets(false, Ok(vec![]), Ok(vec![]), false);
+        assert_eq!(
+            none.items[0],
+            ("첫 번째 창".into(), CaptureTarget::Window(None))
+        );
+    }
+
+    #[test]
+    fn unreadable_lists_keep_entries_and_say_why() {
+        let t = share_targets(
+            true,
+            Err(anyhow!("창 캡처를 시작할 수 없음")),
+            Err(anyhow!("화면 캡처를 시작할 수 없음")),
+            true,
+        );
+        // 화면 전체는 말없이 사라지지 않는다.
+        assert!(t
+            .items
+            .contains(&("화면 전체".into(), CaptureTarget::Screen(None))));
+        assert!(t
+            .items
+            .contains(&("창 고르기 (macOS)".into(), CaptureTarget::Picker)));
+        let notice = t.notice().expect("못 읽은 이유를 보여 줘야 함");
+        assert!(notice.contains("창 목록"), "{notice}");
+        assert!(notice.contains("화면 목록"), "{notice}");
+        assert!(notice.contains("화면 기록 권한"), "{notice}");
+        // 다른 운영체제에서 화면 목록이 비면 그것도 알려 준다.
+        let t = share_targets(
+            false,
+            Ok(vec![src(SourceKind::Window, 1, "a")]),
+            Ok(vec![]),
+            false,
+        );
+        assert!(t.notice().expect("이유").contains("화면 목록"));
+    }
+
+    #[test]
+    fn default_share_fps_is_60() {
+        assert_eq!(DEFAULT_FPS, 60);
+        assert_eq!(CaptureConfig::default().fps, 60);
+        assert!(FPS_RANGE.contains(&DEFAULT_FPS));
+    }
+
+    #[test]
+    fn capture_rate_line_shows_captured_fps_and_skips() {
+        let prev = CaptureSnapshot {
+            frames: 100,
+            skipped: 10,
+            ..Default::default()
+        };
+        let now = CaptureSnapshot {
+            frames: 196,
+            skipped: 34,
+            ..Default::default()
+        };
+        assert_eq!(
+            now.rate_line(&prev, 2.0),
+            "찍기 48fps, 새 화면 없음 12번/초"
+        );
+        // 0초나 거꾸로 간 숫자(공유를 다시 켬)는 지금 값만으로 보여 주지 않는다.
+        assert_eq!(now.rate_line(&prev, 0.0), "찍기 재는 중");
+        assert_eq!(prev.rate_line(&now, 2.0), "찍기 재는 중");
+    }
+
     #[test]
     fn fit_keeps_aspect_and_even_sizes() {
         assert_eq!(fit_within(1920, 1080, (1920, 1080)), (1920, 1080));
@@ -795,5 +1098,188 @@ mod tests {
         let (w, h) = first.expect("5초 안에 화면 한 장은 찍혀야 함");
         println!("찍은 크기 {w}×{h}, {counters:?}");
         assert!(w >= 64 && h >= 64);
+    }
+
+    fn worker(events: mpsc::Sender<CaptureEvent>, frames: mpsc::Sender<CapturedFrame>) -> Worker {
+        Worker {
+            config: CaptureConfig::default(),
+            on_frame: Box::new(move |f| frames.send(f).unwrap()),
+            on_event: Box::new(move |e| events.send(e).unwrap()),
+            counters: Arc::default(),
+            stop: Arc::default(),
+            last_size: None,
+        }
+    }
+
+    #[test]
+    fn size_changes_are_announced_once() {
+        let (ev_tx, events) = mpsc::channel();
+        let (frame_tx, frames) = mpsc::channel();
+        let mut w = worker(ev_tx, frame_tx);
+        let before = now_us();
+        for (width, height) in [(64, 48), (64, 48), (64, 50), (66, 50), (66, 50)] {
+            w.deliver(I420Buffer::new_black(width, height));
+        }
+        let (started, resized) = (
+            |width, height| CaptureEvent::Started { width, height },
+            |width, height| CaptureEvent::Resized { width, height },
+        );
+        assert_eq!(
+            events.try_iter().collect::<Vec<_>>(),
+            [started(64, 48), resized(64, 50), resized(66, 50)]
+        );
+        let frames: Vec<_> = frames.try_iter().collect();
+        assert_eq!(frames.len(), 5);
+        assert_eq!(w.counters.snapshot().frames, 5);
+        // 유닉스 시간 마이크로초: 2020년보다 뒤이고, 방금 찍은 것
+        assert!(before > 1_577_836_800_000_000);
+        assert!(frames[0].timestamp_us >= before && frames[0].timestamp_us <= now_us());
+    }
+
+    #[test]
+    fn counters_are_averaged_per_frame() {
+        let c = CaptureCounters::default();
+        c.capture_us.store(500, Ordering::Relaxed);
+        assert_eq!(
+            c.snapshot(),
+            CaptureSnapshot::default(),
+            "0으로 나누지 않음"
+        );
+        c.frames.store(4, Ordering::Relaxed);
+        c.skipped.store(3, Ordering::Relaxed);
+        c.convert_us.store(10_000, Ordering::Relaxed);
+        assert_eq!(
+            c.snapshot(),
+            CaptureSnapshot {
+                frames: 4,
+                skipped: 3,
+                convert_ms: 2.5,
+                capture_ms: 0.125,
+            }
+        );
+    }
+
+    #[test]
+    fn targets_have_names_people_understand() {
+        for (target, name) in [
+            (CaptureTarget::Screen(None), "화면"),
+            (CaptureTarget::Screen(Some(2)), "화면 2"),
+            (CaptureTarget::Window(None), "창"),
+            (CaptureTarget::Window(Some(7)), "창 7"),
+            (CaptureTarget::Picker, "고르기 화면에서 고른 화면"),
+            (
+                CaptureTarget::TestPattern {
+                    width: 64,
+                    height: 48,
+                },
+                "시험 영상 64×48",
+            ),
+        ] {
+            assert_eq!(target.label(), name);
+        }
+        assert_eq!(SourceKind::Screen.label(), "화면");
+        assert_eq!(SourceKind::Window.label(), "창");
+        assert!(matches!(
+            SourceKind::Screen.to_libwebrtc(),
+            DesktopCaptureSourceType::Screen
+        ));
+        assert!(matches!(
+            SourceKind::Window.to_libwebrtc(),
+            DesktopCaptureSourceType::Window
+        ));
+    }
+
+    #[test]
+    fn default_capture_is_what_we_promise() {
+        let c = CaptureConfig::default();
+        assert_eq!(c.target, CaptureTarget::Picker);
+        assert_eq!((c.fps, c.max_size), (60, (1920, 1080)));
+        assert!(c.include_cursor);
+        assert_eq!(has_system_picker(), cfg!(target_os = "macos"));
+    }
+
+    #[test]
+    fn tiny_sizes_stay_usable() {
+        assert_eq!(fit_within(1, 1, (100, 100)), (2, 2));
+        // 아주 납작한 창을 줄여도 0이 되지 않는다
+        assert_eq!(fit_within(10_000, 3, (100, 100)), (100, 2));
+        assert_eq!(fit_within(3, 10_000, (100, 100)), (2, 100));
+        // 한쪽만 넘쳐도 줄인다
+        assert_eq!(fit_within(200, 50, (100, 100)), (100, 24));
+        assert_eq!(fit_within(50, 200, (100, 100)), (24, 100));
+    }
+
+    #[test]
+    fn smallest_images_and_exact_lengths() {
+        let one = [1u8; 4 * 2 * 4];
+        assert!(bgra_to_i420_fit(&one, 8, 2, 2, (64, 64)).is_some());
+        assert!(bgra_to_i420_fit(&one, 8, 1, 2, (64, 64)).is_none());
+        assert!(bgra_to_i420_fit(&one, 8, 2, 1, (64, 64)).is_none());
+        assert!(bgra_to_i420_fit(&one[..16], 8, 2, 2, (64, 64)).is_some());
+        assert!(bgra_to_i420_fit(&one[..15], 8, 2, 2, (64, 64)).is_none());
+        assert!(bgra_to_i420_fit(&one, 7, 2, 2, (64, 64)).is_none());
+    }
+
+    #[test]
+    fn too_small_settings_are_rejected_at_the_limit() {
+        let start = |max_size, width, height| {
+            ScreenCapture::start(
+                CaptureConfig {
+                    target: CaptureTarget::TestPattern { width, height },
+                    fps: 60,
+                    max_size,
+                    include_cursor: false,
+                },
+                |_| {},
+                |_| {},
+            )
+            .map(ScreenCapture::stop)
+        };
+        start((64, 64), 64, 64).unwrap();
+        for (max_size, width, height) in [
+            ((63, 64), 64, 64),
+            ((64, 63), 64, 64),
+            ((64, 64), 62, 64),
+            ((64, 64), 64, 62),
+            ((64, 64), 65, 64),
+            ((64, 64), 64, 65),
+        ] {
+            assert!(
+                start(max_size, width, height).is_err(),
+                "{max_size:?} {width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn dropping_the_capture_stops_the_thread() {
+        let (tx, rx) = mpsc::channel();
+        let capture = ScreenCapture::start(
+            CaptureConfig {
+                target: CaptureTarget::TestPattern {
+                    width: 64,
+                    height: 64,
+                },
+                fps: 60,
+                ..CaptureConfig::default()
+            },
+            move |f| {
+                let _ = tx.send(f);
+            },
+            |_| {},
+        )
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(capture);
+        // 스레드가 끝났으면 통로도 닫혀 있다 (남은 것만 읽고 끝)
+        while rx.try_recv().is_ok() {}
+        assert_eq!(rx.try_recv().err(), Some(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn windows_without_a_title_are_left_out() {
+        assert!(can_show(SourceKind::Window, "메모"));
+        assert!(!can_show(SourceKind::Window, "  "));
+        assert!(can_show(SourceKind::Screen, ""));
     }
 }

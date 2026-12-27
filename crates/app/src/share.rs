@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use jojal_core::call::RemoteVideo;
 use jojal_core::capture::{
-    has_system_picker, list_sources, CaptureConfig, CaptureTarget, SourceKind, DEFAULT_FPS,
+    can_capture_screen_without_list, has_system_picker, list_sources, share_targets, CaptureConfig,
+    CaptureTarget, SourceKind, DEFAULT_FPS,
 };
 use jojal_core::video::write_rgba;
 use slint::{
@@ -26,8 +27,21 @@ thread_local! {
     static TARGETS: RefCell<Vec<CaptureTarget>> = RefCell::default();
 }
 
-/// 고를 수 있는 fps (콤보 박스 순서와 같아야 함).
-const FPS_OPTIONS: [u32; 2] = [DEFAULT_FPS, 60];
+/// 고를 수 있는 fps (콤보 박스에 이 순서로 보인다).
+const FPS_OPTIONS: [u32; 2] = [30, 60];
+
+/// 콤보 박스에 보일 fps 이름.
+fn fps_labels() -> Vec<String> {
+    FPS_OPTIONS.iter().map(|f| format!("{f}fps")).collect()
+}
+
+/// 처음 골라 둘 fps 칸 (기본 fps).
+fn default_fps_index() -> i32 {
+    FPS_OPTIONS
+        .iter()
+        .position(|&f| f == DEFAULT_FPS)
+        .unwrap_or(0) as i32
+}
 
 /// 공유 버튼과 대상 목록을 연결한다.
 pub fn wire(
@@ -36,15 +50,20 @@ pub fn wire(
     rt: &tokio::runtime::Handle,
 ) {
     // 처음 목록. Mac은 화면 기록 권한을 묻지 않도록 창 목록을 바로 읽지 않는다.
-    set_targets(window, initial_targets());
+    set_targets(window, initial_targets(has_system_picker()));
+    let fps: Vec<SharedString> = fps_labels().into_iter().map(Into::into).collect();
+    window.set_share_fps_options(ModelRc::new(VecModel::from(fps)));
+    window.set_share_fps_index(default_fps_index());
     if !has_system_picker() {
         refresh(window.as_weak(), rt);
     }
-
     let weak = window.as_weak();
     let handle = rt.clone();
     window.on_refresh_share_sources(move || refresh(weak.clone(), &handle));
+    wire_buttons(window, commands);
+}
 
+fn wire_buttons(window: &AppWindow, commands: &UnboundedSender<UiCommand>) {
     // 무대의 친구 칸 단추도 여기서 잇는다 (화면 공유와 같은 무대에 있다).
     let tx = commands.clone();
     window.on_kick_peer(move |name| {
@@ -84,9 +103,9 @@ pub fn wire(
     });
 }
 
-fn initial_targets() -> Vec<(String, CaptureTarget)> {
+fn initial_targets(picker: bool) -> Vec<(String, CaptureTarget)> {
     let mut v = Vec::new();
-    if has_system_picker() {
+    if picker {
         v.push(("창 고르기 (macOS)".to_owned(), CaptureTarget::Picker));
     } else {
         v.push(("첫 번째 창".to_owned(), CaptureTarget::Window(None)));
@@ -112,39 +131,33 @@ fn set_targets(window: &AppWindow, targets: Vec<(String, CaptureTarget)>) {
 /// 창과 화면 목록을 다시 읽는다 (백그라운드).
 fn refresh(weak: Weak<AppWindow>, rt: &tokio::runtime::Handle) {
     rt.spawn_blocking(move || {
-        let mut targets = Vec::new();
-        if has_system_picker() {
-            targets.push(("창 고르기 (macOS)".to_owned(), CaptureTarget::Picker));
+        let t = share_targets(
+            has_system_picker(),
+            list_sources(SourceKind::Window),
+            list_sources(SourceKind::Screen),
+            can_capture_screen_without_list(),
+        );
+        let notice = t.notice();
+        if let Some(n) = &notice {
+            log::warn!("공유 목록을 다 읽지 못함: {n}");
         }
-        let windows = list_sources(SourceKind::Window).unwrap_or_default();
-        for w in windows {
-            targets.push((
-                format!("창: {}", w.title),
-                CaptureTarget::Window(Some(w.id)),
-            ));
-        }
-        let screens = list_sources(SourceKind::Screen).unwrap_or_default();
-        let many = screens.len() > 1;
-        for (i, s) in screens.into_iter().enumerate() {
-            let label = if many {
-                format!("화면 {}", i + 1)
-            } else {
-                "화면 전체".to_owned()
-            };
-            targets.push((label, CaptureTarget::Screen(Some(s.id))));
-        }
-        if targets.is_empty() {
-            targets.push(("첫 번째 창".to_owned(), CaptureTarget::Window(None)));
-        }
-        targets.push((
-            "시험 영상 1080p".to_owned(),
-            CaptureTarget::TestPattern {
-                width: 1920,
-                height: 1080,
-            },
-        ));
-        let _ = weak.upgrade_in_event_loop(move |w| set_targets(&w, targets));
+        let _ = weak.upgrade_in_event_loop(move |w| {
+            set_targets(&w, t.items);
+            if let Some(n) = notice {
+                w.set_status_text(n.into());
+            }
+        });
     });
+}
+
+/// 읽은 창과 화면으로 공유 목록을 만든다 (시험용, 운영체제와 상관없이 같은 결과).
+#[cfg(test)]
+fn found_targets(
+    picker: bool,
+    windows: Vec<jojal_core::capture::SourceInfo>,
+    screens: Vec<jojal_core::capture::SourceInfo>,
+) -> Vec<(String, CaptureTarget)> {
+    share_targets(picker, Ok(windows), Ok(screens), false).items
 }
 
 /// 상대 화면을 그릴 자리 (한 칸). UI가 바쁘면 오래된 프레임은 버린다.
@@ -226,5 +239,175 @@ pub async fn show_remote(name: String, mut video: RemoteVideo, slot: Arc<RemoteS
         let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
         write_rgba(frame.buffer.as_ref(), buffer.make_mut_bytes());
         slot.submit(buffer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use slint::Model;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::*;
+    use crate::testing::{on_ui, pump, window};
+    use jojal_core::capture::SourceInfo;
+
+    const PATTERN: CaptureTarget = CaptureTarget::TestPattern {
+        width: 1920,
+        height: 1080,
+    };
+
+    #[test]
+    fn first_list_does_not_need_permission() {
+        let targets = |picker| -> Vec<_> {
+            initial_targets(picker)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect()
+        };
+        assert_eq!(
+            targets(true),
+            [CaptureTarget::Picker, CaptureTarget::Screen(None), PATTERN]
+        );
+        assert_eq!(
+            targets(false),
+            [
+                CaptureTarget::Window(None),
+                CaptureTarget::Screen(None),
+                PATTERN
+            ]
+        );
+    }
+
+    fn source(kind: SourceKind, id: u64, title: &str) -> SourceInfo {
+        SourceInfo {
+            kind,
+            id,
+            title: title.into(),
+        }
+    }
+
+    #[test]
+    fn windows_and_screens_are_listed_by_name() {
+        let window = source(SourceKind::Window, 7, "메모");
+        let screen = |id| source(SourceKind::Screen, id, "");
+        assert_eq!(
+            found_targets(true, vec![window.clone()], vec![screen(1)]),
+            [
+                ("창 고르기 (macOS)".to_owned(), CaptureTarget::Picker),
+                ("창: 메모".to_owned(), CaptureTarget::Window(Some(7))),
+                ("화면 전체".to_owned(), CaptureTarget::Screen(Some(1))),
+                ("시험 영상 1080p".to_owned(), PATTERN),
+            ]
+        );
+        let labels =
+            |v: Vec<(String, CaptureTarget)>| -> Vec<_> { v.into_iter().map(|(l, _)| l).collect() };
+        assert_eq!(
+            labels(found_targets(false, vec![], vec![screen(1), screen(2)])),
+            ["화면 1", "화면 2", "시험 영상 1080p"]
+        );
+        // 아무것도 읽지 못해도 창을 공유해 볼 수는 있다
+        assert_eq!(
+            labels(found_targets(false, vec![], vec![])),
+            ["첫 번째 창", "시험 영상 1080p"]
+        );
+    }
+
+    #[test]
+    fn share_button_sends_what_is_chosen() {
+        on_ui(|| {
+            let w = window();
+            let (tx, mut commands) = unbounded_channel();
+            wire_buttons(&w, &tx);
+            set_targets(&w, initial_targets(true));
+            assert_eq!(w.get_share_sources().row_count(), 3);
+            assert_eq!(w.get_share_source_index(), 0);
+
+            let mut press = |index, fps| {
+                w.set_status_text("".into());
+                w.set_share_starting(false);
+                w.set_share_source_index(index);
+                w.set_share_fps_index(fps);
+                w.invoke_toggle_share();
+                (
+                    commands.try_recv().ok(),
+                    w.get_share_starting(),
+                    w.get_status_text(),
+                )
+            };
+            let (cmd, starting, text) = press(0, 0);
+            assert!(matches!(cmd, Some(UiCommand::StartShare(c))
+                if c.target == CaptureTarget::Picker && c.fps == 30));
+            assert!(starting);
+            assert!(text.contains("macOS 고르기 화면"));
+            let (cmd, _, text) = press(2, 1);
+            assert!(
+                matches!(cmd, Some(UiCommand::StartShare(c)) if c.target == PATTERN && c.fps == 60)
+            );
+            assert_eq!(text, "");
+            let (cmd, starting, text) = press(9, 0);
+            assert!(cmd.is_none() && !starting);
+            assert_eq!(text, "공유할 대상을 골라 주세요");
+
+            w.set_sharing(true);
+            w.invoke_toggle_share();
+            assert!(matches!(commands.try_recv(), Ok(UiCommand::StopShare)));
+            w.invoke_kick_peer("가".into());
+            assert!(matches!(commands.try_recv(), Ok(UiCommand::Kick(n)) if n == "가"));
+            w.invoke_block_peer("나".into());
+            assert!(matches!(commands.try_recv(), Ok(UiCommand::Block(n)) if n == "나"));
+
+            // 새 목록을 받으면 없어진 대상을 가리키지 않게 처음으로 돌아간다
+            w.set_share_source_index(2);
+            set_targets(&w, found_targets(false, vec![], vec![]));
+            assert_eq!(w.get_share_source_index(), 0);
+        });
+    }
+
+    #[test]
+    fn the_last_person_to_share_is_shown() {
+        let slot = RemoteSlot::new(Weak::default());
+        assert_eq!(slot.sharer(), None);
+        slot.set_sharing("가", true);
+        slot.set_sharing("나", true);
+        assert_eq!(slot.sharer().as_deref(), Some("나"));
+        slot.set_sharing("나", false);
+        assert_eq!(slot.sharer().as_deref(), Some("가"));
+        slot.set_sharing("나", true);
+        slot.set_sharing("가", true);
+        slot.set_sharing("가", true);
+        slot.set_sharing("가", false);
+        assert_eq!(slot.sharer().as_deref(), Some("나"));
+        slot.clear();
+        assert_eq!(slot.sharer(), None);
+    }
+
+    #[test]
+    fn only_the_newest_frame_is_drawn() {
+        on_ui(|| {
+            let w = window();
+            let slot = RemoteSlot::new(w.as_weak());
+            let width = |w: &AppWindow| w.get_remote_frame().size().width;
+            slot.submit(SharedPixelBuffer::new(2, 2));
+            slot.submit(SharedPixelBuffer::new(4, 2));
+            assert_eq!(width(&w), 0, "화면 스레드가 가져가기 전");
+            pump();
+            assert_eq!(width(&w), 4);
+            slot.submit(SharedPixelBuffer::new(6, 2));
+            pump();
+            assert_eq!(width(&w), 6, "한 번 그린 뒤에도 다음 장이 그려짐");
+        });
+    }
+
+    #[test]
+    fn fps_choice_starts_at_the_default_60fps() {
+        let labels = fps_labels();
+        assert_eq!(
+            labels,
+            ["30fps", "60fps"],
+            "보이는 이름이 고를 수 있는 값과 같다"
+        );
+        let i = default_fps_index();
+        assert_eq!(FPS_OPTIONS[i as usize], DEFAULT_FPS);
+        assert_eq!(FPS_OPTIONS[i as usize], 60);
     }
 }
