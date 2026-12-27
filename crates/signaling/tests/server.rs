@@ -82,7 +82,8 @@ async fn relay_between_two_peers() {
         welcome,
         ServerMessage::Welcome {
             room: "방".into(),
-            peers: vec![]
+            peers: vec![],
+            ice: vec![],
         }
     );
     let (mut wb, welcome) = join(&url, &b, "방").await;
@@ -90,7 +91,8 @@ async fn relay_between_two_peers() {
         welcome,
         ServerMessage::Welcome {
             room: "방".into(),
-            peers: vec![a.public_key()]
+            peers: vec![a.public_key()],
+            ice: vec![],
         }
     );
     assert_eq!(

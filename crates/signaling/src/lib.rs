@@ -19,7 +19,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -44,8 +44,10 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
 
+mod ice;
 mod limits;
 
+pub use ice::IceConfig;
 use limits::{visitor, Limits, Seat};
 
 /// 서버 설정.
@@ -76,6 +78,8 @@ pub struct ServerConfig {
     pub send_timeout: Duration,
     /// 폐기 목록에 담을 최대 키 수
     pub max_revoked: usize,
+    /// 방에 들어온 앱에 알려 줄 STUN/TURN 서버
+    pub ice: IceConfig,
     /// 이 서버를 가리키는 임의 값. 앱이 여러 주소로 같은 서버에 두 번 붙지 않게 한다.
     pub server_id: String,
 }
@@ -88,6 +92,12 @@ const MAX_FOUND: usize = 8;
 /// 찾기 속도 제한 (초당, 몰아서). 태그를 훑어 사람을 찾아내지 못하게 한다.
 const FIND_RATE: f64 = 0.5;
 const FIND_BURST: f64 = 10.0;
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 fn random_id() -> String {
     // 난수를 못 얻는 일은 사실상 없지만, 그때도 서버는 떠야 하므로 빈 값으로 둔다.
@@ -112,6 +122,7 @@ impl Default for ServerConfig {
             per_address_connections: 32,
             send_timeout: Duration::from_secs(10),
             max_revoked: 10_000,
+            ice: IceConfig::default(),
             server_id: random_id(),
         }
     }
@@ -433,6 +444,7 @@ async fn handle_connection(
     let welcome = ServerMessage::Welcome {
         room: room.clone(),
         peers: existing,
+        ice: shared.config.ice.servers(&peer, unix_now()),
     };
     let result = async {
         send(&mut ws, &welcome).await.map_err(|e| e.to_string())?;
