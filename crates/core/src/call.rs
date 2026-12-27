@@ -790,6 +790,8 @@ struct Engine {
     last_probe: Option<(PublicKey, Instant)>,
     /// 화면을 보내는 연결이 대역폭 때문에 화질을 낮추기 시작한 시각
     limited_since: Option<Instant>,
+    /// 공유 시작 때 건 비트레이트 바닥을 풀 때
+    start_floor: crate::quality::StartFloor,
     /// 업로드가 모자라서 포워딩 중 (이번 공유 동안 이어 간다)
     capacity_forward: bool,
     /// 다 쓴 암호화 객체와 넘기던 트랙. libwebrtc가 아직 쓸 수 있어 통화가 끝날 때 버린다.
@@ -886,6 +888,7 @@ impl Engine {
             probed: HashSet::new(),
             last_probe: None,
             limited_since: None,
+            start_floor: Default::default(),
             capacity_forward: false,
             retired: Vec::new(),
             closing: false,
@@ -1715,6 +1718,54 @@ impl Engine {
         }
     }
 
+    /// 공유를 시작할 때 혼잡 제어 추정을 다시 정한다.
+    ///
+    /// 통화 중 공유를 껐다 켜면 그 사이 소리만 보내 추정이 아주 낮아져 있어서, 그대로 두면
+    /// libwebrtc가 fps를 크게 깎고 늦게 되돌린다. 잰 업로드가 있으면 그 값으로 시작한다.
+    fn reset_share_start_bitrate(&mut self) {
+        let now = Instant::now();
+        let measured = self
+            .uplink
+            .current(now)
+            .and_then(|u| (u.basis != crate::relay::UplinkBasis::Rough).then_some(u.bps));
+        let viewers = self.sessions.values().filter(|s| s.connected).count();
+        let cap = self.share_max_bitrate();
+        for s in self.sessions.values() {
+            let start = crate::quality::share_start_bitrate(
+                measured,
+                viewers,
+                cap,
+                s.relayed.then_some(TURN_MAX_BITRATE_BPS),
+                self.share_settings.start_bitrate_bps,
+            );
+            log::info!(
+                "{}에게 공유 시작 비트레이트 {:.2}Mbps",
+                self.name(&s.peer),
+                start as f64 / 1e6
+            );
+            if let Err(e) = s.pc.set_bitrate(BitrateSettings {
+                min_bitrate_bps: Some(start),
+                start_bitrate_bps: Some(start),
+                max_bitrate_bps: None,
+            }) {
+                log::debug!("시작 비트레이트 설정 실패: {e:?}");
+            }
+        }
+        self.start_floor.begin(now);
+    }
+
+    /// 공유 시작 때 건 비트레이트 바닥을 푼다 (그 뒤로는 혼잡 제어가 정한다).
+    fn lift_start_floor(&mut self) {
+        if !self.start_floor.take_expired(Instant::now()) {
+            return;
+        }
+        for s in self.sessions.values() {
+            if let Err(e) = s.pc.set_bitrate(BitrateSettings::default()) {
+                log::debug!("비트레이트 바닥 풀기 실패: {e:?}");
+            }
+        }
+    }
+
     /// 지금 공유하는 화면 크기와 fps에서 친구 한 명에게 보낼 비트레이트 상한 (bps).
     fn share_max_bitrate(&self) -> u64 {
         self.share_settings
@@ -1768,6 +1819,7 @@ impl Engine {
         }
         if sharing {
             self.share_started = Some(Instant::now());
+            self.reset_share_start_bitrate();
         } else {
             self.share_started = None;
             self.planner.reset();
@@ -2264,6 +2316,7 @@ impl Engine {
 
     /// 연결마다 업로드 숫자를 읽어 내 업로드를 다시 재고, 바뀌었으면 알린다.
     async fn measure_uplink(&mut self) {
+        self.lift_start_floor();
         let links: Vec<(PublicKey, PeerConnection)> = self
             .sessions
             .values()
@@ -2311,7 +2364,16 @@ impl Engine {
         // 화면을 보내는 연결 중 하나라도 대역폭이 모자라면 그때부터 잰다.
         let limited = self.sharing && samples.iter().any(|s| s.video_limited);
         let now = Instant::now();
-        self.limited_since = limited_since(limited, self.limited_since, now);
+        let since = limited_since(limited, self.limited_since, now);
+        match (self.limited_since, since) {
+            (None, Some(_)) => log::info!("대역폭 때문에 화면 공유 화질을 낮추기 시작함"),
+            (Some(t), None) => log::info!(
+                "대역폭 때문에 낮춘 화면 공유 화질이 돌아옴 ({:.0}초 동안 낮춤)",
+                now.duration_since(t).as_secs_f64()
+            ),
+            _ => {}
+        }
+        self.limited_since = since;
         self.uplink.update(now, &samples);
         if let Some(up) = self.uplink.current(now) {
             let due = match &self.announced_uplink {

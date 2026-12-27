@@ -165,6 +165,18 @@ pub struct CaptureSnapshot {
     pub capture_ms: f64,
 }
 
+impl CaptureSnapshot {
+    /// `prev`부터 `secs`초 동안 찍은 fps와 새 화면이 없던 횟수를 한 줄로.
+    pub fn rate_line(&self, prev: &CaptureSnapshot, secs: f64) -> String {
+        if secs <= 0.0 || self.frames < prev.frames || self.skipped < prev.skipped {
+            return "찍기 재는 중".to_owned();
+        }
+        let fps = (self.frames - prev.frames) as f64 / secs;
+        let skips = (self.skipped - prev.skipped) as f64 / secs;
+        format!("찍기 {fps:.0}fps, 새 화면 없음 {skips:.0}번/초")
+    }
+}
+
 impl CaptureCounters {
     pub fn snapshot(&self) -> CaptureSnapshot {
         let frames = self.frames.load(Ordering::Relaxed);
@@ -862,6 +874,27 @@ mod tests {
             false,
         );
         assert!(t.notice().expect("이유").contains("화면 목록"));
+    }
+
+    #[test]
+    fn capture_rate_line_shows_captured_fps_and_skips() {
+        let prev = CaptureSnapshot {
+            frames: 100,
+            skipped: 10,
+            ..Default::default()
+        };
+        let now = CaptureSnapshot {
+            frames: 196,
+            skipped: 34,
+            ..Default::default()
+        };
+        assert_eq!(
+            now.rate_line(&prev, 2.0),
+            "찍기 48fps, 새 화면 없음 12번/초"
+        );
+        // 0초나 거꾸로 간 숫자(공유를 다시 켬)는 지금 값만으로 보여 주지 않는다.
+        assert_eq!(now.rate_line(&prev, 0.0), "찍기 재는 중");
+        assert_eq!(prev.rate_line(&now, 2.0), "찍기 재는 중");
     }
 
     #[test]

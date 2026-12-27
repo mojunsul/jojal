@@ -100,6 +100,61 @@ impl Default for ShareSettings {
 /// 자동 상한의 범위 (bps).
 const AUTO_MAX_BITRATE_RANGE: (u64, u64) = (1_000_000, 6_000_000);
 
+/// 공유를 시작할 때 거는 비트레이트 바닥을 이만큼 뒤에 푼다.
+///
+/// 시작 비트레이트만 다시 정해서는 libwebrtc의 낮아진 추정이 그대로라서, 잠깐 바닥(최소 비트레이트)을
+/// 걸어 인코더가 낮은 목표에서 fps를 깎지 않게 한다. 그동안 실제로 보낸 양으로 추정이 올라오면 푼다.
+pub const START_FLOOR_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 공유 시작 비트레이트 바닥을 언제 풀지 기억한다.
+#[derive(Debug, Default)]
+pub struct StartFloor {
+    until: Option<std::time::Instant>,
+}
+
+impl StartFloor {
+    /// 바닥을 걸었다.
+    pub fn begin(&mut self, now: std::time::Instant) {
+        self.until = Some(now + START_FLOOR_FOR);
+    }
+
+    /// 풀 때가 됐으면 `true`를 한 번만 돌려준다.
+    pub fn take_expired(&mut self, now: std::time::Instant) -> bool {
+        match self.until {
+            Some(t) if now >= t => {
+                self.until = None;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// 공유를 시작할 때 혼잡 제어 추정을 이보다 낮게 두지 않는다 (bps).
+pub const MIN_START_BITRATE_BPS: u64 = 300_000;
+
+/// 화면 공유를 시작할 때 친구 한 명과의 연결에 줄 시작 비트레이트 (bps).
+///
+/// 잰 업로드(`uplink`)가 있으면 보는 사람 수로 나눈 몫, 없으면 `fallback`.
+/// 공유 상한(`cap`)과 TURN 상한(`relayed_cap`)을 넘지 않고, 너무 낮게 시작하지 않는다.
+pub fn share_start_bitrate(
+    uplink: Option<u64>,
+    viewers: usize,
+    cap: u64,
+    relayed_cap: Option<u64>,
+    fallback: u64,
+) -> u64 {
+    let base = match uplink {
+        Some(bps) => bps / viewers.max(1) as u64,
+        None => fallback,
+    };
+    let mut v = base.min(cap);
+    if let Some(turn) = relayed_cap {
+        v = v.min(turn);
+    }
+    v.max(MIN_START_BITRATE_BPS)
+}
+
 impl ShareSettings {
     /// 지금 공유하는 화면 크기(`size`, 모르면 1080p로 본다)와 fps에서 쓸 비트레이트 상한 (bps).
     ///
@@ -881,6 +936,46 @@ mod tests {
         // 상대가 보낸 글이라 모양이 틀릴 수 있다. 그래도 멈추지 않는다.
         let short = "m=video\r\na=rtpmap:98 VP8/90000\r\n";
         assert_eq!(move_video_codec_first(short, "VP8"), short);
+    }
+
+    #[test]
+    fn start_floor_is_lifted_once_after_the_warmup() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut f = StartFloor::default();
+        assert!(!f.take_expired(t0), "시작 전에는 풀 것이 없음");
+        f.begin(t0);
+        assert!(!f.take_expired(t0 + START_FLOOR_FOR - Duration::from_millis(1)));
+        assert!(f.take_expired(t0 + START_FLOOR_FOR), "때가 되면 한 번 푼다");
+        assert!(
+            !f.take_expired(t0 + START_FLOOR_FOR * 2),
+            "두 번 풀지 않는다"
+        );
+        // 다시 시작하면 다시 센다.
+        f.begin(t0 + START_FLOOR_FOR * 3);
+        assert!(f.take_expired(t0 + START_FLOOR_FOR * 4));
+    }
+
+    #[test]
+    fn share_start_bitrate_uses_measured_upload_per_viewer() {
+        const M: u64 = 1_000_000;
+        // 잰 업로드 6Mbps, 두 명이 보면 한 명에 3Mbps. 상한 6Mbps보다 작다.
+        assert_eq!(share_start_bitrate(Some(6 * M), 2, 6 * M, None, M), 3 * M);
+        // 상한을 넘지 않는다.
+        assert_eq!(share_start_bitrate(Some(20 * M), 1, 3 * M, None, M), 3 * M);
+        // TURN을 거치면 TURN 상한도 넘지 않는다.
+        assert_eq!(
+            share_start_bitrate(Some(20 * M), 1, 6 * M, Some(1_500_000), M),
+            1_500_000
+        );
+        // 잰 값이 없으면 기본 시작값.
+        assert_eq!(share_start_bitrate(None, 3, 6 * M, None, M), M);
+        // 아무도 없거나 잰 값이 아주 낮아도 너무 낮게 시작하지 않는다.
+        assert_eq!(share_start_bitrate(Some(6 * M), 0, 6 * M, None, M), 6 * M);
+        assert_eq!(
+            share_start_bitrate(Some(50_000), 1, 6 * M, None, M),
+            MIN_START_BITRATE_BPS
+        );
     }
 
     #[test]

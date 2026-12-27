@@ -259,6 +259,8 @@ async fn run(
     let remote = RemoteSlot::new(window.clone());
     // 상대가 공유 중인지 (통계를 읽을지 정할 때 쓴다)
     let mut remote_sharing = false;
+    // 지난번 통계 때의 내 화면 캡처 숫자 (찍은 fps 계산용)
+    let mut last_capture: Option<(std::time::Instant, jojal_core::capture::CaptureSnapshot)> = None;
     let mut stats_tick = tokio::time::interval(Duration::from_secs(2));
     stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -511,11 +513,22 @@ async fn run(
                     }
                 });
                 let mine = handle.is_sharing();
+                if !mine {
+                    last_capture = None;
+                }
                 if !mine && !remote_sharing {
                     continue;
                 }
                 let mut lines = Vec::new();
                 if mine {
+                    // 찍은 fps를 보낸 fps와 나눠 본다 (화면 쪽이 느린지 인코더 쪽이 느린지).
+                    if let Some(now) = handle.share_counters() {
+                        let at = std::time::Instant::now();
+                        if let Some((t, prev)) = &last_capture {
+                            lines.push(now.rate_line(prev, at.duration_since(*t).as_secs_f64()));
+                        }
+                        last_capture = Some((at, now));
+                    }
                     for p in &peers {
                         if let Some(l) = p.stats.send_line() {
                             lines.push(format!("보내기 → {} {l}", p.name));
