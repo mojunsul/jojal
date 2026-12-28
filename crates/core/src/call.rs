@@ -1745,8 +1745,17 @@ impl Engine {
             return;
         };
         encoding.max_bitrate = Some(SHARE_AUDIO_MAX_BITRATE);
+        // 소리 소스는 넣은 소리가 없으면 10ms마다 조용한 소리를 넣으므로, 녹음해 넣는 동안에만
+        // 보낸다. 켜 두면 공유하지 않을 때도 친구마다 조용한 소리를 압축해 보낸다 (#173).
+        encoding.active = self.share.sending_audio();
         if let Err(e) = sender.set_parameters(params) {
             log::warn!("공유 소리 비트레이트 정하기 실패: {e:?}");
+        }
+    }
+
+    fn apply_share_audio_params_all(&self) {
+        for peer in self.sessions.keys() {
+            self.apply_share_audio_params(peer);
         }
     }
 
@@ -1899,6 +1908,7 @@ impl Engine {
             self.probing = None;
             self.capacity_forward = false;
             self.limited_since = None;
+            self.apply_share_audio_params_all();
         }
         if !sharing {
             self.emit(CallEvent::ShareStopped { reason });
@@ -1917,6 +1927,7 @@ impl Engine {
             CaptureEvent::Started { width, height } => {
                 // 소리는 첫 화면과 함께 시작한다 (맥 고르기 화면에서 고르는 동안에는 보내지 않음)
                 self.share.start_audio();
+                self.apply_share_audio_params_all();
                 self.share_size = Some((width, height));
                 // 비트레이트 상한이 화면 크기를 따르고, TURN 쪽은 크기도 줄이므로 모두 다시 맞춘다.
                 self.apply_video_params_all();
