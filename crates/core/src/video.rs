@@ -246,6 +246,159 @@ impl TestPattern {
     }
 }
 
+/// 바탕 화면 위에서 글자가 가득한 창을 이리저리 끄는 시험 영상.
+///
+/// [`TestPattern`]은 부드러운 줄무늬라 압축이 쉽다. 실제로 화면 전체를 공유하며 창을 옮기면 글자와
+/// 창 테두리가 한꺼번에 움직이고, 창이 지나간 자리에는 가려졌던 바탕이 새로 나온다. 인코더에 그런
+/// 부담을 늘 똑같이 주려고 난수 없이 만든다. 배경과 창은 한 번만 그리고 장마다 복사한다.
+pub struct MovingWindow {
+    desktop: I420Buffer,
+    window: I420Buffer,
+    frame: u64,
+    fps: u32,
+}
+
+/// 창이 도는 길을 한 바퀴 도는 시간 (초). 1080p에서 가장 빠를 때 1초에 1500픽셀쯤 움직인다.
+const DRAG_LAP_SECS: f64 = 2.4;
+
+impl MovingWindow {
+    /// `fps`는 1초에 부를 장 수. 창은 fps와 상관없이 같은 빠르기로 움직인다.
+    pub fn new(width: u32, height: u32, fps: u32) -> Self {
+        assert!(
+            width >= 64 && height >= 64 && width % 2 == 0 && height % 2 == 0,
+            "시험 영상은 64×64 이상의 짝수 크기여야 함"
+        );
+        let mut desktop = I420Buffer::new(width, height);
+        paint_wallpaper(&mut desktop);
+        let (ww, wh) = ((width * 3 / 5) & !1, (height * 3 / 5) & !1);
+        // 뒤에 가려졌다 나타나는 창 하나
+        let mut behind = I420Buffer::new((width / 2) & !1, (height / 2) & !1);
+        paint_text_window(&mut behind, 7);
+        paste(
+            &behind,
+            &mut desktop,
+            (width * 2 / 5) & !1,
+            (height / 3) & !1,
+        );
+        let mut window = I420Buffer::new(ww, wh);
+        paint_text_window(&mut window, 3);
+        Self {
+            desktop,
+            window,
+            frame: 0,
+            fps: fps.max(1),
+        }
+    }
+
+    /// 다음 프레임을 새 I420 버퍼로 만든다.
+    pub fn next_frame(&mut self) -> I420Buffer {
+        let (w, h) = (self.desktop.width(), self.desktop.height());
+        let mut out = I420Buffer::new(w, h);
+        paste(&self.desktop, &mut out, 0, 0);
+        let (x, y) = self.position();
+        self.frame += 1;
+        paste(&self.window, &mut out, x, y);
+        out
+    }
+
+    /// 지금 창의 왼쪽 위 (짝수로 맞춤). 가로와 세로를 다른 빠르기로 오가서 여러 방향으로 움직인다.
+    fn position(&self) -> (u32, u32) {
+        let t = self.frame as f64 / self.fps as f64 / DRAG_LAP_SECS * std::f64::consts::TAU;
+        let at = |room: u32, phase: f64| ((room as f64 * (0.5 + 0.5 * phase.sin())) as u32) & !1;
+        (
+            at(self.desktop.width() - self.window.width(), t * 1.5),
+            at(self.desktop.height() - self.window.height(), t * 2.5),
+        )
+    }
+}
+
+/// 자리마다 늘 같은 값을 주는 해시 (시험 영상의 무늬용).
+fn hash(x: u32, y: u32) -> u32 {
+    let mut v = x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77);
+    v ^= v >> 15;
+    v = v.wrapping_mul(0x2C1B_3C6D);
+    v ^ (v >> 13)
+}
+
+/// 사진 같은 바탕: 넓은 명암에 잔무늬를 얹는다.
+fn paint_wallpaper(buf: &mut I420Buffer) {
+    let (w, h) = (buf.width(), buf.height());
+    let (sy, su, sv) = buf.strides();
+    let (y, u, v) = buf.data_mut();
+    for row in 0..h {
+        for x in 0..w {
+            let wide = (x as f32 / 97.0).sin() * 24.0 + (row as f32 / 61.0).cos() * 24.0;
+            let grain = (hash(x / 2, row / 2) % 17) as f32 - 8.0;
+            y[(row * sy + x) as usize] = (110.0 + wide + grain) as u8;
+        }
+    }
+    for row in 0..h / 2 {
+        for x in 0..w / 2 {
+            u[(row * su + x) as usize] = 118 + ((x / 40) % 20) as u8;
+            v[(row * sv + x) as usize] = 118 + ((row / 40) % 20) as u8;
+        }
+    }
+}
+
+/// 제목 줄과 글줄이 있는 흰 창. 글자는 2픽셀 획으로 된 7×11 칸 무늬다.
+fn paint_text_window(buf: &mut I420Buffer, seed: u32) {
+    const TITLE: u32 = 32;
+    const LINE: u32 = 18;
+    let (w, h) = (buf.width(), buf.height());
+    let (sy, su, sv) = buf.strides();
+    let (y, u, v) = buf.data_mut();
+    for row in 0..h {
+        for x in 0..w {
+            let edge = x < 2 || row < 2 || x + 2 >= w || row + 2 >= h;
+            let luma = if edge {
+                60
+            } else if row < TITLE {
+                200
+            } else {
+                let (line, inside) = ((row - TITLE) / LINE, (row - TITLE) % LINE);
+                let (column, stroke) = (x / 8, x % 8);
+                // 줄 길이를 다르게, 낱말 사이는 비운다
+                let ends = w / 8 * (5 + hash(line, seed) % 5) / 10;
+                let blank = column < 2 || column > ends || hash(column, line ^ seed) % 6 == 0;
+                let ink = (3..14).contains(&inside)
+                    && stroke < 7
+                    && hash(column * 8 + stroke / 2, line * 64 + inside / 2 + seed) % 5 < 2;
+                if ink && !blank {
+                    30
+                } else {
+                    232
+                }
+            };
+            y[(row * sy + x) as usize] = luma;
+        }
+    }
+    for row in 0..h / 2 {
+        for x in 0..w / 2 {
+            let title = row * 2 < TITLE;
+            u[(row * su + x) as usize] = if title { 140 } else { 128 };
+            v[(row * sv + x) as usize] = if title { 116 } else { 128 };
+        }
+    }
+}
+
+/// `src`를 `dst`의 (`x`, `y`)에 그대로 얹는다. 자리는 짝수이고 `dst` 안에 들어가야 한다.
+fn paste(src: &I420Buffer, dst: &mut I420Buffer, x: u32, y: u32) {
+    let (w, h) = (src.width() as usize, src.height() as usize);
+    let (x, y) = (x as usize, y as usize);
+    let (from, to) = (src.strides(), dst.strides());
+    let (sy, su, sv) = src.data();
+    let (dy, du, dv) = dst.data_mut();
+    let copy = |s: &[u8], ss: u32, d: &mut [u8], ds: u32, w: usize, h: usize, x: usize, y: usize| {
+        for row in 0..h {
+            let (a, b) = (row * ss as usize, (y + row) * ds as usize + x);
+            d[b..b + w].copy_from_slice(&s[a..a + w]);
+        }
+    };
+    copy(sy, from.0, dy, to.0, w, h, x, y);
+    copy(su, from.1, du, to.1, w / 2, h / 2, x / 2, y / 2);
+    copy(sv, from.2, dv, to.2, w / 2, h / 2, x / 2, y / 2);
+}
+
 /// 번호 칸 가운데마다 켜졌는지 물어 번호를 만든다.
 fn read_cells(
     width: u32,

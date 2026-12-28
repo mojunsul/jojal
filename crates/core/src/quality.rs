@@ -465,6 +465,10 @@ pub struct VideoSendStats {
     pub limited_by: String,
     /// 코덱 (예: "video/H264")
     pub codec: String,
+    /// 지난번에 읽은 뒤로 한 장을 압축하는 데 걸린 평균 시간 (밀리초). 압축한 장이 없으면 `None`.
+    pub encode_ms: Option<f64>,
+    /// 지난번에 읽은 뒤로 압축한 장의 평균 양자화 값 (H.264는 0~51, 클수록 흐리다)
+    pub qp: Option<f64>,
 }
 
 /// 받는 화면 공유 영상.
@@ -549,6 +553,9 @@ impl CallStats {
             s.encoder,
             if s.hardware { "(하드웨어)" } else { "" }
         );
+        if let (Some(ms), Some(qp)) = (s.encode_ms, s.qp) {
+            line.push_str(&format!(", 압축 {ms:.1}ms QP {qp:.0}"));
+        }
         if !s.limited_by.is_empty() {
             line.push_str(&format!(", {} 때문에 낮춤", s.limited_by));
         }
@@ -605,6 +612,8 @@ fn short_codec(mime: &str) -> &str {
 pub(crate) struct StatsHistory {
     /// 보내는 영상 스트림(통계 id)별 지난 값
     sent: std::collections::HashMap<String, RateSample>,
+    /// 보내는 영상 스트림별로 지금까지 압축한 장 수, 걸린 시간 합(초), 양자화 값 합
+    encoded: std::collections::HashMap<String, (u32, f64, u64)>,
     recv: Option<(i64, u64)>,
 }
 
@@ -629,6 +638,19 @@ fn sample_rate(prev: &mut Option<RateSample>, ts_us: i64, bytes: u64) -> Option<
     };
     *prev = Some(RateSample { ts_us, bytes, bps });
     bps
+}
+
+/// 지난 값과 견줘 한 장에 걸린 압축 시간(밀리초)과 평균 양자화 값. 새로 압축한 장이 없으면 `None`.
+fn per_frame(before: (u32, f64, u64), now: (u32, f64, u64)) -> (Option<f64>, Option<f64>) {
+    let frames = now.0.saturating_sub(before.0);
+    if frames == 0 || now.1 < before.1 || now.2 < before.2 {
+        return (None, None);
+    }
+    let frames = frames as f64;
+    (
+        Some((now.1 - before.1) * 1000.0 / frames),
+        Some((now.2 - before.2) as f64 / frames),
+    )
 }
 
 fn rate(prev: &mut Option<(i64, u64)>, ts_us: i64, bytes: u64) -> f64 {
@@ -674,7 +696,16 @@ pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallS
         if let Some(p) = prev {
             history.sent.insert(o.rtc.id.clone(), p);
         }
+        let now = (
+            o.outbound.frames_encoded,
+            o.outbound.total_encode_time,
+            o.outbound.qp_sum,
+        );
+        let before = history.encoded.insert(o.rtc.id.clone(), now);
+        let (encode_ms, qp) = per_frame(before.unwrap_or_default(), now);
         out.video_send = Some(VideoSendStats {
+            encode_ms,
+            qp,
             width: o.outbound.frame_width,
             height: o.outbound.frame_height,
             fps: o.outbound.frames_per_second,

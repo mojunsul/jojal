@@ -138,7 +138,7 @@ impl LocalShare {
                 width: IDLE_SIZE,
                 height: IDLE_SIZE,
             },
-            true,
+            std::env::var("X_CAM").is_err(),
         );
         // libwebrtc(LiveKit)는 첫 프레임이 들어오기 전까지 검은 화면을 1초에 10장씩 넣는다.
         // 공유 전에는 아무것도 보내지 않도록, 아직 연결이 없을 때 작은 검은 프레임 한 장을 넣어 멈춘다.

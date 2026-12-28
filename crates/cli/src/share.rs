@@ -19,7 +19,7 @@ use crate::probe::{average, ProcessProbe};
 /// 무엇을 공유할지 고르는 옵션 (`capture-test`와 `call --share`가 같이 쓴다).
 #[derive(clap::Args, Debug, Clone)]
 pub struct ShareArgs {
-    /// 공유할 대상: window(창 하나), screen(화면 전체), picker(Mac의 고르기 화면), test(시험 영상)
+    /// 공유할 대상: window(창 하나), screen(화면 전체), picker(Mac의 고르기 화면), test(시험 영상), motion(창을 계속 옮기는 시험 영상)
     #[arg(long = "share-source", value_enum, default_value_t = ShareSource::default_for_os())]
     pub source: ShareSource,
 
@@ -47,6 +47,7 @@ pub enum ShareSource {
     Screen,
     Picker,
     Test,
+    Motion,
 }
 
 impl ShareSource {
@@ -68,6 +69,10 @@ impl ShareArgs {
             ShareSource::Screen => CaptureTarget::Screen(self.id),
             ShareSource::Picker => CaptureTarget::Picker,
             ShareSource::Test => CaptureTarget::TestPattern {
+                width: w & !1,
+                height: h & !1,
+            },
+            ShareSource::Motion => CaptureTarget::MovingWindow {
                 width: w & !1,
                 height: h & !1,
             },
