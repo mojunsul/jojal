@@ -8,6 +8,7 @@ M5 화면 공유 포워딩에서 포워더가 받은 화면을 **풀지 않고**
 |---|---|---|
 | webrtc-sys | 0.4.2 | `include/livekit/encoded_tap.h`, `src/encoded_tap.cpp`, `src/encoded_tap.rs` (새 파일), `include/livekit/frame_cryptor.h`와 `src/frame_cryptor.cpp`에 `FrameCryptor::set_receive_tap`, `build.rs`와 `src/lib.rs`에 새 파일 등록 |
 | webrtc-sys | 0.4.2 | `src/peer_connection.cpp`의 `~PeerConnection`에서 먼저 `Close()` |
+| webrtc-sys | 0.4.2 | `src/desktop_capturer.cpp`: Windows에서 캡처기를 처음 만들 때 `CoIncrementMTAUsage` |
 | libwebrtc | 0.5.2 | `src/native/encoded_tap.rs` (새 파일), `src/native/mod.rs`, `src/lib.rs`의 `native` 모듈에 등록 |
 
 ## 무엇을 하나
@@ -21,6 +22,10 @@ M5 화면 공유 포워딩에서 포워더가 받은 화면을 **풀지 않고**
 - `~PeerConnection`에서 `Close()`: webrtc-sys의 C++ PeerConnection은 그 자신이 libwebrtc의 옵저버인데, 닫지 않고
   사라지면 libwebrtc에 이미 올라간 상태 변화 작업(예: ICE 끊김)이 사라진 옵저버를 불러 죽을 수 있다. Mac CI의 포워딩
   시험에서 참가자가 나갈 때 실제로 그랬다. 닫힌 연결은 옵저버를 부르지 않으므로 사라지기 전에 닫는다.
+- `CoIncrementMTAUsage`: libwebrtc의 WGC 코드는 COM을 켜지 않은 채 WinRT를 쓴다. 다른 스레드(소리 장치 코드)가 켜 둔
+  COM에 얹혀 있다가 그 스레드가 COM을 끄면, 쓰던 `GraphicsCapture.dll`이 내려가 프로세스가 죽는다. 앱을 켤 때 창 목록과
+  소리 장치 목록을 동시에 읽어서 GitHub의 Windows에서 실제로 그랬다. 그래서 프로세스가 끝날 때까지 COM을 켜 둔다.
+  `cargo test -p jojal-core --test source_list`가 지킨다.
 
 보내는 쪽(인코더 없이 받은 프레임을 그대로 보내기)은 고치지 않았다. libwebrtc 0.5.2에 이미 있다:
 `NativeVideoSource::new_encoded`, `VideoEncoderBackend::PreEncoded`.

@@ -18,9 +18,37 @@
 
 #include "modules/desktop_capture/desktop_capture_options.h"
 
+#ifdef _WIN64
+#include <combaseapi.h>
+
+#include "rtc_base/logging.h"
+#endif /* _WIN64 */
+
 using SourceList = webrtc::DesktopCapturer::SourceList;
 
 namespace livekit_ffi {
+
+#ifdef _WIN64
+namespace {
+
+// Jojal: libwebrtc's WGC code (IsWgcSupported and the capturer itself) uses
+// WinRT without initializing COM on the calling thread. It only works while
+// some other thread, e.g. the audio device module's, keeps the multithreaded
+// apartment alive. When that thread calls CoUninitialize, COM unloads
+// GraphicsCapture.dll while it is still in use here and the process dies.
+// Keep the apartment alive for as long as the process runs.
+void KeepComApartmentAlive() {
+  static const HRESULT result = [] {
+    CO_MTA_USAGE_COOKIE cookie;
+    return CoIncrementMTAUsage(&cookie);
+  }();
+  if (FAILED(result)) {
+    RTC_LOG(LS_ERROR) << "CoIncrementMTAUsage failed: " << result;
+  }
+}
+
+}  // namespace
+#endif /* _WIN64 */
 
 std::unique_ptr<DesktopCapturer> new_desktop_capturer(
     DesktopCapturerOptions options) {
@@ -31,6 +59,7 @@ std::unique_ptr<DesktopCapturer> new_desktop_capturer(
   webrtc_options.set_allow_sck_system_picker(options.allow_sck_system_picker);
 #endif /* defined(WEBRTC_MAC) && !defined(WEBRTC_IOS) */
 #ifdef _WIN64
+  KeepComApartmentAlive();
   switch (options.source_type) {
     case SourceType::Screen:
       webrtc_options.set_allow_wgc_screen_capturer(true);
