@@ -61,6 +61,8 @@ struct Talks {
     friends: Vec<Friend>,
     unread: HashMap<PublicKey, u32>,
     open: Option<Open>,
+    /// 친구마다 쓰다 만 글. 앱을 끄면 사라진다.
+    drafts: HashMap<PublicKey, SharedString>,
     /// 마지막으로 알림을 띄운 때
     told: HashMap<PublicKey, Instant>,
     /// 창에 포커스가 있는지
@@ -78,6 +80,13 @@ impl Talks {
 
     fn open_with(&mut self, key: &PublicKey) -> Option<&mut Open> {
         self.open.as_mut().filter(|o| o.key == *key)
+    }
+
+    /// 닫거나 다른 대화로 가기 전에 쓰던 글을 둔다. 다른 친구에게 잘못 보내지 않게 하려는 것이다.
+    fn keep_draft(&mut self, w: &AppWindow) {
+        if let Some(o) = &self.open {
+            self.drafts.insert(o.key, w.get_talk_draft());
+        }
     }
 
     /// 이 친구와의 대화를 지금 눈으로 보고 있는지. 통화 중에 채팅을 접었으면 안 보인다.
@@ -156,6 +165,7 @@ pub fn open(w: &AppWindow, name: &str) {
         if t.open.as_ref().is_some_and(|o| o.key == key) {
             return None;
         }
+        t.keep_draft(w);
         t.open = Some(Open {
             key,
             messages: vec![],
@@ -167,9 +177,9 @@ pub fn open(w: &AppWindow, name: &str) {
         });
         Some(key)
     });
-    if key.is_none() {
-        return;
-    }
+    let Some(key) = key else { return };
+    let draft = TALKS.with_borrow_mut(|t| t.drafts.remove(&key));
+    w.set_talk_draft(draft.unwrap_or_default());
     w.set_talk(ModelRc::default());
     // 다 읽기 전에는 "나눈 말이 없다"고 하지 않는다.
     w.set_talk_more(true);
@@ -181,7 +191,10 @@ pub fn open(w: &AppWindow, name: &str) {
 }
 
 fn close(w: &AppWindow) {
-    TALKS.with_borrow_mut(|t| t.open = None);
+    TALKS.with_borrow_mut(|t| {
+        t.keep_draft(w);
+        t.open = None;
+    });
     w.set_talking(SharedString::default());
     w.set_talk(ModelRc::default());
 }

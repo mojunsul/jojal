@@ -410,6 +410,35 @@ fn nothing_typed_is_lost_when_the_history_cannot_be_opened() {
     });
 }
 
+#[test]
+fn half_written_words_stay_with_the_friend_they_are_for() {
+    on_ui(|| {
+        let mut b = Bench::new();
+        let field = |b: &Bench| {
+            let field = find(&b.w, "메시지");
+            field.accessible_value().unwrap().to_string()
+        };
+        b.open("가온");
+        find(&b.w, "메시지").set_accessible_value("가온에게 쓰던 글");
+        // 화면이 다시 그려지기 전에 바로 옮겨 가도 섞이지 않는다
+        find(&b.w, "나래 대화").invoke_accessible_default_action();
+        assert_eq!(field(&b), "");
+        b.wait("열림", |w| !w.get_talk_more());
+        b.open("가온");
+        assert_eq!(field(&b), "가온에게 쓰던 글");
+        find(&b.w, "친구들 보기").invoke_accessible_default_action();
+        pump();
+        b.open("가온");
+        assert_eq!(field(&b), "가온에게 쓰던 글");
+        press(&b.w, Key::Return);
+        b.wait("보냄", |w| w.get_talk().row_count() == 1);
+        assert_eq!(field(&b), "");
+        b.open("나래");
+        b.open("가온");
+        assert_eq!(field(&b), "", "보낸 글은 돌아오지 않는다");
+    });
+}
+
 // ── 안 읽은 말과 알림 ──
 
 #[test]

@@ -167,6 +167,7 @@ export component AppWindow inherits Window {
     in-out property <int> talk-to-end;
     in property <string> talk-hint;
     in-out property <bool> talk-news;
+    in-out property <string> talk-draft;
     out property <bool> talk-at-end: true;
     // 지금 보는 친구에게 전화할 수 있는지
     in property <bool> talk-can-call;
@@ -484,6 +485,7 @@ export component AppWindow inherits Window {
                     to-end: root.talk-to-end;
                     hint: root.talk-hint;
                     news <=> root.talk-news;
+                    draft <=> root.talk-draft;
                     asking <=> root.asking-clear;
                     property <string> who: root.talking;
                     init => { self.focus-input(); }
