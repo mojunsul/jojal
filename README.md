@@ -417,7 +417,7 @@ target/release/jojal share-bench --share-source screen --seconds 20
 - Mac에서 `--share-source picker`(기본)를 쓰면 macOS 고르기 화면이 뜹니다. 창을 골라야 측정이 시작됩니다.
 - 창 하나만 재려면 `jojal sources`로 번호를 보고 `--share-source window --share-id 번호`를 씁니다.
 
-**화면이 크게 움직일 때:** `--share-source motion`은 바탕 화면 위에서 글자가 가득한 창을 계속 끄는 시험 영상입니다.
+**화면이 크게 움직일 때:** `--share-source motion`은 바탕 화면 위에서 글자가 가득한 창을 계속 끄는 시험 영상입니다. 진짜 화면처럼 찍는 시간도 장마다 조금씩 다르게 합니다.
 늘 같은 그림이라 코덱이나 컴퓨터를 견주기 좋습니다. `[찍기]`, `[보내기]`, `[받기]` 줄의 fps를 견주면 어디서 막히는지 보입니다.
 
 ```sh
