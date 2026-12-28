@@ -160,6 +160,8 @@ export component AppWindow inherits Window {
     // ── 통화 밖의 대화 (src/talk.rs) ──
     // 대화를 보고 있는 친구. 비어 있으면 새들이 보인다.
     in-out property <string> talking;
+    // 이 대화가 둘이 하는 통화의 채팅을 대신하는지
+    in property <bool> talk-of-call;
     in property <[ChatLine]> talk;
     in property <bool> talk-more;
     in property <bool> talk-cut;
@@ -475,7 +477,7 @@ export component AppWindow inherits Window {
                     y: root.busy && !body.watching ? 236px : 0px;
                     width: root.busy && body.watching ? body.side : parent.width;
                     height: parent.height - self.y;
-                    titled: root.busy;
+                    titled: root.busy && !root.talk-of-call;
                     friend: root.talking;
                     lines: root.talk;
                     more: root.talk-more;
@@ -486,8 +488,8 @@ export component AppWindow inherits Window {
                     news <=> root.talk-news;
                     asking <=> root.asking-clear;
                     property <string> who: root.talking;
-                    init => { self.focus-input(); }
-                    changed who => { self.focus-input(); }
+                    init => { if !root.talk-of-call { self.focus-input(); } }
+                    changed who => { if !root.talk-of-call { self.focus-input(); } }
                     changed at-end => { root.talk-at-end = self.at-end; }
                     send(t) => { return root.send-talk(t); }
                     older => { root.older-talk(); }

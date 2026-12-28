@@ -61,6 +61,8 @@ struct Talks {
     friends: Vec<Friend>,
     unread: HashMap<PublicKey, u32>,
     open: Option<Open>,
+    /// 둘이 통화하는 친구. 이 친구와의 대화가 통화 채팅을 대신한다.
+    in_call: Option<PublicKey>,
     /// 마지막으로 알림을 띄운 때
     told: HashMap<PublicKey, Instant>,
     /// 창에 포커스가 있는지
@@ -175,12 +177,23 @@ pub fn open(w: &AppWindow, name: &str) {
     w.set_talk_more(true);
     w.set_talk_cut(false);
     w.set_talk_news(false);
+    // 통화 채팅을 대신하는지부터 정해야, 스스로 뜬 대화가 입력을 가져가지 않는다.
+    w.set_talk_of_call(TALKS.with_borrow(|t| t.in_call) == key);
     w.set_talking(name.into());
     refresh(w);
     latest(w);
 }
 
+/// 닫는다. 통화하면서 다른 친구의 대화를 보던 중이면 통화하는 친구의 대화로 돌아간다.
 fn close(w: &AppWindow) {
+    let was = TALKS.with_borrow(|t| t.open.as_ref().map(|o| o.key));
+    shut(w);
+    if was != TALKS.with_borrow(|t| t.in_call) {
+        open_call_chat(w);
+    }
+}
+
+fn shut(w: &AppWindow) {
     TALKS.with_borrow_mut(|t| t.open = None);
     w.set_talking(SharedString::default());
     w.set_talk(ModelRc::default());
@@ -257,6 +270,31 @@ fn seen(w: &AppWindow) {
             lobby.read_chat(o.key);
         }
     });
+}
+
+/// 둘이 통화하는 친구가 정해지거나 바뀌었다. 그 친구와의 대화가 통화 채팅을 대신한다.
+/// 셋 이상이거나 통화하지 않으면 `None`이다.
+pub fn in_call_with(w: &AppWindow, friend: Option<PublicKey>) {
+    let before = TALKS.with_borrow_mut(|t| std::mem::replace(&mut t.in_call, friend));
+    if before == friend {
+        return;
+    }
+    let open_key = TALKS.with_borrow(|t| t.open.as_ref().map(|o| o.key));
+    if open_key.is_some() && open_key == before {
+        shut(w);
+    }
+    if TALKS.with_borrow(|t| t.open.is_none()) {
+        open_call_chat(w);
+    }
+    refresh(w);
+}
+
+/// 둘이 하는 통화면 그 친구와의 대화를 연다.
+fn open_call_chat(w: &AppWindow) {
+    let name = TALKS.with_borrow(|t| Some(t.friend(t.in_call.as_ref()?)?.name.clone()));
+    if let Some(name) = name {
+        open(w, &name);
+    }
 }
 
 // ── 소식 ──
@@ -420,6 +458,9 @@ fn said(w: &AppWindow, friend: PublicKey, message: Message) {
             }
         });
     } else if TALKS.with_borrow(|t| !t.sees(w, &friend)) {
+        if TALKS.with_borrow(|t| t.in_call == Some(friend)) && !w.get_chat_open() {
+            w.set_chat_unread(true);
+        }
         tell(&w.as_weak(), friend);
     }
 }
@@ -448,6 +489,7 @@ fn refresh(w: &AppWindow) {
         let Some((o, f)) = t.open.as_ref().and_then(|o| Some((o, t.friend(&o.key)?))) else {
             return;
         };
+        w.set_talk_of_call(t.in_call == Some(o.key));
         if w.get_talking() != f.name.as_str() {
             w.set_talking(f.name.as_str().into());
         }
