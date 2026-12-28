@@ -1490,6 +1490,23 @@ mod tests {
     }
 
     #[test]
+    fn encode_time_is_counted_between_two_readings() {
+        let mut history = StatsHistory::default();
+        let mut read = |frames: u32, secs: f64, qp: u64| {
+            let s = stats(&format!(
+                r#"[{{"type":"outbound-rtp","id":"o1","timestamp":{frames},"kind":"video",
+                "framesEncoded":{frames},"totalEncodeTime":{secs},"qpSum":{qp},"active":true}}]"#
+            ));
+            let v = summarize(&s, &mut history).video_send.unwrap();
+            (v.encode_ms.map(f64::round), v.qp)
+        };
+        assert_eq!(read(100, 1.0, 3500), (Some(10.0), Some(35.0)));
+        // 앞의 100장은 빼고 새로 압축한 50장만 본다
+        assert_eq!(read(150, 3.0, 8500), (Some(40.0), Some(100.0)));
+        assert_eq!(read(150, 3.0, 8500), (None, None));
+    }
+
+    #[test]
     fn call_numbers_are_picked_out() {
         let mut history = StatsHistory::default();
         summarize(&call_stats(1_000_000, 0, "none"), &mut history);
