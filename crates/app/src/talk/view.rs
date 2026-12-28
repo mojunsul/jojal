@@ -396,6 +396,20 @@ fn text_that_cannot_be_sent_stays_in_the_field() {
     });
 }
 
+#[test]
+fn nothing_typed_is_lost_when_the_history_cannot_be_opened() {
+    on_ui(|| {
+        let b = Bench::new();
+        // 첫 토막이 오지 않는다
+        find(&b.w, "가온 대화").invoke_accessible_default_action();
+        pump();
+        b.say("사라지면 안 되는 말");
+        let kept = find(&b.w, "메시지").accessible_value().unwrap();
+        assert_eq!(kept, "사라지면 안 되는 말");
+        assert!(!shows(&b.w, "아직 나눈 말이 없어요"));
+    });
+}
+
 // ── 안 읽은 말과 알림 ──
 
 #[test]
