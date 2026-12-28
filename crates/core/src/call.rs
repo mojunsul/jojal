@@ -42,6 +42,7 @@ use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::peer_connection_factory::{
     IceServer, IceTransportsType, PeerConnectionFactory, RtcConfiguration,
 };
+use libwebrtc::rtp_parameters::DegradationPreference;
 use libwebrtc::rtp_sender::RtpSender;
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use tokio::sync::{mpsc, oneshot};
@@ -53,8 +54,9 @@ use crate::media_key::{encode_hex, MediaEncryption, MediaKeys};
 use crate::profile::{Friend, Friends};
 use crate::quality::{
     encoder_info_from, receiver_video_codecs, screen_codecs, summarize, CallStats, EncoderInfo,
-    ShareSettings, StatsHistory,
+    ShareQuality, ShareSettings, StatsHistory,
 };
+use crate::weak_signal::{Ladder, Sample};
 mod forward;
 mod probe;
 
@@ -169,6 +171,10 @@ pub enum CallEvent {
     ShareStarted { width: u32, height: u32 },
     /// 내 화면 공유 크기가 바뀜 (창 크기를 바꾸는 등)
     ShareResized { width: u32, height: u32 },
+    /// 신호가 약해서 이 친구에게 보내는 해상도를 낮춤 (`None`이면 원래대로 돌아옴)
+    ShareLowered { name: String, height: Option<u32> },
+    /// 공유하는 친구가 신호가 약해서 해상도를 낮춰 보냄 (`None`이면 원래대로 돌아옴)
+    RemoteShareLowered { name: String, height: Option<u32> },
     /// 내 화면 공유가 멈춤. 내가 멈췄으면 `reason`이 없다.
     ShareStopped { reason: Option<String> },
     /// 친구가 방에서 나가거나 통화를 끊음
@@ -451,6 +457,8 @@ const LIMITED_FOR: Duration = Duration::from_secs(6);
 
 /// 내 업로드를 재는 간격
 const UPLINK_INTERVAL: Duration = Duration::from_secs(2);
+/// 화면 공유 중 친구 연결마다 해상도 단계를 다시 보는 간격 (#167). 신호를 바로 따라가도록 짧게.
+const SHARE_LINK_INTERVAL: Duration = Duration::from_secs(1);
 /// 바뀌지 않아도 이만큼 지나면 내 업로드를 다시 알린다.
 const UPLINK_REFRESH: Duration = Duration::from_secs(20);
 /// 공유를 시작하고 이만큼은 대략 값으로 포워딩을 정하지 않는다 (처음엔 혼잡 제어가 낮게 시작한다).
@@ -700,6 +708,10 @@ struct Session {
     remote_video_sent: bool,
     /// 비트레이트 계산용 지난 통계
     stats_history: StatsHistory,
+    /// 신호가 약할 때 낮출 해상도 단계 (공유 중에만)
+    ladder: Option<Ladder>,
+    /// 해상도 단계 판단용 지난 통계 (앱이 읽는 숫자와 따로 둔다)
+    ladder_history: StatsHistory,
     /// 업로드 재기용 지난 보낸 바이트
     uplink_history: Option<(i64, u64)>,
     /// 이 친구와 TURN 중계(서버 PC)로만 이어졌는지 (2초마다 다시 본다)
@@ -828,8 +840,13 @@ struct Engine {
     pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
     events: mpsc::UnboundedSender<CallEvent>,
     /// 시험에서 본다: 채널이 열려 있지 않아도 누구에게 무엇을 보내려 했는지
+    /// 해상도 단계용: 지난번에 읽은 캡처 숫자
+    last_capture: Option<(Instant, CaptureSnapshot)>,
     #[cfg(test)]
     control_log: std::sync::Mutex<Vec<(PublicKey, ControlMessage)>>,
+    /// 프레임 제한을 새로 시작하게 한 연결 (시험용)
+    #[cfg(test)]
+    adaptation_resets: std::sync::Mutex<Vec<PublicKey>>,
 }
 
 /// 엔진이 쓰는 것 중 바깥에서 만들어 넘기는 것.
@@ -917,8 +934,11 @@ impl Engine {
             capacity_forward: false,
             retired: Vec::new(),
             closing: false,
+            last_capture: None,
             #[cfg(test)]
             control_log: Default::default(),
+            #[cfg(test)]
+            adaptation_resets: Default::default(),
             tone_task: parts.tone_task,
             pc_tx: parts.pc_tx,
             events: parts.events,
@@ -948,6 +968,8 @@ impl Engine {
 
         let mut uplink_tick = tokio::time::interval(UPLINK_INTERVAL);
         uplink_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut link_tick = tokio::time::interval(SHARE_LINK_INTERVAL);
+        link_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             if self.server_lost && self.sessions.is_empty() && self.quit.is_none() {
                 self.quit = Some("친구들과 연결이 끝났고, 서버도 꺼져 있어요".into());
@@ -1039,6 +1061,7 @@ impl Engine {
                     }
                 }
                 _ = uplink_tick.tick() => self.measure_uplink().await,
+                _ = link_tick.tick(), if self.sharing => self.check_share_links().await,
                 _ = retry_sleep => {
                     let now = Instant::now();
                     self.expire_stuck(now);
@@ -1778,14 +1801,24 @@ impl Engine {
             log::debug!("화면 공유 인코딩 설정이 아직 없음");
             return;
         }
-        let relayed = self.sessions.get(peer).is_some_and(|s| s.relayed);
-        let (max_bitrate, scale) = if relayed {
-            // TURN(서버 PC)을 거치면 720p, 1.5Mbps까지만 보낸다 (#61).
-            let height = self.share_size.map(|(_, h)| h).unwrap_or(0) as f64;
-            let scale = (height / TURN_MAX_HEIGHT as f64).max(1.0);
-            (self.share_max_bitrate().min(TURN_MAX_BITRATE_BPS), scale)
+        let session = self.sessions.get(peer);
+        let relayed = session.is_some_and(|s| s.relayed);
+        // TURN(서버 PC)을 거치면 720p, 1.5Mbps까지만 보낸다 (#61).
+        let max_bitrate = if relayed {
+            self.share_max_bitrate().min(TURN_MAX_BITRATE_BPS)
         } else {
-            (self.share_max_bitrate(), 1.0)
+            self.share_max_bitrate()
+        };
+        // 신호가 약해서 낮춘 해상도가 있으면 그 크기로 보낸다 (#167).
+        let height = self.share_size.map(|(_, h)| h).unwrap_or(0) as f64;
+        let wanted = session
+            .and_then(|s| s.ladder.as_ref())
+            .filter(|l| Some(l.source()) == self.link_height(peer))
+            .and_then(Ladder::lowered)
+            .or(self.link_height(peer));
+        let scale = match wanted {
+            Some(h) if h > 0 => (height / h as f64).max(1.0),
+            _ => 1.0,
         };
         for enc in &mut params.encodings {
             enc.max_bitrate = Some(max_bitrate);
@@ -1852,6 +1885,181 @@ impl Engine {
             .max_bitrate_for(self.share_size, self.share_fps)
     }
 
+    /// 공유 중 1초마다: 친구 연결마다 숫자를 읽어 해상도 단계를 맞춘다.
+    async fn check_share_links(&mut self) {
+        // 화면에서 새로 찍힌 장 수 (화면이 거의 안 바뀌면 적다)
+        let now = Instant::now();
+        let captured_fps = self.share.counters().and_then(|c| {
+            let fps = self.last_capture.as_ref().and_then(|(at, prev)| {
+                let secs = now.duration_since(*at).as_secs_f64();
+                (secs > 0.0 && c.frames >= prev.frames)
+                    .then(|| (c.frames - prev.frames) as f64 / secs)
+            });
+            self.last_capture = Some((now, c));
+            fps
+        });
+        let links: Vec<(PublicKey, PeerConnection)> = self
+            .sessions
+            .values()
+            .filter(|s| s.connected && !s.forwarding_to)
+            .map(|s| (s.peer, s.pc.clone()))
+            .collect();
+        for (peer, pc) in links {
+            let Ok(raw) = pc.get_stats().await else {
+                continue;
+            };
+            let Some(s) = self.sessions.get_mut(&peer) else {
+                continue;
+            };
+            let stats = summarize(&raw, &mut s.ladder_history);
+            self.on_share_link(peer, &stats, captured_fps, Instant::now());
+        }
+    }
+
+    /// 1초마다 잰 이 연결의 숫자로 해상도를 낮추거나 되돌린다 (#167).
+    ///
+    /// 화질을 "선명하게"로 정했거나, 받은 화면을 넘기는 자리면 손대지 않는다.
+    fn on_share_link(
+        &mut self,
+        peer: PublicKey,
+        stats: &CallStats,
+        captured_fps: Option<f64>,
+        now: Instant,
+    ) {
+        if !self.sharing || self.share_settings.quality == ShareQuality::Sharp {
+            return;
+        }
+        let cap = self.link_cap(&peer) as f64;
+        let (Some(mut sample), Some(source)) =
+            (Sample::from_stats(stats, cap), self.link_height(&peer))
+        else {
+            return;
+        };
+        sample.captured_fps = captured_fps;
+        let fps = self.share_fps as f64;
+        let name = self.name(&peer);
+        let Some(s) = self.sessions.get_mut(&peer) else {
+            return;
+        };
+        if s.forwarding_to {
+            return;
+        }
+        // 화면 크기나 길(TURN)이 바뀌면 처음부터 다시 본다.
+        let ladder = match &mut s.ladder {
+            Some(l) if l.source() == source => l,
+            slot => slot.insert(Ladder::new(source, fps)),
+        };
+        let resized = ladder.sample(now, sample);
+        // 해상도를 바꾸면 어차피 새로 시작하므로 묶임 풀기는 따로 하지 않는다.
+        let unstick = ladder.take_unstick() && !resized;
+        let height = ladder.lowered();
+        let notice = ladder.notice(now);
+        if resized {
+            match height {
+                Some(h) => log::info!(
+                    "신호에 맞춰 {name}에게 보내는 화면을 {h}p로 바꿈 ({:.0}fps, {:.2}Mbps, 여유 {:.2}Mbps)",
+                    sample.fps,
+                    sample.bitrate_bps / 1e6,
+                    sample.headroom_bps.unwrap_or(0.0) / 1e6
+                ),
+                None => log::info!(
+                    "{name}에게 보내는 화면을 원래 크기로 되돌림 (여유 {:.2}Mbps)",
+                    sample.headroom_bps.unwrap_or(0.0) / 1e6
+                ),
+            }
+        }
+        if unstick {
+            log::info!(
+                "{name}에게 보내는 화면이 여유({:.2}Mbps)가 있는데도 {:.0}fps에 묶여 있어 다시 맞춤",
+                sample.headroom_bps.unwrap_or(0.0) / 1e6,
+                sample.fps
+            );
+        }
+        if resized || unstick {
+            self.reset_video_adaptation(&peer);
+            self.apply_video_params(&peer);
+        }
+        // 안내 글은 화질보다 느긋하게 바뀐다 (올라간 것은 몇 초 이어진 뒤에).
+        if let Some(height) = notice {
+            self.send_control(&peer, &ControlMessage::ShareLowered { height });
+            self.emit(CallEvent::ShareLowered { name, height });
+        }
+    }
+
+    /// 화면 크기나 길이 바뀌어 맞지 않게 된 단계를 버린다. 낮춘 채였으면 원래대로라고 알린다.
+    fn drop_stale_ladders(&mut self) {
+        let stale: Vec<(PublicKey, bool)> = self
+            .sessions
+            .values()
+            .filter_map(|s| {
+                let l = s.ladder.as_ref()?;
+                (Some(l.source()) != self.link_height(&s.peer))
+                    .then(|| (s.peer, l.noticed().is_some()))
+            })
+            .collect();
+        for (peer, was_lowered) in stale {
+            if let Some(s) = self.sessions.get_mut(&peer) {
+                s.ladder = None;
+            }
+            if was_lowered {
+                self.send_control(&peer, &ControlMessage::ShareLowered { height: None });
+                self.emit(CallEvent::ShareLowered {
+                    name: self.name(&peer),
+                    height: None,
+                });
+            }
+        }
+    }
+
+    /// libwebrtc가 그동안 깎아 둔 프레임·해상도 제한을 새로 시작하게 한다.
+    ///
+    /// 망이 풀려도 libwebrtc가 "대역폭 때문"이라며 프레임을 묶어 두는 일이 있다 (시험 망에서
+    /// 1080p 20fps, 540p 2fps에 머묾). 낮추는 방식을 바꾸면 libwebrtc가 제한을 지우므로, 잠깐 다른
+    /// 방식으로 바꿨다가 [`Self::apply_video_params`]가 원래 방식으로 되돌린다.
+    fn reset_video_adaptation(&self, peer: &PublicKey) {
+        #[cfg(test)]
+        self.adaptation_resets.lock().unwrap().push(*peer);
+        let Some(sender) = self
+            .sessions
+            .get(peer)
+            .and_then(|s| s.video_sender.as_ref())
+        else {
+            return;
+        };
+        let mut params = sender.parameters();
+        let other = if self.share_settings.quality.degradation()
+            == DegradationPreference::MaintainResolution
+        {
+            DegradationPreference::MaintainFramerate
+        } else {
+            DegradationPreference::MaintainResolution
+        };
+        params.set_degradation_preference(other);
+        if let Err(e) = sender.set_parameters(params) {
+            log::debug!("화면 공유 낮추기 상태 새로 시작 실패: {e:?}");
+        }
+    }
+
+    /// 이 연결의 비트레이트 상한 (TURN이면 1.5Mbps까지).
+    fn link_cap(&self, peer: &PublicKey) -> u64 {
+        if self.sessions.get(peer).is_some_and(|s| s.relayed) {
+            self.share_max_bitrate().min(TURN_MAX_BITRATE_BPS)
+        } else {
+            self.share_max_bitrate()
+        }
+    }
+
+    /// 이 연결로 보낼 수 있는 가장 큰 세로 픽셀 (TURN이면 720p까지).
+    fn link_height(&self, peer: &PublicKey) -> Option<u32> {
+        let height = self.share_size.map(|(_, h)| h).filter(|h| *h > 0)?;
+        let relayed = self.sessions.get(peer).is_some_and(|s| s.relayed);
+        Some(if relayed {
+            height.min(TURN_MAX_HEIGHT)
+        } else {
+            height
+        })
+    }
+
     fn apply_video_params_all(&self) {
         for peer in self.sessions.keys() {
             self.apply_video_params(peer);
@@ -1893,6 +2101,10 @@ impl Engine {
             return;
         }
         self.sharing = sharing;
+        // 공유를 새로 켜면 원래 크기부터 다시 본다.
+        for s in self.sessions.values_mut() {
+            s.ladder = None;
+        }
         let msg = ControlMessage::Share { sharing };
         for peer in self.sessions.keys() {
             self.send_control(peer, &msg);
@@ -1935,6 +2147,7 @@ impl Engine {
             }
             CaptureEvent::Resized { width, height } => {
                 self.share_size = Some((width, height));
+                self.drop_stale_ladders();
                 self.apply_video_params_all();
                 self.emit(CallEvent::ShareResized { width, height })
             }
@@ -2040,6 +2253,8 @@ impl Engine {
                 share_audio_sender: None,
                 remote_video_sent: false,
                 stats_history: StatsHistory::default(),
+                ladder: None,
+                ladder_history: StatsHistory::default(),
                 uplink_history: None,
                 relayed: false,
                 started: Instant::now(),
@@ -2295,6 +2510,15 @@ impl Engine {
                 Some(ControlMessage::ProbeRequest) => self.on_probe_request(peer),
                 Some(ControlMessage::ProbeStart { bytes }) => self.on_probe_start(peer, bytes),
                 Some(ControlMessage::ProbeResult { bps }) => self.on_probe_result(peer, bps),
+                Some(ControlMessage::ShareLowered { height }) => {
+                    // 화면을 공유하고 있는 친구가 보낸 것만 따른다.
+                    if self.remote_sharing.contains(&peer) {
+                        self.emit(CallEvent::RemoteShareLowered {
+                            name: self.name(&peer),
+                            height,
+                        });
+                    }
+                }
                 Some(ControlMessage::Forwarding { epoch, refused }) => {
                     self.on_forwarding_ack(peer, epoch, refused)
                 }
@@ -2450,6 +2674,7 @@ impl Engine {
             }
             if route_changed {
                 // TURN으로 바뀌면 720p로 줄이고, 직접으로 바뀌면 되돌린다.
+                self.drop_stale_ladders();
                 self.apply_video_params(&peer);
             }
         }

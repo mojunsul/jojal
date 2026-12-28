@@ -26,6 +26,7 @@ pub mod share_audio;
 pub mod signaling;
 mod tls;
 pub mod video;
+pub mod weak_signal;
 
 pub use jojal_protocol as protocol;
 pub use jojal_protocol::{Handle, Identity, PublicKey, Revocation};

@@ -749,6 +749,39 @@ fn log_line(ev: &CallEvent) -> String {
     }
 }
 
+/// 내 신호가 약해서 낮췄다는 안내. 한 명에게라도 낮췄으면 보인다 (크기는 화면 위 숫자에 있다).
+fn send_weak_text(lowered: bool) -> String {
+    if lowered {
+        "신호가 약해서 화질을 낮췄어요".into()
+    } else {
+        String::new()
+    }
+}
+
+/// 공유하는 친구의 신호가 약해서 낮춰 보인다는 안내. 원래대로면 빈 글.
+fn recv_weak_text(name: &str, height: Option<u32>) -> String {
+    height
+        .map(|_| format!("{name} 님 신호가 약해서 화질이 낮아졌어요"))
+        .unwrap_or_default()
+}
+
+/// 친구마다 낮춘 세로 픽셀을 창에 적어 둔 것 ("이름\t픽셀" 줄들)을 읽는다.
+fn parse_lowered(text: &str) -> Vec<(String, u32)> {
+    text.lines()
+        .filter_map(|l| {
+            let (name, h) = l.rsplit_once('\t')?;
+            Some((name.to_owned(), h.parse().ok()?))
+        })
+        .collect()
+}
+
+/// 낮춘 친구들을 적고 안내 글을 정한다.
+fn set_lowered(w: &AppWindow, lowered: &[(String, u32)]) {
+    let text: Vec<String> = lowered.iter().map(|(n, h)| format!("{n}\t{h}")).collect();
+    w.set_lowered_to(text.join("\n").into());
+    w.set_send_weak(send_weak_text(!lowered.is_empty()).into());
+}
+
 /// 통화 이벤트를 화면에 반영한다.
 fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
     match ev {
@@ -782,6 +815,7 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         CallEvent::RemoteVideo { .. } => {}
         CallEvent::RemoteShare { name, sharing } => ui(window, move |w| {
             set_peer_sharing(w, &name, sharing);
+            w.set_recv_weak("".into());
             w.set_status_text(
                 if sharing {
                     format!("{name} 님이 화면을 공유하고 있어요")
@@ -793,11 +827,13 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         }),
         // 크기는 화면 위 숫자가 보여 준다.
         CallEvent::ShareStarted { .. } => ui(window, move |w| {
+            set_lowered(w, &[]);
             w.set_sharing(true);
             w.set_sharing_text("내 화면을 공유하고 있어요".into());
         }),
         CallEvent::ShareResized { .. } => {}
         CallEvent::ShareStopped { reason } => ui(window, move |w| {
+            set_lowered(w, &[]);
             w.set_sharing(false);
             // 시작하던 중에 멈춰도(고르기 화면 취소 등) 공유 버튼을 다시 누를 수 있게 한다.
             w.set_share_starting(false);
@@ -812,6 +848,19 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
                 }
                 .into(),
             );
+        }),
+        CallEvent::ShareLowered { name, height } => ui(window, move |w| {
+            let mut lowered: Vec<(String, u32)> = parse_lowered(&w.get_lowered_to())
+                .into_iter()
+                .filter(|(n, _)| *n != name)
+                .collect();
+            if let Some(h) = height {
+                lowered.push((name, h));
+            }
+            set_lowered(w, &lowered);
+        }),
+        CallEvent::RemoteShareLowered { name, height } => ui(window, move |w| {
+            w.set_recv_weak(recv_weak_text(&name, height).into());
         }),
         CallEvent::PeerLeft { name } => ui(window, move |w| {
             remove_peer(w, &name);
@@ -855,6 +904,8 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
 }
 
 fn reset_share(w: &AppWindow) {
+    set_lowered(w, &[]);
+    w.set_recv_weak("".into());
     w.set_sharing(false);
     w.set_share_starting(false);
     w.set_remote_sharing(false);
