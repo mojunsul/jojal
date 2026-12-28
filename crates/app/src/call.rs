@@ -701,7 +701,6 @@ async fn start(
     }
 }
 
-/// 통화 이벤트를 로그에 남길 글. 채팅 내용은 남기지 않는다.
 /// 화면 위에 작게 보여 줄 공유 숫자: 해상도와 fps만. 자세한 것은 로그에만 남긴다.
 fn overlay_text(sends: &[(String, CallStats)], recv: Option<&CallStats>) -> String {
     let size = |w: u32, h: u32, fps: f64| format!("{w}×{h} {fps:.0}fps");
@@ -728,6 +727,7 @@ fn overlay_text(sends: &[(String, CallStats)], recv: Option<&CallStats>) -> Stri
     lines.join("\n")
 }
 
+/// 통화 이벤트를 로그에 남길 글. 채팅 내용은 남기지 않는다.
 fn log_line(ev: &CallEvent) -> String {
     match ev {
         CallEvent::Chat { name, .. } => format!("채팅 받음: {name}"),
