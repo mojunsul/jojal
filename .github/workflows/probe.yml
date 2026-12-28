@@ -1,0 +1,35 @@
+name: probe windows start
+on:
+  push:
+    branches: [probe/win-start]
+permissions:
+  contents: read
+jobs:
+  start:
+    name: start ${{ matrix.part }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5]
+    env:
+      PYTHONUTF8: "1"
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: 서버 이름을 이 컴퓨터로 돌리기
+        run: |
+          printf '127.0.0.1 jojal.mojunsul.com\n::1 jojal.mojunsul.com\n' >> /c/Windows/System32/drivers/etc/hosts
+          ipconfig //flushdns
+          python3 packaging/server-is-blocked.py jojal.mojunsul.com
+      - run: gh release download app-latest -p Jojal-windows.zip
+      - run: python3 .github/start.py Jojal-windows.zip ${{ matrix.part }}
+      - name: 이벤트 기록
+        if: always()
+        shell: pwsh
+        run: |
+          Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error','Windows Error Reporting','Application Hang'} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'ojal' } | Select-Object -First 12 | ForEach-Object { '----'; $_.TimeCreated; $_.Message }
