@@ -1,5 +1,5 @@
 // 색과 글자 크기. 확정한 디자인(이슈 #62)의 "색과 크기" 표를 그대로 옮긴 것이다.
-// 어두운 화면의 바탕은 초록기 없는 숯색이고, 새들이 앉는 자리만 초록이다 (이슈 #190).
+// 바탕은 초록기 없는 옅은 회색과 숯색이고, 새들이 앉는 자리만 초록이다 (이슈 #190, #194).
 // 밝은 화면과 어두운 화면은 설정에서 고른다. 처음에는 운영체제를 따른다 (이슈 #187).
 
 import { Palette } from "std-widgets.slint";
@@ -21,28 +21,28 @@ export global Theme {
     // ── 바탕 ──
     out property <color> win: dark ? #1B1B1C : #FFFFFF;
     // 목록, 위아래 막대
-    out property <color> bar: dark ? #242425 : #EDF2EF;
+    out property <color> bar: dark ? #242425 : #F1F1F2;
     // 떠 있는 작은 창
-    out property <color> pop: dark ? #303032 : #FBFCFB;
-    out property <color> edge: dark ? #09090A : #B9BBBC;
+    out property <color> pop: dark ? #303032 : #FCFCFC;
+    out property <color> edge: dark ? #09090A : #BBBBBD;
     // 큰 창을 띄울 때 뒤를 가리는 색
-    out property <color> shade: dark ? #00000080 : #0C141075;
+    out property <color> shade: dark ? #00000080 : #0F0F1075;
     // 공유 화면의 남는 자리
     out property <color> stage: #0D0D0E;
 
     // ── 글자와 선 ──
-    out property <color> ink: dark ? #F3F3F1 : #1B211E;
-    out property <color> sub: dark ? #A9A9A8 : #5D6762;
-    out property <color> hair: dark ? #3A3A3C : #D7DFDA;
+    out property <color> ink: dark ? #F3F3F1 : #1D1D1F;
+    out property <color> sub: dark ? #A9A9A8 : #626265;
+    out property <color> hair: dark ? #3A3A3C : #DCDCDE;
     // 가리킨 줄, 켜진 단추
-    out property <color> hover: dark ? #343436 : #DAE4DE;
-    out property <color> on: dark ? #434346 : #DAE4DE;
+    out property <color> hover: dark ? #343436 : #E3E3E5;
+    out property <color> on: dark ? #434346 : #DCDCDF;
 
     // ── 단추와 입력 칸 ──
     out property <color> ctl: dark ? #4A4A4D : #FFFFFF;
-    out property <color> ctl-line: dark ? #4A4A4D : #BFCAC4;
+    out property <color> ctl-line: dark ? #4A4A4D : #C6C6C9;
     out property <color> field: dark ? #161617 : #FFFFFF;
-    out property <color> field-line: dark ? #626266 : #C3CDC7;
+    out property <color> field-line: dark ? #626266 : #C8C8CB;
     // 통화, 수락
     out property <color> go: #23794F;
     // 끊기, 거절
