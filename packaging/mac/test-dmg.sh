@@ -29,9 +29,13 @@ python3 "$here/../server-is-blocked.py" jojal.mojunsul.com
 codesign --verify --strict "$packaged"
 
 # 완료 조건 1: 열면 앱과 응용 프로그램 폴더가 함께 보이고, 끌어다 놓은 앱이 열린다.
-hdiutil verify -quiet "$dmg" || fail ".dmg가 깨졌음"
 mkdir "$disk"
-hdiutil attach -quiet -nobrowse -readonly -mountpoint "$disk" "$dmg"
+# 가상 컴퓨터에서는 방금 만든 .dmg를 다른 프로그램이 잠깐 붙들고 있을 때가 있다. 깨진 것이면 몇 번을 해도 열리지 않는다.
+for try in 1 2 3 4 5; do
+  if hdiutil attach -verify -nobrowse -readonly -mountpoint "$disk" "$dmg"; then break; fi
+  [ "$try" -lt 5 ] || fail ".dmg가 열리지 않음"
+  sleep 3
+done
 [ "$(diskutil info "$disk" | sed -n 's/^ *Volume Name: *//p')" = Jojal ] || fail "디스크 이름이 Jojal이 아님"
 # 한글 이름은 파일 시스템이 풀어쓰기로 돌려줄 수 있어 모아쓰기로 바꿔 비교한다.
 shown=$(python3 -c "
