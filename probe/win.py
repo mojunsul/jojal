@@ -19,8 +19,14 @@ def win(pid):
     u.EnumWindows(f,0); return r[0]
 # 방해 금지 끄기: 알림 창을 열면 그 단추에 포커스가 있다
 keys(0x5B,0x4E); time.sleep(3); keys(0x20); time.sleep(1); keys(0x1B); time.sleep(1)
-p=subprocess.Popen(['target/release/jojal-app.exe','--home',str(H)],env={**os.environ,'JOJAL_PROBE_NOTIFY':'8'},creationflags=8)
-time.sleep(5); w=win(p.pid); print('처음 앞 창:',fg()); u.SetForegroundWindow(w); time.sleep(1); print('앞 창:',fg())
+p=subprocess.Popen(['app/Jojal.exe','--home',str(H)],env={**os.environ,'JOJAL_PROBE_NOTIFY':'8'},creationflags=8)
+
+for _ in range(30):
+    time.sleep(1)
+    if p.poll() is not None: print('꺼짐',hex(p.returncode&0xffffffff)); break
+    try: w=win(p.pid); break
+    except IndexError: pass
+print(L.read_text('utf-8') if L.exists() else '로그 없음',flush=True); time.sleep(2); print('처음 앞 창:',fg()); u.SetForegroundWindow(w); time.sleep(1); print('앞 창:',fg())
 time.sleep(4); print(L.read_text('utf-8')); shot('front')
 u.ShowWindow(w,6); time.sleep(7.5); print('최소화:',u.IsIconic(w),fg()); shot('back')
 # 토스트 누르기 (오른쪽 아래)

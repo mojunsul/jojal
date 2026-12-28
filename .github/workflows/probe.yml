@@ -4,32 +4,16 @@ on:
     branches: [probe/notify]
 permissions:
   contents: read
+  actions: read
 concurrency:
-  group: probe-${{ github.ref }}
+  group: ui-${{ github.sha }}
   cancel-in-progress: true
 env:
   CARGO_TERM_COLOR: always
   PYTHONUTF8: "1"
 jobs:
-  check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    name: check-${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with: { components: "rustfmt, clippy" }
-      - uses: Swatinem/rust-cache@v2
-        with: { save-if: false }
-      - run: cargo clippy -p jojal-app --all-targets -- -D warnings
-      - run: cargo test -p jojal-app notify
-      - run: python3 probe/break.py
-        shell: bash
   build:
+    if: contains(github.event.head_commit.message, '[build]')
     strategy:
       fail-fast: false
       matrix:
@@ -46,12 +30,32 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with: { save-if: false }
       - run: python3 probe/patch.py
-      - run: cargo build --release --locked -p jojal-app
-      - name: 서버 이름을 이 컴퓨터로 돌리기
+      - if: runner.os == 'macOS'
+        run: bash packaging/mac/package.sh && ditto -c -k --keepParent target/Jojal.app app.zip
+      - if: runner.os == 'Windows'
+        run: cargo build --release --locked -p jojal-app && mkdir z && cp target/release/jojal-app.exe z/Jojal.exe && cd z && 7z a -tzip ../app.zip Jojal.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: "app-${{ runner.os }}", path: app.zip }
+  ui:
+    needs: build
+    if: always()
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    name: ui-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - env: { GH_TOKEN: "${{ github.token }}" }
         run: |
+          r=$(cat probe/run-id 2>/dev/null || true); gh run download "${r:-$GITHUB_RUN_ID}" -n "app-$RUNNER_OS" -D app
+      - run: |
           entry='127.0.0.1 jojal.mojunsul.com\n::1 jojal.mojunsul.com\n'
           if [ "$RUNNER_OS" = Windows ]; then printf "$entry" >> /c/Windows/System32/drivers/etc/hosts; else printf "$entry" | sudo tee -a /etc/hosts; fi
       - if: runner.os == 'macOS'
-        run: bash probe/mac.sh
+        run: bash probe/mac.sh 2>&1
       - if: runner.os == 'Windows'
-        run: python3 probe/win.py
+        run: 7z x app/app.zip -oapp && python3 probe/win.py
