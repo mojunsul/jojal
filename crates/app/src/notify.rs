@@ -54,8 +54,7 @@ fn style(focused: bool) -> Style {
     }
 }
 
-/// 창에 포커스가 있는지. 포커스가 바뀌는 이벤트를 모아 두지 않고 그때그때 묻는다:
-/// Windows에서는 창이 처음 뜰 때의 이벤트가 앱까지 오지 않는다.
+/// 창에 포커스가 있는지. 창이 아직 없으면 `false`.
 fn is_focused(window: &AppWindow) -> bool {
     window
         .window()

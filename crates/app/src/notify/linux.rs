@@ -42,6 +42,12 @@ mod tests {
     }
 
     #[test]
+    fn no_banner_while_looking_at_the_app() {
+        // 띄우려 했다면 notify-send가 없거나 화면이 없는 시험 컴퓨터에서 실패한다
+        assert_eq!(send("제목", "내용", Style::SoundOnly), Ok(()));
+    }
+
+    #[test]
     fn failure_says_why() {
         let sh = |script: &str| run(Command::new("sh").args(["-c", script]));
         assert_eq!(sh("exit 0"), Ok(()));
