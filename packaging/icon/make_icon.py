@@ -3,7 +3,7 @@
 
     python3 packaging/icon/make_icon.py      # Pillow 필요
 
-만든 파일은 crates/app/assets/에 두고 저장소에 함께 넣는다. 빌드할 때는 이 스크립트가 필요 없다.
+만든 파일은 crates/app/assets/(설치 창 그림은 packaging/windows/)에 두고 저장소에 함께 넣는다. 빌드할 때는 이 스크립트가 필요 없다.
 32px 이하는 눈의 반짝임을 빼고 눈을 키운 단순한 그림을 쓴다.
 """
 import math
@@ -53,12 +53,8 @@ def outline(path):
     return points
 
 
-def draw(size, margin=0.0):
-    """size 크기 그림. margin은 둥근 사각형 바깥 여백의 비율 (Mac 아이콘은 여백을 둔다)."""
-    small = size <= 32
-    n = max(size * 8, 2048)  # 크게 그린 뒤 줄여서 가장자리를 매끈하게
-    pad = round(round(size * margin) * n / size)
-    side = n - 2 * pad
+def paint(side, small=False):
+    """한 변이 side인 네모 그림. 모서리는 아직 둥글지 않다."""
     k = side / 512
 
     def circle(d, x, y, r, color):
@@ -74,6 +70,16 @@ def draw(size, margin=0.0):
     else:
         circle(d, 318, 222, 30, INK)
         circle(d, 328, 212, 9, CREAM)
+    return art
+
+
+def draw(size, margin=0.0):
+    """size 크기 그림. margin은 둥근 사각형 바깥 여백의 비율 (Mac 아이콘은 여백을 둔다)."""
+    n = max(size * 8, 2048)  # 크게 그린 뒤 줄여서 가장자리를 매끈하게
+    pad = round(round(size * margin) * n / size)
+    side = n - 2 * pad
+    k = side / 512
+    art = paint(side, small=size <= 32)
 
     mask = Image.new("L", (side, side), 0)
     ImageDraw.Draw(mask).rounded_rectangle((0, 0, side - 1, side - 1), radius=114 * k, fill=255)
@@ -89,3 +95,9 @@ mac[1024].save(OUT / "jojal.icns", append_images=[mac[s] for s in mac if s != 10
 win = {s: draw(s) for s in (16, 24, 32, 48, 64, 128, 256)}
 win[256].save(OUT / "jojal.ico", sizes=[(s, s) for s in win], append_images=[win[s] for s in win if s != 256])
 win[256].save(OUT / "icon.png", optimize=True)
+
+# Windows 설치 창의 마지막 화면 왼쪽에 놓는 세로 그림. 같은 참새가 아래에 앉는다.
+w, h = 328, 628
+tall = Image.new("RGB", (w * 4, h * 4), GREEN)
+tall.paste(paint(w * 4), (0, (h - w) * 4))
+tall.resize((w, h), Image.LANCZOS).save(OUT.parents[2] / "packaging/windows/wizard.png", optimize=True)
