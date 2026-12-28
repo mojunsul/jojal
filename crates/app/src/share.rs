@@ -94,6 +94,12 @@ fn wire_buttons(window: &AppWindow, commands: &UnboundedSender<UiCommand>) {
     });
 
     let weak = window.as_weak();
+    window.on_pick_share_source(move |index| {
+        let Some(w) = weak.upgrade() else { return };
+        pick_source(&w, index);
+    });
+
+    let weak = window.as_weak();
     let tx = commands.clone();
     window.on_start_share(move || {
         let Some(w) = weak.upgrade() else { return };
@@ -114,6 +120,7 @@ fn wire_buttons(window: &AppWindow, commands: &UnboundedSender<UiCommand>) {
         let _ = tx.send(UiCommand::StartShare(CaptureConfig {
             target,
             fps,
+            audio: w.get_share_audio(),
             ..CaptureConfig::default()
         }));
     });
@@ -137,11 +144,31 @@ fn initial_targets(picker: bool) -> Vec<(String, CaptureTarget)> {
     v
 }
 
+/// "컴퓨터 소리도 보내기"를 켠 채로 시작할지.
+///
+/// 창 하나를 공유해도 컴퓨터 전체 소리가 가므로(알림음, 다른 앱의 음악), 창이면 끈 채로 시작한다.
+/// 화면 전체와 시험 영상(시험음)은 켠 채로 시작한다. 고른 뒤에 직접 바꿀 수 있다.
+fn sound_by_default(target: &CaptureTarget) -> bool {
+    match target {
+        CaptureTarget::Screen(_) | CaptureTarget::TestPattern { .. } => true,
+        CaptureTarget::Window(_) | CaptureTarget::Picker => false,
+    }
+}
+
+/// 공유할 대상을 고르고, 소리 기본값을 그 대상에 맞춘다.
+fn pick_source(window: &AppWindow, index: i32) {
+    window.set_share_source_index(index);
+    let target = TARGETS.with(|t| t.borrow().get(index.max(0) as usize).cloned());
+    if let Some(target) = target {
+        window.set_share_audio(sound_by_default(&target));
+    }
+}
+
 fn set_targets(window: &AppWindow, targets: Vec<(String, CaptureTarget)>) {
     let labels: Vec<SharedString> = targets.iter().map(|(l, _)| l.as_str().into()).collect();
     window.set_share_sources(ModelRc::new(VecModel::from(labels)));
-    window.set_share_source_index(0);
     TARGETS.with(|t| *t.borrow_mut() = targets.into_iter().map(|(_, t)| t).collect());
+    pick_source(window, 0);
 }
 
 /// 공유할 수 있는 대상을 읽는다.
@@ -407,6 +434,77 @@ mod tests {
             w.set_share_source_index(2);
             set_targets(&w, found_targets(false, vec![], vec![]));
             assert_eq!(w.get_share_source_index(), 0);
+        });
+    }
+
+    #[test]
+    fn computer_sound_can_be_switched_off_in_the_picker() {
+        on_ui(|| {
+            let w = window();
+            let (tx, mut commands) = unbounded_channel();
+            wire_buttons(&w, &tx);
+            set_targets(&w, initial_targets(false));
+            assert!(!w.get_share_audio(), "첫 번째 창은 소리를 끈 채로 시작한다");
+            let mut start = |audio| {
+                w.set_share_picker_open(true);
+                w.set_share_audio(audio);
+                w.invoke_start_share();
+                match commands.try_recv() {
+                    Ok(UiCommand::StartShare(c)) => c.audio,
+                    _ => panic!("공유를 시작하지 않음"),
+                }
+            };
+            assert!(start(true));
+            assert!(!start(false));
+        });
+    }
+
+    #[test]
+    fn computer_sound_is_on_for_whole_screens_and_off_for_one_window() {
+        assert!(sound_by_default(&CaptureTarget::Screen(None)));
+        assert!(sound_by_default(&CaptureTarget::Screen(Some(3))));
+        assert!(sound_by_default(&PATTERN), "시험 영상은 시험음을 보낸다");
+        // 창 하나를 공유해도 컴퓨터 전체 소리가 가므로, 창이면 끈 채로 시작한다
+        assert!(!sound_by_default(&CaptureTarget::Picker));
+        assert!(!sound_by_default(&CaptureTarget::Window(None)));
+        assert!(!sound_by_default(&CaptureTarget::Window(Some(7))));
+    }
+
+    #[test]
+    fn picking_a_target_sets_the_sound_default() {
+        on_ui(|| {
+            let w = window();
+            let (tx, mut commands) = unbounded_channel();
+            wire_buttons(&w, &tx);
+            // 맥: 창 고르기, 화면 전체, 시험 영상. 목록을 받으면 첫째(창 고르기)를 가리킨다
+            set_targets(&w, initial_targets(true));
+            assert!(!w.get_share_audio(), "창 고르기는 소리를 끈 채로 시작");
+            w.invoke_pick_share_source(1);
+            assert_eq!(w.get_share_source_index(), 1);
+            assert!(w.get_share_audio(), "화면 전체는 소리를 켠 채로");
+            w.invoke_pick_share_source(0);
+            assert!(!w.get_share_audio());
+            // 창을 고른 뒤 직접 켜면 소리가 간다
+            w.set_share_audio(true);
+            w.set_share_picker_open(true);
+            w.invoke_start_share();
+            assert!(matches!(commands.try_recv(), Ok(UiCommand::StartShare(c))
+                if c.target == CaptureTarget::Picker && c.audio));
+            // 윈도우의 창 목록도 소리를 끈다
+            let window_item = jojal_core::capture::SourceInfo {
+                kind: jojal_core::capture::SourceKind::Window,
+                id: 42,
+                title: "메모장".into(),
+            };
+            set_targets(&w, found_targets(false, vec![window_item], vec![]));
+            let at = TARGETS.with(|t| {
+                t.borrow()
+                    .iter()
+                    .position(|t| *t == CaptureTarget::Window(Some(42)))
+                    .unwrap()
+            });
+            w.invoke_pick_share_source(at as i32);
+            assert!(!w.get_share_audio());
         });
     }
 

@@ -22,6 +22,7 @@ pub mod profile;
 pub mod quality;
 pub mod relay;
 pub mod share;
+pub mod share_audio;
 pub mod signaling;
 mod tls;
 pub mod video;

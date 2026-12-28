@@ -733,7 +733,7 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         }
         CallEvent::ChatReady { .. } => ui(window, |w| w.set_chat_ready(true)),
         CallEvent::Chat { name, text } => ui(window, move |w| push_chat(w, &name, &text, false)),
-        CallEvent::RemoteAudio { .. } => {}
+        CallEvent::RemoteAudio { .. } | CallEvent::RemoteShareAudio { .. } => {}
         // 받은 화면은 통화 조종 태스크가 따로 그린다.
         CallEvent::RemoteVideo { .. } => {}
         CallEvent::RemoteShare { name, sharing } => ui(window, move |w| {

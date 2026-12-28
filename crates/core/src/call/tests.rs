@@ -647,14 +647,24 @@ async fn offer_and_answer_set_up_everything() {
         assert_eq!(encoding.max_framerate, Some(60.0));
         let session = s.s(&other);
         assert!(session.remote_session.is_some());
-        // 소리와 화면 모두 암호화한다
-        assert_eq!(session.sender_cryptors.len(), 2);
-        assert_eq!(session.receiver_cryptors.len(), 2);
+        // 마이크 소리, 화면, 공유 소리 모두 암호화한다
+        assert_eq!(session.sender_cryptors.len(), 3);
+        assert_eq!(session.receiver_cryptors.len(), 3);
+        // 공유 소리는 음악이 뭉개지지 않게 목소리(32kbps)보다 넉넉히 보낸다
+        let share_audio = session.share_audio_sender.clone().expect("공유 소리 자리");
+        assert_eq!(
+            share_audio.parameters().encodings[0].max_bitrate,
+            Some(crate::share_audio::SHARE_AUDIO_MAX_BITRATE)
+        );
+        assert_eq!(
+            share_audio.track().map(|t| t.id()).as_deref(),
+            Some(crate::share_audio::SHARE_AUDIO_TRACK)
+        );
         assert!(session.video_sender_cryptor.is_some());
         assert!(session.local_track.is_some());
         assert!(session.control_channel.is_some() && session.probe_channel.is_some());
         s.e.attach_cryptors(&other);
-        assert_eq!(s.s(&other).sender_cryptors.len(), 2, "한 번만 붙인다");
+        assert_eq!(s.s(&other).sender_cryptors.len(), 3, "한 번만 붙인다");
     }
     assert!(a.s(&kb).offerer && !b.s(&ka).offerer);
     // 이미 응답을 받은 뒤에 온 응답은 무시한다
@@ -709,7 +719,7 @@ async fn pictures_wait_for_the_key_even_if_the_engine_is_late() {
             fps: 15,
             ..CaptureConfig::default()
         };
-        s.e.share.start(capture, |_| {}).unwrap();
+        s.e.share.start(capture, |_| {}, |_| {}).unwrap();
     }
     b.friend_with("가", ka);
     a.e.friends.add("나", kb).unwrap();
@@ -739,7 +749,10 @@ async fn pictures_wait_for_the_key_even_if_the_engine_is_late() {
                     candidate,
                 } => add_candidate(other, &mid, mline_index, &candidate).await,
                 PcEvent::State(PeerConnectionState::Connected) => *connected = true,
-                PcEvent::Track(MediaStreamTrack::Video(v)) => *video = Some(RemoteVideo::new(v)),
+                PcEvent::Track {
+                    track: MediaStreamTrack::Video(v),
+                    ..
+                } => *video = Some(RemoteVideo::new(v)),
                 _ => {}
             }
         }
@@ -783,6 +796,65 @@ async fn pictures_wait_for_the_key_even_if_the_engine_is_late() {
         s.e.share.stop();
         s.e.teardown_all();
     }
+}
+
+#[tokio::test]
+async fn share_audio_problem_is_told_and_the_screen_goes_on() {
+    let mut s = Side::new();
+    s.e.on_share_audio_problem("이 운영체제에서는 컴퓨터 소리를 녹음할 수 없어요".into());
+    assert_eq!(
+        s.log(),
+        [
+            r#"Warning("컴퓨터 소리는 보내지 못해요 (이 운영체제에서는 컴퓨터 소리를 녹음할 수 없어요). 화면만 공유해요.")"#
+        ]
+    );
+}
+
+/// 컴퓨터 소리는 첫 화면을 찍은 뒤에 녹음한다. 맥 고르기 화면에서 창을 고르는 동안이나
+/// 고르기를 취소했을 때 소리가 나가면 안 된다 (#155).
+#[tokio::test]
+async fn share_sound_starts_with_the_first_picture() {
+    let mut s = Side::new();
+    let capture = |audio| CaptureConfig {
+        target: crate::capture::CaptureTarget::TestPattern {
+            width: 64,
+            height: 64,
+        },
+        fps: 15,
+        audio,
+        ..CaptureConfig::default()
+    };
+    let started = || CaptureEvent::Started {
+        width: 64,
+        height: 64,
+    };
+    // 첫 화면 전에는 녹음하지 않는다
+    s.e.share.start(capture(true), |_| {}, |_| {}).unwrap();
+    assert!(!s.e.share.sending_audio(), "첫 화면 전에 소리가 나감");
+    s.e.on_capture_event(started());
+    assert!(s.e.share.sending_audio(), "첫 화면과 함께 소리가 나가야 함");
+    s.e.on_capture_event(CaptureEvent::Resized {
+        width: 32,
+        height: 32,
+    });
+    assert!(s.e.share.sending_audio());
+
+    // 고르기를 취소하면(첫 화면 없이 끝남) 소리는 한 번도 나가지 않는다
+    s.e.share.start(capture(true), |_| {}, |_| {}).unwrap();
+    assert!(!s.e.share.sending_audio());
+    s.e.on_capture_event(CaptureEvent::Failed("고르지 않음".into()));
+    assert!(!s.e.share.sending_audio());
+    s.e.on_capture_event(started());
+    assert!(
+        !s.e.share.sending_audio(),
+        "끝난 공유의 늦은 알림으로 시작하지 않는다"
+    );
+
+    // 소리를 끄고 공유하면 첫 화면 뒤에도 녹음하지 않는다
+    s.e.share.start(capture(false), |_| {}, |_| {}).unwrap();
+    s.e.on_capture_event(started());
+    assert!(!s.e.share.sending_audio());
+    s.e.share.stop();
 }
 
 #[tokio::test]

@@ -242,6 +242,7 @@ async fn forwarder_relays_ciphertext_and_hands_over() {
             fps: 15,
             max_size: (1920, 1080),
             include_cursor: false,
+            audio: false,
         })
         .unwrap();
     for member in m.iter_mut().filter(|x| x.name != "준") {

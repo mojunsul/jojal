@@ -558,7 +558,9 @@ fn print_event(ev: CallEvent) -> Option<Result<()>> {
         }
         CallEvent::ChatReady { .. } => {}
         CallEvent::Chat { name, text } => println!("[{name}] {text}"),
-        CallEvent::RemoteAudio { .. } | CallEvent::RemoteVideo { .. } => {}
+        CallEvent::RemoteAudio { .. }
+        | CallEvent::RemoteShareAudio { .. }
+        | CallEvent::RemoteVideo { .. } => {}
         CallEvent::RemoteShare { name, sharing } => {
             if sharing {
                 println!("🖥️  {name} 님이 화면 공유를 시작했어요");

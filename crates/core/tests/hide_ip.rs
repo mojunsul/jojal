@@ -162,6 +162,7 @@ async fn shared_screen_over_turn_is_capped_at_720p() {
         fps: 15,
         max_size: (1920, 1080),
         include_cursor: false,
+        audio: false,
     })
     .unwrap();
     // 처음 2초 안에 TURN을 알아채고 줄인다. 그 뒤로 받은 프레임을 본다.

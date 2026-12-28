@@ -1,0 +1,33 @@
+[package]
+name = "jojal-sysaudio"
+description = "Jojal 컴퓨터 소리 녹음: 화면 공유에 함께 보낼 소리 (우리 앱 소리는 뺀다)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Windows: WASAPI 프로세스 루프백 ("이 프로세스를 뺀 모든 소리"). windows 0.62는 Slint가 이미 쓴다.
+[target.'cfg(windows)'.dependencies]
+log = "0.4"
+wasapi = "0.28"
+
+# Mac: ScreenCaptureKit 소리 녹음 (macOS 13+). objc2 0.6 계열은 Slint(winit)가 이미 쓴다.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+log = "0.4"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "objc2", "CoreAudioBaseTypes"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase"] }
+objc2-core-media = { version = "0.3", default-features = false, features = ["std", "objc2-core-audio-types", "CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSError", "NSObject", "NSString"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "block2", "dispatch2", "objc2-core-media", "SCShareableContent", "SCStream"] }
+
+# 운영체제 API를 부르려면 unsafe가 필요해서 워크스페이스의 unsafe 금지(forbid) 대신 deny를 쓰고,
+# 운영체제별 모듈에서만 허용한다.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

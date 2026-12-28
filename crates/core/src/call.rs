@@ -22,6 +22,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::share_audio::{SHARE_AUDIO_MAX_BITRATE, SHARE_AUDIO_STREAM, SHARE_AUDIO_TRACK};
 use anyhow::{anyhow, bail, Context, Result};
 use futures_util::StreamExt;
 use jojal_protocol::{Identity, PublicKey, SignalBody};
@@ -156,6 +157,9 @@ pub enum CallEvent {
     Chat { name: String, text: String },
     /// 친구 소리가 들어오기 시작함 ([`AudioMode::Synthetic`]일 때만, 친구마다)
     RemoteAudio { name: String, audio: RemoteAudio },
+    /// 친구가 화면 공유에 함께 보내는 소리 자리가 생김 ([`AudioMode::Synthetic`]일 때만, 친구마다).
+    /// 공유하지 않거나 소리를 끄고 공유하면 조용하다.
+    RemoteShareAudio { name: String, audio: RemoteAudio },
     /// 친구 화면 공유 영상이 들어올 자리가 생김 (연결마다 한 번).
     /// 친구가 공유를 켜야 프레임이 온다.
     RemoteVideo { name: String, video: RemoteVideo },
@@ -267,6 +271,8 @@ enum Command {
     Uplinks(oneshot::Sender<Vec<PeerUplink>>),
     /// 캡처 스레드가 알린 일
     Capture(CaptureEvent),
+    /// 공유 소리를 녹음하지 못함 (까닭)
+    ShareAudioProblem(String),
     /// 방장이 친구를 내보냄
     Kick(PublicKey),
     /// 친구를 차단함
@@ -331,10 +337,17 @@ impl CallHandle {
             config.fps
         );
         let tx = self.commands.clone();
+        let audio_tx = self.commands.clone();
         let fps = config.fps;
-        self.share.start(config, move |ev| {
-            let _ = tx.send(Command::Capture(ev));
-        })?;
+        self.share.start(
+            config,
+            move |ev| {
+                let _ = tx.send(Command::Capture(ev));
+            },
+            move |reason| {
+                let _ = audio_tx.send(Command::ShareAudioProblem(reason));
+            },
+        )?;
         self.commands
             .send(Command::ShareChanged {
                 sharing: true,
@@ -647,7 +660,11 @@ enum PcEvent {
     Message(Vec<u8>),
     ControlOpen,
     ControlMessage(Vec<u8>),
-    Track(MediaStreamTrack),
+    Track {
+        track: MediaStreamTrack,
+        /// 화면 공유 소리 트랙인지 ([`SHARE_AUDIO_STREAM`] 스트림에 속함)
+        share: bool,
+    },
 }
 
 /// 원격 SDP보다 먼저 온 ICE 후보.
@@ -677,6 +694,8 @@ struct Session {
     local_track: Option<RtcAudioTrack>,
     /// 내 화면 공유 영상을 보내는 곳 (화질 설정에 쓴다)
     video_sender: Option<RtpSender>,
+    /// 화면 공유 소리를 보내는 자리 (비트레이트 상한을 정할 때 쓴다)
+    share_audio_sender: Option<RtpSender>,
     /// 상대 화면 영상 자리를 이미 UI에 넘겼는지
     remote_video_sent: bool,
     /// 비트레이트 계산용 지난 통계
@@ -988,6 +1007,9 @@ impl Engine {
                             let _ = reply.send(self.uplinks());
                         }
                         Some(Command::Capture(ev)) => self.on_capture_event(ev),
+                        Some(Command::ShareAudioProblem(reason)) => {
+                            self.on_share_audio_problem(reason)
+                        }
                         Some(Command::Kick(peer)) => self.kick(peer).await,
                         Some(Command::Block(peer)) => self.block(peer),
                         Some(Command::AddFriend(friend)) => self.add_friend(friend).await,
@@ -1533,6 +1555,7 @@ impl Engine {
                 self.set_remote_session(&from, &session);
                 self.add_audio_track(&from, &pc)?;
                 self.add_screen_track(&from, &pc, Some((prefer.as_deref(), &offered)))?;
+                self.add_share_audio_track(&from, &pc)?;
                 self.open_control_channel(&from, &pc)?;
                 let answer = pc
                     .create_answer(Default::default())
@@ -1542,6 +1565,7 @@ impl Engine {
                     .await
                     .map_err(|e| anyhow!("내 SDP 설정 실패: {e:?}"))?;
                 self.apply_video_params(&from);
+                self.apply_share_audio_params(&from);
                 self.attach_cryptors(&from);
                 self.signaling.send(
                     from,
@@ -1566,6 +1590,7 @@ impl Engine {
                     .map_err(|e| anyhow!("원격 SDP 설정 실패: {e:?}"))?;
                 self.set_remote_session(&from, &session);
                 self.apply_video_params(&from);
+                self.apply_share_audio_params(&from);
                 self.flush_pending(&from).await;
             }
             SignalBody::Candidate {
@@ -1686,6 +1711,43 @@ impl Engine {
             s.screen_track = Some(track_for_restore);
         }
         Ok(())
+    }
+
+    /// 화면 공유 소리 트랙을 연결에 붙인다. 화면 트랙 바로 뒤에 붙여서, 응답하는 쪽도 제안의
+    /// 두 번째 소리 자리를 쓴다 (마이크가 첫 번째 자리).
+    ///
+    /// 받는 쪽이 마이크 소리와 구별하도록 다른 스트림 이름([`SHARE_AUDIO_STREAM`])으로 보낸다.
+    fn add_share_audio_track(&mut self, peer: &PublicKey, pc: &PeerConnection) -> Result<()> {
+        let track = self
+            .factory
+            .create_audio_track(SHARE_AUDIO_TRACK, self.share.audio_source.clone());
+        let sender = pc
+            .add_track(MediaStreamTrack::Audio(track), &[SHARE_AUDIO_STREAM])
+            .map_err(|e| anyhow!("공유 소리 트랙 추가 실패: {e:?}"))?;
+        if let Some(s) = self.sessions.get_mut(peer) {
+            s.share_audio_sender = Some(sender);
+        }
+        Ok(())
+    }
+
+    /// 공유 소리의 비트레이트 상한을 올린다 (Opus 기본 32kbps는 목소리용). 협상이 끝난 뒤에 부른다.
+    fn apply_share_audio_params(&self, peer: &PublicKey) {
+        let Some(sender) = self
+            .sessions
+            .get(peer)
+            .and_then(|s| s.share_audio_sender.as_ref())
+        else {
+            return;
+        };
+        let mut params = sender.parameters();
+        let Some(encoding) = params.encodings.first_mut() else {
+            log::debug!("공유 소리 인코딩 자리가 아직 없음");
+            return;
+        };
+        encoding.max_bitrate = Some(SHARE_AUDIO_MAX_BITRATE);
+        if let Err(e) = sender.set_parameters(params) {
+            log::warn!("공유 소리 비트레이트 정하기 실패: {e:?}");
+        }
     }
 
     /// 화면 공유 영상의 최대 비트레이트, 최대 fps, 낮추는 방식을 정한다.
@@ -1843,9 +1905,18 @@ impl Engine {
         }
     }
 
+    /// 공유 소리(컴퓨터 소리)를 녹음하지 못함. 화면은 그대로 보낸다.
+    fn on_share_audio_problem(&mut self, reason: String) {
+        self.emit(CallEvent::Warning(format!(
+            "컴퓨터 소리는 보내지 못해요 ({reason}). 화면만 공유해요."
+        )));
+    }
+
     fn on_capture_event(&mut self, ev: CaptureEvent) {
         match ev {
             CaptureEvent::Started { width, height } => {
+                // 소리는 첫 화면과 함께 시작한다 (맥 고르기 화면에서 고르는 동안에는 보내지 않음)
+                self.share.start_audio();
                 self.share_size = Some((width, height));
                 // 비트레이트 상한이 화면 크기를 따르고, TURN 쪽은 크기도 줄이므로 모두 다시 맞춘다.
                 self.apply_video_params_all();
@@ -1931,7 +2002,14 @@ impl Engine {
         })));
         let tx = self.pc_tx.clone();
         pc.on_track(Some(Box::new(move |ev| {
-            let _ = tx.send((generation, PcEvent::Track(ev.track)));
+            let share = ev.streams.iter().any(|s| s.id() == SHARE_AUDIO_STREAM);
+            let _ = tx.send((
+                generation,
+                PcEvent::Track {
+                    track: ev.track,
+                    share,
+                },
+            ));
         })));
 
         self.sessions.insert(
@@ -1948,6 +2026,7 @@ impl Engine {
                 probe_rx: None,
                 local_track: None,
                 video_sender: None,
+                share_audio_sender: None,
                 remote_video_sent: false,
                 stats_history: StatsHistory::default(),
                 uplink_history: None,
@@ -1974,6 +2053,7 @@ impl Engine {
         let pc = self.new_session(peer, true)?;
         self.add_audio_track(&peer, &pc)?;
         self.add_screen_track(&peer, &pc, None)?;
+        self.add_share_audio_track(&peer, &pc)?;
         let dc = pc
             .create_data_channel("jojal", DataChannelInit::default())
             .map_err(|e| anyhow!("데이터 채널 만들기 실패: {e:?}"))?;
@@ -2236,7 +2316,7 @@ impl Engine {
                     text: String::from_utf8_lossy(&data).into_owned(),
                 });
             }
-            PcEvent::Track(track) => match track {
+            PcEvent::Track { track, share } => match track {
                 MediaStreamTrack::Audio(audio) => {
                     if let EngineAudio::Synthetic(_) = &self.audio {
                         let stream = NativeAudioStream::new(
@@ -2244,9 +2324,12 @@ impl Engine {
                             AUDIO_SAMPLE_RATE as i32,
                             AUDIO_CHANNELS as i32,
                         );
-                        self.emit(CallEvent::RemoteAudio {
-                            name: self.name(&peer),
-                            audio: RemoteAudio { stream },
+                        let name = self.name(&peer);
+                        let audio = RemoteAudio { stream };
+                        self.emit(if share {
+                            CallEvent::RemoteShareAudio { name, audio }
+                        } else {
+                            CallEvent::RemoteAudio { name, audio }
                         });
                     }
                     // 장치 모드에서는 libwebrtc가 받은 소리를 섞어서 바로 스피커로 내보낸다.
