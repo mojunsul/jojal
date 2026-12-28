@@ -27,9 +27,18 @@ for _ in range(30):
     try: w=win(p.pid); break
     except IndexError: pass
 print(L.read_text('utf-8') if L.exists() else '로그 없음',flush=True); time.sleep(2); print('처음 앞 창:',fg()); u.SetForegroundWindow(w); time.sleep(1); print('앞 창:',fg())
-time.sleep(4); print(L.read_text('utf-8')); shot('front')
-u.ShowWindow(w,6); time.sleep(7.5); print('최소화:',u.IsIconic(w),fg()); shot('back')
-# 토스트 누르기 (오른쪽 아래)
-W,Hh=u.GetSystemMetrics(0),u.GetSystemMetrics(1); u.SetCursorPos(W-200,Hh-120); time.sleep(.3); u.mouse_event(2,0,0,0,0); u.mouse_event(4,0,0,0,0); time.sleep(2)
-print('누른 뒤 최소화:',u.IsIconic(w),'앞 창:',fg()); shot('clicked'); print(L.read_text('utf-8'))
-p.kill()
+
+def nth():
+    return [l for l in L.read_text('utf-8').splitlines() if '확인용 알림' in l]
+def wait_next():
+    n=len(nth())
+    for _ in range(200):
+        if len(nth())>n: break
+        time.sleep(.05)
+    time.sleep(1.5); print(nth()[-1],flush=True)
+def click_toast():
+    W,Hh=u.GetSystemMetrics(0),u.GetSystemMetrics(1); u.SetCursorPos(W-200,Hh-110); time.sleep(.3); u.mouse_event(2,0,0,0,0); time.sleep(.05); u.mouse_event(4,0,0,0,0); time.sleep(2)
+wait_next(); print('앞에 있을 때, 앞 창:',fg()); shot('front')
+u.ShowWindow(w,6); time.sleep(1); wait_next(); print('최소화:',u.IsIconic(w),fg()); shot('back'); click_toast()
+print('누른 뒤 최소화:',u.IsIconic(w),'앞 창:',fg()); shot('clicked')
+print(L.read_text('utf-8')); p.kill()
