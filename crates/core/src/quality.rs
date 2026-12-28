@@ -495,9 +495,41 @@ pub struct CallStats {
     pub rtt_ms: Option<f64>,
     /// 지금 쓰는 길: 내 쪽 후보 종류 ("host" 같은 공유기 안 직접, "srflx" 공유기 밖 직접, "relay" TURN 중계)
     pub route: Option<String>,
+    /// 지금 쓰는 길의 상대 쪽 후보 종류
+    pub remote_route: Option<String>,
+    /// 내 쪽 망 종류 (libwebrtc가 알려 준 "wifi", "ethernet", "cellular", "vpn" 등)
+    pub network: Option<String>,
+    /// 받는 쪽이 알려 준 내 화면의 손실률 (%)
+    pub loss_pct: Option<f64>,
 }
 
 impl CallStats {
+    /// 이어진 길을 쉬운 말로 (예: "같은 망 직접(와이파이)"). 모르면 `None`. IP 주소는 넣지 않는다.
+    pub fn route_line(&self) -> Option<String> {
+        let local = self.route.as_deref()?;
+        let remote = self.remote_route.as_deref().unwrap_or("");
+        let way = if local == "relay" || remote == "relay" {
+            "TURN 중계"
+        } else if local == "host" && remote == "host" {
+            "같은 망 직접"
+        } else if local == "srflx" || remote == "srflx" {
+            "공유기 밖 직접"
+        } else {
+            "직접"
+        };
+        let network = match self.network.as_deref() {
+            Some("wifi") => Some("와이파이"),
+            Some("ethernet") => Some("유선"),
+            Some("cellular") => Some("휴대폰 망"),
+            Some("vpn") => Some("VPN"),
+            _ => None,
+        };
+        Some(match network {
+            Some(n) => format!("{way}({n})"),
+            None => way.to_owned(),
+        })
+    }
+
     /// 보내는 화면 한 줄 요약 (예: "1920x1080 30fps 2.1Mbps H264 VideoToolbox(하드웨어)").
     pub fn send_line(&self) -> Option<String> {
         let s = self.video_send.as_ref().filter(|s| s.width > 0)?;
@@ -523,6 +555,15 @@ impl CallStats {
         if let Some(bps) = self.available_outgoing_bps {
             line.push_str(&format!(", 업로드 여유 {:.1}Mbps", bps / 1e6));
         }
+        if let Some(rtt) = self.rtt_ms {
+            line.push_str(&format!(", 왕복 {rtt:.0}ms"));
+        }
+        if let Some(loss) = self.loss_pct {
+            line.push_str(&format!(", 손실 {loss:.1}%"));
+        }
+        if let Some(route) = self.route_line() {
+            line.push_str(&format!(", {route}"));
+        }
         Some(line)
     }
 
@@ -547,6 +588,9 @@ impl CallStats {
         }
         if let Some(rtt) = self.rtt_ms {
             line.push_str(&format!(", 왕복 {rtt:.0}ms"));
+        }
+        if let Some(route) = self.route_line() {
+            line.push_str(&format!(", {route}"));
         }
         Some(line)
     }
@@ -644,6 +688,7 @@ pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallS
         });
     }
     let mut local_candidate_id = None;
+    let mut remote_candidate_id = None;
     for s in stats {
         match s {
             RtcStats::InboundRtp(i) if i.stream.kind == "video" => {
@@ -668,14 +713,29 @@ pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallS
                     out.rtt_ms = Some(p.current_round_trip_time * 1000.0);
                 }
                 local_candidate_id = Some(p.local_candidate_id.clone());
+                remote_candidate_id = Some(p.remote_candidate_id.clone());
+            }
+            // 받는 쪽이 알려 준 내 화면의 손실 (소리는 보지 않는다)
+            RtcStats::RemoteInboundRtp(r) if r.stream.kind == "video" => {
+                out.loss_pct = Some(r.remote_inbound.fraction_lost * 100.0);
             }
             _ => {}
         }
     }
+    // 후보의 종류와 망 종류만 본다 (주소와 포트는 로그에 남기지 않는다).
     if let Some(id) = local_candidate_id {
-        out.route = stats.iter().find_map(|s| match s {
-            RtcStats::LocalCandidate(c) if c.rtc.id == id => c
-                .local_candidate
+        if let Some(c) = stats.iter().find_map(|s| match s {
+            RtcStats::LocalCandidate(c) if c.rtc.id == id => Some(&c.local_candidate),
+            _ => None,
+        }) {
+            out.route = c.candidate_type.map(|t| format!("{t:?}").to_lowercase());
+            out.network = c.network_type.clone().filter(|n| !n.is_empty());
+        }
+    }
+    if let Some(id) = remote_candidate_id {
+        out.remote_route = stats.iter().find_map(|s| match s {
+            RtcStats::RemoteCandidate(c) if c.rtc.id == id => c
+                .remote_candidate
                 .candidate_type
                 .map(|t| format!("{t:?}").to_lowercase()),
             _ => None,
@@ -1237,12 +1297,18 @@ mod tests {
             {{"type":"candidate-pair","id":"p0","nominated":false,"localCandidateId":"l0",
               "currentRoundTripTime":9.0,"availableOutgoingBitrate":9.0}},
             {{"type":"candidate-pair","id":"p1","timestamp":{time_us},"nominated":true,
-              "localCandidateId":"l1","currentRoundTripTime":0.025,
+              "localCandidateId":"l1","remoteCandidateId":"r1","currentRoundTripTime":0.025,
               "availableOutgoingBitrate":4200000.0,"bytesSent":{bytes}}},
             {{"type":"candidate-pair","id":"p2","nominated":false,"localCandidateId":"l0",
               "currentRoundTripTime":9.0,"availableOutgoingBitrate":9.0}},
             {{"type":"local-candidate","id":"l0","candidateType":"host"}},
-            {{"type":"local-candidate","id":"l1","candidateType":"relay"}},
+            {{"type":"local-candidate","id":"l1","candidateType":"relay","networkType":"wifi",
+              "address":"198.51.100.7","port":50000}},
+            {{"type":"remote-candidate","id":"r1","candidateType":"host",
+              "address":"203.0.113.9","port":60000}},
+            {{"type":"remote-inbound-rtp","id":"ri0","kind":"audio","fractionLost":0.5}},
+            {{"type":"remote-inbound-rtp","id":"ri1","kind":"video","fractionLost":0.015,
+              "roundTripTime":0.03}},
             {{"type":"media-source","id":"m1","kind":"video","framesPerSecond":30.0}}
         ]"#
         ))
@@ -1285,14 +1351,61 @@ mod tests {
         assert_eq!(s.available_outgoing_bps, Some(4_200_000.0));
         assert_eq!(s.rtt_ms, Some(25.0));
         assert_eq!(s.route.as_deref(), Some("relay"));
+        assert_eq!(s.remote_route.as_deref(), Some("host"));
+        assert_eq!(s.network.as_deref(), Some("wifi"));
+        assert_eq!(s.loss_pct, Some(1.5), "화면 손실만 본다 (소리 손실은 빼고)");
         assert_eq!(
             s.send_line().unwrap(),
-            "1280x720 30fps 2.00Mbps (목표 2.50Mbps) H264 OpenH264, 대역폭 때문에 낮춤, 업로드 여유 4.2Mbps"
+            "1280x720 30fps 2.00Mbps (목표 2.50Mbps) H264 OpenH264, 대역폭 때문에 낮춤, 업로드 여유 4.2Mbps, \
+             왕복 25ms, 손실 1.5%, TURN 중계(와이파이)"
         );
         assert_eq!(
             s.recv_line().unwrap(),
-            "640x360 15fps 2.00Mbps VP8 libvpx(하드웨어), 멈춤 1번, 버린 프레임 2, 왕복 25ms"
+            "640x360 15fps 2.00Mbps VP8 libvpx(하드웨어), 멈춤 1번, 버린 프레임 2, 왕복 25ms, TURN 중계(와이파이)"
         );
+        // 로그에 IP 주소와 포트를 남기지 않는다
+        for line in [s.send_line().unwrap(), s.recv_line().unwrap()] {
+            for secret in ["198.51", "203.0", "50000", "60000"] {
+                assert!(!line.contains(secret), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_route_is_in_plain_words() {
+        let route = |local: &str, remote: &str, network: &str| {
+            let some = |v: &str| (!v.is_empty()).then(|| v.to_owned());
+            CallStats {
+                route: some(local),
+                remote_route: some(remote),
+                network: some(network),
+                ..CallStats::default()
+            }
+            .route_line()
+        };
+        let cases = [
+            ("host", "host", "wifi", Some("같은 망 직접(와이파이)")),
+            ("host", "host", "ethernet", Some("같은 망 직접(유선)")),
+            (
+                "srflx",
+                "host",
+                "cellular",
+                Some("공유기 밖 직접(휴대폰 망)"),
+            ),
+            ("host", "srflx", "vpn", Some("공유기 밖 직접(VPN)")),
+            ("prflx", "host", "", Some("직접")),
+            ("host", "", "unknown", Some("직접")),
+            ("host", "relay", "wifi", Some("TURN 중계(와이파이)")),
+            ("relay", "", "", Some("TURN 중계")),
+            ("", "host", "wifi", None),
+        ];
+        for (local, remote, network, want) in cases {
+            assert_eq!(
+                route(local, remote, network).as_deref(),
+                want,
+                "{local}/{remote}/{network}"
+            );
+        }
     }
 
     #[test]
