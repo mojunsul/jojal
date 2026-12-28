@@ -1,6 +1,6 @@
 //! 영상 프레임을 화면으로 보내기.
 //!
-//! 프레임을 만드는 쪽(시험 영상 스레드나 되돌려 받기 태스크)은 RGBA 버퍼를 [`FrameSlot`]에
+//! 프레임을 만드는 쪽(시험 영상 스레드나 되돌려 받기 태스크)은 [`Picture`]를 [`FrameSlot`]에
 //! 넣기만 한다. UI 스레드는 가장 최근 프레임 하나만 가져가서 그린다. UI가 바빠 늦어지면
 //! 오래된 프레임은 버린다. 그래야 밀린 프레임이 쌓여 지연이 늘지 않는다.
 
@@ -9,16 +9,19 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use jojal_core::video::{self, loopback, I420Buffer, TestPattern};
-use slint::{Image, Rgba8Pixel, SharedPixelBuffer, Weak};
+use jojal_core::video::{loopback, TestPattern};
+use slint::Weak;
 
+use crate::gpu_video::{self, Picture, Place};
 use crate::stats::{FrameMeta, VideoStats};
 use crate::AppWindow;
 
 /// 화면에 보낼 프레임이 기다리는 자리 (한 칸).
 pub struct FrameSlot {
-    pending: Mutex<Option<(SharedPixelBuffer<Rgba8Pixel>, FrameMeta)>>,
+    pending: Mutex<Option<(Picture, FrameMeta)>>,
     scheduled: AtomicBool,
+    /// 다음 프레임을 색을 바꾸지 않고 넘겨도 되는지 (화면 스레드가 알려 준다)
+    gpu: AtomicBool,
     stats: Arc<VideoStats>,
     window: Weak<AppWindow>,
 }
@@ -28,19 +31,25 @@ impl FrameSlot {
         Arc::new(Self {
             pending: Mutex::new(None),
             scheduled: AtomicBool::new(false),
+            gpu: AtomicBool::new(false),
             stats,
             window,
         })
     }
 
+    /// 지금 GPU에서 색을 바꾸고 있는지.
+    pub fn uses_gpu(&self) -> bool {
+        self.gpu.load(Ordering::Acquire)
+    }
+
     /// 새 프레임을 넣는다. UI가 아직 가져가지 않은 프레임이 있으면 버리고 바꾼다.
-    pub fn submit(self: &Arc<Self>, buffer: SharedPixelBuffer<Rgba8Pixel>, meta: FrameMeta) {
+    pub fn submit(self: &Arc<Self>, picture: impl Into<Picture>, meta: FrameMeta) {
         self.stats.on_produced(&meta);
         let replaced = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .replace((buffer, meta))
+            .replace((picture.into(), meta))
             .is_some();
         if replaced {
             self.stats.on_dropped();
@@ -55,8 +64,9 @@ impl FrameSlot {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take();
-                if let Some((buffer, meta)) = taken {
-                    w.set_video_frame(Image::from_rgba8(buffer));
+                if let Some((picture, meta)) = taken {
+                    let gpu = gpu_video::show(&w, Place::Test, picture);
+                    slot.gpu.store(gpu, Ordering::Release);
                     slot.stats.on_shown(meta);
                 }
             });
@@ -67,7 +77,7 @@ impl FrameSlot {
 /// 어떤 영상을 보여줄지.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Source {
-    /// 시험 영상을 만들어 RGBA로 바꾼 뒤 바로 화면에 (UI 표시 성능만)
+    /// 시험 영상을 만들어 바로 화면에 (UI 표시 성능만)
     Synthetic,
     /// 시험 영상을 이 컴퓨터 안에서 압축해 보내고 받아 풀어서 화면에 (3단계 받는 쪽과 같은 길)
     Loopback,
@@ -155,27 +165,26 @@ pub fn start(
     }
 }
 
-/// 정해진 fps로 시험 영상을 만들어 RGBA로 바꾸고 화면에 넣는다.
+/// 정해진 fps로 시험 영상을 만들어 화면에 넣는다.
 fn run_synthetic(config: VideoConfig, slot: Arc<FrameSlot>, stop: Arc<AtomicBool>) {
     let mut pattern = TestPattern::new(config.width, config.height);
-    let mut i420 = I420Buffer::new(config.width, config.height);
     let interval = Duration::from_secs_f64(1.0 / config.fps.max(1) as f64);
     let mut next = Instant::now();
     let mut id = 0u64;
     while !stop.load(Ordering::Acquire) {
         let captured_at = Instant::now();
-        pattern.fill(&mut i420);
-        let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(config.width, config.height);
-        video::write_rgba(&i420, buffer.make_mut_bytes());
+        let frame = pattern.next_frame();
+        let made_at = Instant::now();
+        let picture = Picture::new(Box::new(frame), slot.uses_gpu());
         let meta = FrameMeta {
             id,
             captured_at,
-            convert: captured_at.elapsed(),
+            convert: made_at.elapsed(),
             width: config.width,
             height: config.height,
         };
         id += 1;
-        slot.submit(buffer, meta);
+        slot.submit(picture, meta);
 
         next += interval;
         let now = Instant::now();
@@ -188,7 +197,7 @@ fn run_synthetic(config: VideoConfig, slot: Arc<FrameSlot>, stop: Arc<AtomicBool
     }
 }
 
-/// 되돌려 받기: 압축해서 보내고, 받아서 푼 프레임을 RGBA로 바꿔 화면에 넣는다.
+/// 되돌려 받기: 압축해서 보내고, 받아서 푼 프레임을 화면에 넣는다.
 async fn run_loopback(config: VideoConfig, slot: Arc<FrameSlot>) -> anyhow::Result<()> {
     let mut lb = loopback::start(loopback::LoopbackConfig {
         width: config.width,
@@ -201,15 +210,16 @@ async fn run_loopback(config: VideoConfig, slot: Arc<FrameSlot>) -> anyhow::Resu
     while let Some(frame) = lb.next_frame().await {
         let decoded_at = Instant::now();
         let (w, h) = (frame.buffer.width(), frame.buffer.height());
-        let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-        video::write_rgba(frame.buffer.as_ref(), buffer.make_mut_bytes());
+        let picture = Picture::new(frame.buffer, slot.uses_gpu());
         let convert = decoded_at.elapsed();
         // 화면에 찍힌 번호로 보낸 시각을 찾는다. 못 찾으면 받은 시각으로 둔다.
-        let captured_at = TestPattern::read_counter(buffer.as_bytes(), w, h)
-            .and_then(|c| lb.sent_at(c))
-            .unwrap_or(decoded_at);
+        let counter = match &picture {
+            Picture::Rgba(rgba) => TestPattern::read_counter(rgba.as_bytes(), w, h),
+            Picture::Yuv(yuv) => TestPattern::read_counter_i420(yuv.i420()),
+        };
+        let captured_at = counter.and_then(|c| lb.sent_at(c)).unwrap_or(decoded_at);
         slot.submit(
-            buffer,
+            picture,
             FrameMeta {
                 id,
                 captured_at,
@@ -225,7 +235,7 @@ async fn run_loopback(config: VideoConfig, slot: Arc<FrameSlot>) -> anyhow::Resu
 
 #[cfg(test)]
 mod tests {
-    use slint::ComponentHandle;
+    use slint::{ComponentHandle, SharedPixelBuffer};
 
     use super::*;
     use crate::testing::{on_ui, pump, runtime, wait_until, window};

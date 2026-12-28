@@ -11,6 +11,7 @@
 //! jojal-app --bench                          1080p 30fps 표시를 15초 재고 결과를 출력한 뒤 종료
 //! jojal-app --bench --source loopback        압축 → 복호화까지 거친 영상으로 재기
 //! jojal-app --renderer software              GPU 대신 CPU로 그리기
+//! jojal-app --bench --frames cpu             영상 색을 CPU에서 바꿔 재기 (비교용)
 //! jojal-app --test-person                    시험용 사람으로 하나 더 열기
 //! ```
 
@@ -20,6 +21,7 @@
 mod call;
 mod desktop;
 mod friends;
+mod gpu_video;
 mod notify;
 mod settings;
 mod share;
@@ -65,6 +67,11 @@ struct Args {
     #[arg(long, value_enum, default_value_t = Renderer::Gpu)]
     renderer: Renderer,
 
+    /// 영상의 색을 바꾸는 곳: auto(그래픽 카드가 있으면 GPU, 기본), gpu(CPU로 흉내 내는 OpenGL도 씀, 시험용),
+    /// cpu(예전 방식, 비교와 문제 확인용)
+    #[arg(long, value_enum, default_value_t = Frames::Auto)]
+    frames: Frames,
+
     /// 1080p 영상 표시 성능을 재고 결과를 출력한 뒤 끝낸다
     #[arg(long)]
     bench: bool,
@@ -88,6 +95,13 @@ struct Args {
     /// 측정 결과를 JSON 파일로도 저장한다
     #[arg(long)]
     report: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Frames {
+    Auto,
+    Gpu,
+    Cpu,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -211,9 +225,17 @@ fn run(args: Args, home: &Home) -> Result<i32> {
     let gpu_ok = {
         let stats_for_hook = stats.clone();
         let stats = stats.clone();
+        let weak = window.as_weak();
+        let frames = args.frames;
         let hooked = window
             .window()
-            .set_rendering_notifier(move |state, _| {
+            .set_rendering_notifier(move |state, api| {
+                if let RenderingState::BeforeRendering = state {
+                    stats.on_render_started();
+                }
+                if frames != Frames::Cpu {
+                    gpu_video::on_render(&weak, &state, api, frames == Frames::Gpu);
+                }
                 if let RenderingState::AfterRendering = state {
                     stats.on_rendered();
                 }
@@ -567,7 +589,9 @@ fn run_bench(
     window.show().context("창을 띄우지 못했어요")?;
     window.invoke_set_video(true);
 
-    let result: Rc<RefCell<Option<stats::Summary>>> = Rc::new(RefCell::new(None));
+    /// 잰 숫자, GPU에서 색을 바꿨는지, 색 차이
+    type Measured = (stats::Summary, bool, Option<u8>);
+    let result: Rc<RefCell<Option<Measured>>> = Rc::default();
     let warmup_timer = slint::Timer::default();
     {
         let stats = stats.clone();
@@ -577,12 +601,23 @@ fn run_bench(
     {
         let stats = stats.clone();
         let result = result.clone();
+        let weak = window.as_weak();
+        let runner = runner.clone();
         let fps = args.fps;
         done_timer.start(
             slint::TimerMode::SingleShot,
             WARMUP + Duration::from_secs(args.seconds),
             move || {
-                *result.borrow_mut() = Some(stats.summary(fps));
+                let summary = stats.summary(fps);
+                // 다 잰 뒤에 영상을 멈추고, GPU가 바꾼 색이 CPU와 같은지 이 기기에서 본다.
+                runner.borrow_mut().take();
+                let gpu_frames = gpu_video::is_on();
+                let color_diff = weak.upgrade().filter(|_| gpu_frames).and_then(|w| {
+                    gpu_video::color_difference(&w)
+                        .inspect_err(|e| eprintln!("색을 비교하지 못했어요: {e}"))
+                        .ok()
+                });
+                *result.borrow_mut() = Some((summary, gpu_frames, color_diff));
                 let _ = slint::quit_event_loop();
             },
         );
@@ -591,7 +626,7 @@ fn run_bench(
     runner.borrow_mut().take();
     let _ = window.hide();
 
-    let Some(summary) = result.borrow_mut().take() else {
+    let Some((summary, gpu_frames, color_diff)) = result.borrow_mut().take() else {
         bail!("측정이 끝나기 전에 창이 닫혔어요");
     };
     let size = window.window().size();
@@ -599,6 +634,8 @@ fn run_bench(
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
         renderer,
+        frames: if gpu_frames { "gpu" } else { "cpu" },
+        color_diff,
         source: args.source.label(),
         window_px: (size.width, size.height),
         cpu_cores: std::thread::available_parallelism()
@@ -622,6 +659,10 @@ struct BenchReport {
     os: &'static str,
     arch: &'static str,
     renderer: &'static str,
+    /// 영상 색을 바꾼 곳 (gpu, cpu)
+    frames: &'static str,
+    /// GPU와 CPU가 바꾼 색이 가장 크게 다른 값 (0~255). GPU에서 바꿨을 때만 있다
+    color_diff: Option<u8>,
     source: &'static str,
     window_px: (u32, u32),
     cpu_cores: usize,
@@ -638,6 +679,10 @@ fn print_report(r: &BenchReport) {
         r.os, r.arch, r.cpu_cores, r.window_px.0, r.window_px.1
     );
     println!("그리기      {}", r.renderer);
+    match r.color_diff {
+        Some(diff) => println!("색 바꾸기   GPU (CPU로 바꾼 것과 가장 큰 차이 255 중 {diff})"),
+        None => println!("색 바꾸기   {}", r.frames.to_uppercase()),
+    }
     println!(
         "영상        {} {}x{}, 목표 {}fps, {:.1}초 측정",
         r.source, s.width, s.height, s.target_fps, s.seconds
@@ -665,6 +710,12 @@ fn print_report(r: &BenchReport) {
         "RGBA 변환   평균 {:.2}ms, p95 {:.2}ms",
         s.convert_ms.avg, s.convert_ms.p95
     );
+    if s.measured_at_render {
+        println!(
+            "화면 그리기  평균 {:.2}ms, p95 {:.2}ms (텍스처 올리기 포함)",
+            s.draw_ms.avg, s.draw_ms.p95
+        );
+    }
     println!(
         "CPU         평균 {:.0}%, 최대 {:.0}% (100% = 코어 하나)",
         s.cpu_percent.avg, s.cpu_percent.max
@@ -716,6 +767,7 @@ mod tests {
         Args::command().debug_assert();
         let a = Args::parse_from(["jojal-app"]);
         assert_eq!((a.renderer, a.source), (Renderer::Gpu, Source::Synthetic));
+        assert_eq!(a.frames, Frames::Auto);
         assert_eq!((a.size, a.fps, a.seconds), ((1920, 1080), 30, 15));
         let fails = |args: &[&str]| Args::try_parse_from([&["jojal-app"], args].concat()).is_err();
         assert!(fails(&["--bench", "--test-person"]));

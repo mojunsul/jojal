@@ -2,7 +2,8 @@
 //!
 //! - 공유 대상 목록은 백그라운드에서 읽는다. Mac은 목록을 읽을 때 화면 기록 권한을 물을 수 있어서
 //!   앱을 켤 때는 읽지 않고, 기본으로 macOS 고르기 화면을 쓴다. ↻ 버튼을 누르면 목록을 읽는다.
-//! - 상대 화면은 받은 프레임을 RGBA로 바꿔 한 칸짜리 자리에 넣고, UI는 가장 최근 것만 그린다.
+//! - 상대 화면은 받은 프레임을 한 칸짜리 자리에 넣고, UI는 가장 최근 것만 그린다. 색은 되도록
+//!   GPU에서 바꾼다 ([`crate::gpu_video`]).
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,13 +14,11 @@ use jojal_core::capture::{
     can_capture_screen_without_list, has_system_picker, list_sources, share_targets, CaptureConfig,
     CaptureTarget, ShareTargets, SourceKind, DEFAULT_FPS,
 };
-use jojal_core::video::write_rgba;
-use slint::{
-    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel, Weak,
-};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::call::UiCommand;
+use crate::gpu_video::{self, Picture, Place};
 use crate::AppWindow;
 
 thread_local! {
@@ -202,8 +201,10 @@ fn found_targets(
 ///
 /// 그룹 통화에서 여러 명이 공유하면 가장 나중에 공유를 시작한 사람의 화면을 보여 준다.
 pub struct RemoteSlot {
-    pending: Mutex<Option<SharedPixelBuffer<Rgba8Pixel>>>,
+    pending: Mutex<Option<Picture>>,
     scheduled: AtomicBool,
+    /// 다음 프레임을 색을 바꾸지 않고 넘겨도 되는지 (화면 스레드가 알려 준다)
+    gpu: AtomicBool,
     window: Weak<AppWindow>,
     /// 공유 중인 친구들 (시작한 순서, 마지막이 화면에 나오는 사람)
     sharers: Mutex<Vec<String>>,
@@ -214,6 +215,7 @@ impl RemoteSlot {
         Arc::new(Self {
             pending: Mutex::new(None),
             scheduled: AtomicBool::new(false),
+            gpu: AtomicBool::new(false),
             window,
             sharers: Mutex::new(Vec::new()),
         })
@@ -244,8 +246,8 @@ impl RemoteSlot {
             .clear();
     }
 
-    fn submit(self: &Arc<Self>, buffer: SharedPixelBuffer<Rgba8Pixel>) {
-        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(buffer);
+    fn submit(self: &Arc<Self>, picture: impl Into<Picture>) {
+        *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(picture.into());
         if !self.scheduled.swap(true, Ordering::AcqRel) {
             let slot = self.clone();
             let _ = self.window.upgrade_in_event_loop(move |w| {
@@ -255,34 +257,32 @@ impl RemoteSlot {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .take();
-                if let Some(buffer) = taken {
-                    w.set_remote_frame(Image::from_rgba8(buffer));
+                if let Some(picture) = taken {
+                    let gpu = gpu_video::show(&w, Place::Friend, picture);
+                    slot.gpu.store(gpu, Ordering::Release);
                 }
             });
         }
     }
 }
 
-/// 친구 화면 프레임을 받아 RGBA로 바꿔 화면에 넣는다. 그 친구가 지금 보여 줄 사람일 때만 넣는다.
+/// 친구 화면 프레임을 받아 화면에 넣는다. 그 친구가 지금 보여 줄 사람일 때만 넣는다.
 /// 연결이 끝나면 끝난다.
 pub async fn show_remote(name: String, mut video: RemoteVideo, slot: Arc<RemoteSlot>) {
     while let Some(frame) = video.next_frame().await {
         if slot.sharer().as_deref() != Some(name.as_str()) {
             continue;
         }
-        let (w, h) = (frame.buffer.width(), frame.buffer.height());
-        if w == 0 || h == 0 {
+        if frame.buffer.width() == 0 || frame.buffer.height() == 0 {
             continue;
         }
-        let mut buffer = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-        write_rgba(frame.buffer.as_ref(), buffer.make_mut_bytes());
-        slot.submit(buffer);
+        slot.submit(Picture::new(frame.buffer, slot.gpu.load(Ordering::Acquire)));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use slint::Model;
+    use slint::{Model, SharedPixelBuffer};
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
