@@ -12,7 +12,7 @@ while time.time() < end:
     rnd += 1; apps = []
     for i in range(k):
         home = work / f"h{rnd}-{i}"
-        apps.append([home, time.time(), subprocess.Popen([exe, "--home", home, *extra], creationflags=subprocess.DETACHED_PROCESS, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), None])
+        apps.append([home, time.time(), subprocess.Popen([exe, "--home", home, *extra], creationflags=subprocess.DETACHED_PROCESS | 0x04000000, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), None])
         if mode == "spread": time.sleep(1.5)
     stop = time.time() + (2.5 if mode.startswith("one") else 9)
     while time.time() < stop and any(a[3] is None for a in apps):

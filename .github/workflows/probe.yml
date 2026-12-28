@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [0, 1]
+        part: [0]
     runs-on: windows-latest
     timeout-minutes: 40
     env:
@@ -33,9 +33,6 @@ jobs:
           printf '127.0.0.1 jojal.mojunsul.com\n::1 jojal.mojunsul.com\n' >> /c/Windows/System32/drivers/etc/hosts
           ipconfig //flushdns
           python3 packaging/server-is-blocked.py jojal.mojunsul.com
-      - run: |
-          export SECS=50
-          for skip in none audio windows audio,windows none; do JOJAL_PROBE_SKIP=$skip python3 .github/start.py app.zip one | sed "s/^SUMMARY/SUMMARY skip=$skip/"; done
       - shell: pwsh
         run: |
           New-Item -ItemType Directory -Force D:\dumps | Out-Null
@@ -52,3 +49,13 @@ jobs:
             echo "=== $d"
             "$cdb" -z "$(cygpath -w $d)" -y "$(cygpath -w $PWD/z/Jojal)" -lines -c ".exr -1; .ecxr; kn 40; .echo THREADS; ~*k 14; q" 2>&1 | cut -c1-190 | grep -v "^ModLoad\|^\*\*\*" | head -260
           done
+  race:
+    name: Race
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p jojal-core --test startup_race -- --nocapture
