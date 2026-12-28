@@ -1,0 +1,56 @@
+// 색과 글자 크기. 확정한 디자인(이슈 #62)의 "색과 크기" 표를 그대로 옮긴 것이다.
+// 밝은 화면과 어두운 화면은 운영체제 설정을 따라 저절로 바뀐다.
+
+import { Palette } from "std-widgets.slint";
+
+export global Theme {
+    // 친구 화면을 볼 때는 운영체제 설정과 상관없이 어둡게 한다.
+    in-out property <bool> force-dark;
+    out property <bool> dark: root.force-dark || Palette.color-scheme == ColorScheme.dark;
+
+    // ── 바탕 ──
+    out property <color> win: dark ? #191D1B : #FFFFFF;
+    // 목록, 위아래 막대
+    out property <color> bar: dark ? #212826 : #EDF2EF;
+    // 떠 있는 작은 창
+    out property <color> pop: dark ? #2A3330 : #FBFCFB;
+    out property <color> edge: dark ? #0C0C0D : #B9BBBC;
+    // 큰 창을 띄울 때 뒤를 가리는 색
+    out property <color> shade: #0C141075;
+
+    // ── 글자와 선 ──
+    out property <color> ink: dark ? #EAEEEC : #1B211E;
+    out property <color> sub: dark ? #9DA8A3 : #5D6762;
+    out property <color> hair: dark ? #343D3A : #D7DFDA;
+    // 가리킨 줄, 켜진 단추
+    out property <color> hover: dark ? #33403B : #DAE4DE;
+    out property <color> on: dark ? #3A4742 : #DAE4DE;
+
+    // ── 단추와 입력 칸 ──
+    out property <color> ctl: dark ? #44504B : #FFFFFF;
+    out property <color> ctl-line: dark ? #44504B : #BFCAC4;
+    out property <color> field: dark ? #191D1B : #FFFFFF;
+    out property <color> field-line: dark ? #4A5550 : #C3CDC7;
+    // 통화, 수락
+    out property <color> go: #23794F;
+    // 끊기, 거절
+    out property <color> stop: #CC3B30;
+    out property <color> on-color: #FFFFFF;
+    // 바탕 위에 쓰는 초록 글자와 빨간 글자
+    out property <color> go-ink: dark ? #5DB58A : #23794F;
+    out property <color> stop-ink: dark ? #FF8379 : #C4342A;
+
+    // ── 표시 ──
+    out property <color> online: #34A56F;
+    out property <color> weak: #E3A33B;
+
+    // ── 전깃줄 ──
+    out property <color> sky: dark ? #2F4C42 : #7FAE9C;
+    out property <color> sky-ink: dark ? #EAF2EE : #14231C;
+    out property <color> wire: dark ? #A9BDB4 : #2C3B35;
+
+    // ── 글자 크기 ──
+    out property <length> body: 13px;
+    out property <length> button: 12px;
+    out property <length> small: 11px;
+}

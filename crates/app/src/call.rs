@@ -831,9 +831,11 @@ fn reset_peer(w: &AppWindow) {
 
 /// 친구 칸을 이름으로 찾아 고치거나 새로 넣는다.
 fn upsert_peer(w: &AppWindow, name: &str, state: &str, connected: bool) {
+    let bird = bird_of(w, name);
     with_peers(w, |model| {
         let item = |sharing, secure| PeerItem {
             name: name.into(),
+            bird,
             state_text: state.into(),
             connected,
             sharing,
@@ -850,6 +852,13 @@ fn upsert_peer(w: &AppWindow, name: &str, state: &str, connected: bool) {
         }
     });
     refresh_connected(w);
+}
+
+/// 친구 목록에 있는 그 친구의 새 번호.
+fn bird_of(w: &AppWindow, name: &str) -> i32 {
+    let friends = w.get_friends();
+    let found = friends.iter().find(|f| f.name == name);
+    found.map_or(1, |f| f.bird)
 }
 
 fn set_peer_sharing(w: &AppWindow, name: &str, sharing: bool) {

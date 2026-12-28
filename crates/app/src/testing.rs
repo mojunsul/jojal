@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jojal_core::lobby::{start_lobby, LobbyEvent, LobbyHandle, LobbyOptions, LobbyState};
 use jojal_core::profile::{Profile, Social};
 use jojal_core::{Handle, Identity, PublicKey};
@@ -112,8 +113,23 @@ pub fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
 /// 앱이 켜질 때와 같은 빈 창.
 pub fn window() -> AppWindow {
     let w = AppWindow::new().unwrap();
+    crate::birds::wire(&w);
     w.set_chat(ModelRc::new(VecModel::<ChatLine>::default()));
     w
+}
+
+/// 이 이름의 단추나 칸들 (안에 든 글자는 뺀다).
+pub fn find_all(w: &AppWindow, label: &str) -> Vec<ElementHandle> {
+    ElementHandle::find_by_accessible_label(w, label)
+        .filter(|e| e.accessible_role() != Some(AccessibleRole::Text))
+        .collect()
+}
+
+/// 이 이름의 단추나 칸. 하나만 있어야 한다.
+pub fn find(w: &AppWindow, label: &str) -> ElementHandle {
+    let mut found = find_all(w, label);
+    assert_eq!(found.len(), 1, "'{label}'이(가) {}개", found.len());
+    found.remove(0)
 }
 
 pub fn runtime() -> tokio::runtime::Runtime {

@@ -9,6 +9,7 @@ use jojal_core::PublicKey;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::birds;
 use crate::call::UiCommand;
 use crate::{AppWindow, FriendItem, NoticeItem, SentItem};
 
@@ -63,13 +64,15 @@ pub fn render(w: &AppWindow, state: &LobbyState, call: &CallView, incoming: &[In
         w.set_nickname_edit(state.me.nickname.as_str().into());
     }
 
-    // 켜져 있는 친구를 위로. 이름 순서는 그대로 둔다.
-    let mut friends: Vec<_> = state.friends.iter().collect();
-    friends.sort_by_key(|f| !f.online);
+    // 새 색은 친구로 추가한 순서로 정한다. 그다음 켜져 있는 친구를 위로 올린다.
+    let tags: Vec<String> = state.friends.iter().map(|f| f.tag.to_string()).collect();
+    let mut friends: Vec<_> = state.friends.iter().zip(birds::assign(&tags)).collect();
+    friends.sort_by_key(|(f, _)| !f.online);
     let friends: Vec<FriendItem> = friends
         .into_iter()
-        .map(|f| FriendItem {
+        .map(|(f, bird)| FriendItem {
             name: f.name.as_str().into(),
+            bird,
             // 이름에 이미 태그가 붙어 있으면 두 번 보여 주지 않는다.
             tag: if f.name.contains('#') {
                 SharedString::default()

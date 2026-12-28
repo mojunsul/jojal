@@ -1,0 +1,19 @@
+// 새 그림. 그림은 Rust(src/birds.rs)가 만들고, 한 번 만든 것은 다시 쓴다.
+
+import { Theme } from "theme.slint";
+
+export global Birds {
+    // 새 머리 (번호, 꺼져 있는지, 어두운 화면인지). 0번은 나.
+    pure callback head(int, bool, bool) -> image;
+    // 줄에 앉은 새 (번호)
+    pure callback perch(int) -> image;
+}
+
+export component Head inherits Image {
+    in property <int> bird;
+    // 앱이 꺼진 친구: 눈 감은 회색 새
+    in property <bool> off;
+    width: 26px;
+    height: self.width;
+    source: Birds.head(root.bird, root.off, Theme.dark);
+}

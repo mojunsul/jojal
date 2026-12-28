@@ -1,0 +1,371 @@
+// 앱에서 직접 그린 단추, 입력 칸, 고르기 칸. 운영체제가 달라도 모양이 같다.
+
+import { Theme } from "theme.slint";
+
+export enum BtnKind { plain, go, stop }
+
+export component Icon inherits Image {
+    in property <color> tint: Theme.ink;
+    width: 16px;
+    height: self.width;
+    colorize: root.tint;
+}
+
+// 키보드로 골랐을 때 두르는 테두리
+component FocusRing inherits Rectangle {
+    in property <length> radius: 6px;
+    Rectangle {
+        x: -2px;
+        y: -2px;
+        width: root.width + 4px;
+        height: root.height + 4px;
+        border-radius: root.radius + 2px;
+        border-width: 2px;
+        border-color: Theme.go-ink;
+    }
+}
+
+export component Btn inherits Rectangle {
+    in property <string> text;
+    in property <BtnKind> kind: BtnKind.plain;
+    in property <bool> enabled: true;
+    in property <length> font-size: Theme.button;
+    in property <int> font-weight: 500;
+    in property <length> pad: 10px;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    height: 24px;
+    min-width: label.preferred-width + root.pad * 2;
+    preferred-width: self.min-width;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 6px;
+    border-width: root.kind == BtnKind.plain ? 1px : 0px;
+    border-color: Theme.ctl-line;
+    background: root.kind == BtnKind.go ? Theme.go : root.kind == BtnKind.stop ? Theme.stop : Theme.ctl;
+    opacity: root.enabled ? 1 : 0.45;
+
+    Rectangle {
+        border-radius: root.border-radius;
+        background: root.kind == BtnKind.plain && !Theme.dark ? #000000 : #ffffff;
+        opacity: !root.enabled ? 0 : area.pressed ? 0.14 : area.has-hover ? 0.07 : 0;
+    }
+    label := Text {
+        text: root.text;
+        color: root.kind == BtnKind.plain ? Theme.ink : Theme.on-color;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if focus.has-focus: FocusRing { radius: root.border-radius; }
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        area := TouchArea {
+            enabled: root.enabled;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+// 그림만 있는 28px 단추. 화면을 읽어 주는 기능은 label을 읽는다.
+export component IconBtn inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <length> icon-size: 16px;
+    in property <color> tint: Theme.ink;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    in property <color> back: root.on ? Theme.on : transparent;
+    in property <color> hover-back: Theme.hover;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    background: area.has-hover && root.enabled && !root.on ? root.hover-back : root.back;
+    Icon {
+        source: root.icon;
+        tint: root.tint;
+        width: root.icon-size;
+    }
+    if focus.has-focus: FocusRing { }
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        area := TouchArea {
+            enabled: root.enabled;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+export component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder-text;
+    in property <string> label: root.placeholder-text;
+    in property <bool> enabled: true;
+    in property <bool> read-only;
+    callback accepted(string);
+
+    height: 26px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    min-width: 60px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.go-ink : Theme.field-line;
+    background: Theme.field;
+    opacity: root.enabled ? 1 : 0.6;
+    clip: true;
+    forward-focus: input;
+
+    if input.text == "" && input.preedit-text == "": Text {
+        x: 9px;
+        width: parent.width - 18px;
+        height: parent.height;
+        text: root.placeholder-text;
+        color: Theme.sub;
+        font-size: Theme.body;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    // 긴 글을 칠 때 커서가 늘 보이게 옆으로 민다.
+    view := Rectangle {
+        x: 9px;
+        width: parent.width - 18px;
+        clip: true;
+        input := TextInput {
+            property <length> cursor-x;
+            x: min(0px, max(parent.width - self.width, min(self.x-wanted, 0px)));
+            private property <length> x-wanted: parent.width - self.cursor-x - 2px;
+            width: max(parent.width, self.preferred-width + 2px);
+            height: parent.height;
+            color: Theme.ink;
+            font-size: Theme.body;
+            vertical-alignment: center;
+            single-line: true;
+            enabled: root.enabled;
+            read-only: root.read-only;
+            selection-background-color: Theme.go;
+            selection-foreground-color: Theme.on-color;
+            accessible-role: text-input;
+            accessible-label: root.label;
+            accessible-value <=> self.text;
+            cursor-position-changed(p) => { self.cursor-x = p.x; }
+            accepted => { root.accepted(self.text); }
+        }
+    }
+
+    // 모두 고른 뒤 클립보드에 담는다.
+    public function copy-all() {
+        input.select-all();
+        input.copy();
+        input.clear-selection();
+    }
+}
+
+export component Check inherits Rectangle {
+    in property <string> text;
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled();
+    function flip() {
+        root.checked = !root.checked;
+        root.toggled();
+    }
+
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.flip(); } }
+
+    min-height: 22px;
+    vertical-stretch: 0;
+    opacity: root.enabled ? 1 : 0.45;
+    HorizontalLayout {
+        spacing: 7px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Rectangle {
+                width: 15px;
+                height: 15px;
+                border-radius: 4px;
+                border-width: root.checked ? 0px : 1px;
+                border-color: Theme.sub;
+                background: root.checked ? Theme.go : Theme.field;
+                if root.checked: Icon {
+                    source: @image-url("icons/check.svg");
+                    tint: Theme.on-color;
+                    width: 13px;
+                }
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.ink;
+            font-size: Theme.body;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    if focus.has-focus: FocusRing { }
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " {
+                root.flip();
+                return accept;
+            }
+            reject
+        }
+        TouchArea {
+            enabled: root.enabled;
+            clicked => { root.flip(); }
+        }
+    }
+}
+
+// 하나를 고르는 칸. 누르면 목록이 뜨고, 키보드 위아래로도 바꾼다.
+export component Picker inherits Rectangle {
+    in property <[string]> model;
+    in-out property <int> current-index;
+    in property <bool> enabled: true;
+    in property <string> label;
+    callback selected();
+    function choose(i: int) {
+        if i >= 0 && i < root.model.length && i != root.current-index {
+            root.current-index = i;
+            root.selected();
+        }
+    }
+
+    accessible-role: combobox;
+    accessible-label: root.label;
+    accessible-value: root.model[root.current-index];
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { popup.show(); } }
+
+    height: 28px;
+    min-width: 80px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.ctl-line;
+    background: Theme.ctl;
+    opacity: root.enabled ? 1 : 0.45;
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 6px;
+        Text {
+            text: root.model[root.current-index];
+            color: Theme.ink;
+            font-size: Theme.body;
+            vertical-alignment: center;
+            overflow: elide;
+            horizontal-stretch: 1;
+        }
+        VerticalLayout {
+            alignment: center;
+            Icon {
+                source: @image-url("icons/chevron.svg");
+                tint: Theme.sub;
+                width: 12px;
+            }
+        }
+    }
+    if focus.has-focus: FocusRing { }
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.UpArrow { root.choose(root.current-index - 1); return accept; }
+            if e.text == Key.DownArrow { root.choose(root.current-index + 1); return accept; }
+            if e.text == " " || e.text == Key.Return { popup.show(); return accept; }
+            reject
+        }
+        TouchArea {
+            enabled: root.enabled;
+            clicked => { popup.show(); }
+        }
+    }
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 2px;
+        width: root.width;
+        height: min(root.model.length * 28px + 10px, 240px);
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: Theme.pop;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.edge;
+            Flickable {
+                x: 5px;
+                y: 5px;
+                width: parent.width - 10px;
+                height: parent.height - 10px;
+                content-height: root.model.length * 28px;
+                for item[i] in root.model: Rectangle {
+                    y: i * 28px;
+                    height: 28px;
+                    border-radius: 5px;
+                    background: pick.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: item;
+                    accessible-action-default => { pick.clicked(); }
+                    Text {
+                        x: 8px;
+                        width: parent.width - 16px;
+                        height: parent.height;
+                        text: item;
+                        color: i == root.current-index ? Theme.go-ink : Theme.ink;
+                        font-size: Theme.body;
+                        font-weight: i == root.current-index ? 600 : 400;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    pick := TouchArea {
+                        clicked => {
+                            root.choose(i);
+                            popup.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

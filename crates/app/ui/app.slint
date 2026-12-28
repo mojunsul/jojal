@@ -4,7 +4,12 @@
 // Rust 쪽(src/)과 jojal-core가 하고, 여기서는 속성(property)을 받아 그리고
 // 버튼이 눌리면 콜백(callback)으로 알리기만 한다.
 
-import { Button, LineEdit, ComboBox, CheckBox, ListView, AboutSlint, VerticalBox } from "std-widgets.slint";
+import { ListView, AboutSlint, VerticalBox } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Birds, Head } from "birds.slint";
+import { Btn, BtnKind, Field, Check, Picker } from "widgets.slint";
+
+export { Theme, Birds }
 
 export struct ChatLine {
     who: string,
@@ -15,6 +20,8 @@ export struct ChatLine {
 // 통화 중인 친구 한 명 (그룹 통화 칸)
 export struct PeerItem {
     name: string,
+    // 새 번호 (색을 정한다)
+    bird: int,
     state-text: string,
     connected: bool,
     sharing: bool,
@@ -24,6 +31,8 @@ export struct PeerItem {
 
 export struct FriendItem {
     name: string,
+    // 새 번호 (색을 정한다)
+    bird: int,
     // "#7K3M9-QXT4B"
     tag: string,
     // 옆에 보일 단추: "call"(통화) "invite"(지금 통화로 초대) "ringing"(부르는 중)
@@ -46,22 +55,9 @@ export struct NoticeItem {
     detail: string,
 }
 
-global Palette {
-    out property <color> bg: #1b1c21;
-    out property <color> panel: #24262d;
-    out property <color> panel-2: #2c2f37;
-    out property <color> line: #363944;
-    out property <color> text: #e8e9ee;
-    out property <color> muted-text: #9a9daa;
-    out property <color> accent: #5b8cff;
-    out property <color> good: #3ecf8e;
-    out property <color> warn: #f5a524;
-    out property <color> danger: #f0506e;
-}
-
 component SectionTitle inherits Text {
-    color: Palette.muted-text;
-    font-size: 12px;
+    color: Theme.sub;
+    font-size: Theme.small;
     font-weight: 600;
 }
 
@@ -71,7 +67,7 @@ component CloseMark inherits TouchArea {
     mouse-cursor: pointer;
     Text {
         text: "×";
-        color: parent.has-hover ? Palette.danger : Palette.muted-text;
+        color: parent.has-hover ? Theme.stop-ink : Theme.sub;
         font-size: 18px;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -79,13 +75,14 @@ component CloseMark inherits TouchArea {
 }
 
 component Card inherits Rectangle {
-    background: Palette.panel-2;
+    background: Theme.win;
     border-radius: 8px;
 }
 
 // 통화 상대 한 명을 보여주는 칸 (영상이 없을 때).
 component PeerTile inherits Rectangle {
     in property <string> name;
+    in property <int> bird;
     in property <string> state-text;
     in property <bool> connected;
     in property <bool> sharing;
@@ -94,7 +91,7 @@ component PeerTile inherits Rectangle {
     in property <bool> can-kick;
     callback kick();
     callback block();
-    background: Palette.panel;
+    background: Theme.bar;
     border-radius: 12px;
 
     VerticalLayout {
@@ -102,45 +99,39 @@ component PeerTile inherits Rectangle {
         spacing: 12px;
         HorizontalLayout {
             alignment: center;
-            Rectangle {
+            Head {
+                bird: root.bird;
+                off: !root.connected;
                 width: 96px;
-                height: 96px;
-                border-radius: 48px;
-                background: root.connected ? Palette.accent : Palette.line;
-                border-width: root.connected ? 3px : 0px;
-                border-color: Palette.good;
-                Text {
-                    text: root.name == "" ? "?" : root.name;
-                    color: white;
-                    font-size: root.name == "" ? 36px : 22px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    overflow: elide;
-                    width: parent.width - 12px;
-                }
             }
         }
         Text {
-            text: root.sharing ? root.state-text + " · 화면 공유 중" : root.state-text;
-            color: root.connected ? Palette.good : Palette.muted-text;
+            text: root.name;
+            color: Theme.ink;
             horizontal-alignment: center;
-            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+        }
+        Text {
+            text: root.sharing ? root.state-text + " · 화면 공유 중" : root.state-text;
+            color: root.connected ? Theme.go-ink : Theme.sub;
+            horizontal-alignment: center;
+            font-size: Theme.body;
         }
         if root.secure: Text {
             text: "종단 간 암호화됨";
-            color: Palette.muted-text;
+            color: Theme.sub;
             horizontal-alignment: center;
-            font-size: 12px;
+            font-size: Theme.small;
         }
         HorizontalLayout {
             alignment: center;
             spacing: 8px;
-            if root.can-kick: Button {
+            if root.can-kick: Btn {
                 text: "내보내기";
                 clicked => { root.kick(); }
             }
-            Button {
+            Btn {
                 text: "차단";
                 clicked => { root.block(); }
             }
@@ -151,33 +142,23 @@ component PeerTile inherits Rectangle {
 // 친구가 아무도 없을 때 무대에 띄우는 안내
 component EmptyStage inherits Rectangle {
     in property <string> text;
-    background: Palette.panel;
+    background: Theme.bar;
     border-radius: 12px;
     VerticalLayout {
         alignment: center;
         spacing: 12px;
         HorizontalLayout {
             alignment: center;
-            Rectangle {
+            Head {
+                bird: 0;
                 width: 96px;
-                height: 96px;
-                border-radius: 48px;
-                background: Palette.line;
-                Text {
-                    text: "?";
-                    color: white;
-                    font-size: 36px;
-                    font-weight: 700;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
             }
         }
         Text {
             text: root.text;
-            color: Palette.muted-text;
+            color: Theme.sub;
             horizontal-alignment: center;
-            font-size: 14px;
+            font-size: Theme.body;
         }
     }
 }
@@ -189,12 +170,12 @@ component NoticeCard inherits Rectangle {
     callback no();
     callback block();
     height: 64px;
-    background: root.item.kind == "call" ? #20452f : Palette.panel-2;
+    background: root.item.kind == "call" ? Theme.on : Theme.pop;
     border-radius: 12px;
     border-width: 1px;
-    border-color: root.item.kind == "call" ? Palette.good : Palette.line;
+    border-color: root.item.kind == "call" ? Theme.go-ink : Theme.hair;
     drop-shadow-blur: 12px;
-    drop-shadow-color: #00000080;
+    drop-shadow-color: #00000040;
     HorizontalLayout {
         padding: 12px;
         padding-left: 16px;
@@ -205,27 +186,27 @@ component NoticeCard inherits Rectangle {
             horizontal-stretch: 1;
             Text {
                 text: root.item.title;
-                color: Palette.text;
+                color: Theme.ink;
                 font-weight: 700;
                 overflow: elide;
             }
             if root.item.detail != "": Text {
                 text: root.item.detail;
-                color: Palette.muted-text;
-                font-size: 12px;
+                color: Theme.sub;
+                font-size: Theme.small;
                 overflow: elide;
             }
         }
-        Button {
+        Btn {
             text: root.item.kind == "call" ? "받기" : root.item.kind == "request" ? "수락" : "친구 추가";
-            primary: true;
+            kind: BtnKind.go;
             clicked => { root.yes(); }
         }
-        Button {
+        Btn {
             text: root.item.kind == "introduction" ? "무시" : "거절";
             clicked => { root.no(); }
         }
-        if root.item.kind == "request": Button {
+        if root.item.kind == "request": Btn {
             text: "차단";
             clicked => { root.block(); }
         }
@@ -239,8 +220,8 @@ export component AppWindow inherits Window {
     preferred-height: 780px;
     min-width: 1100px;
     min-height: 620px;
-    background: Palette.bg;
-    default-font-size: 14px;
+    background: Theme.win;
+    default-font-size: Theme.body;
 
     // ── 내 정보와 친구 ──
     // "동균#7K3M9-QXT4B"
@@ -350,32 +331,32 @@ export component AppWindow inherits Window {
         height: 500px;
         close-policy: close-on-click-outside;
         Rectangle {
-            background: Palette.panel;
+            background: Theme.bar;
             border-radius: 12px;
             border-width: 1px;
-            border-color: Palette.line;
+            border-color: Theme.hair;
             VerticalBox {
                 Text {
                     text: "Jojal (조잘) 프로토타입";
                     font-size: 16px;
                     font-weight: 700;
-                    color: Palette.text;
+                    color: Theme.ink;
                 }
                 Text {
                     text: "판: " + root.build-label;
-                    color: Palette.muted-text;
+                    color: Theme.sub;
                 }
                 Text {
                     text: "화면 그리기: " + root.renderer-name;
-                    color: Palette.muted-text;
+                    color: Theme.sub;
                 }
                 HorizontalLayout {
                     spacing: 8px;
-                    Button {
+                    Btn {
                         text: "로그 폴더 열기";
                         clicked => { root.open-logs(); }
                     }
-                    Button {
+                    Btn {
                         text: "시험용으로 하나 더 열기";
                         clicked => {
                             about-popup.close();
@@ -385,27 +366,27 @@ export component AppWindow inherits Window {
                 }
                 Text {
                     text: "시험용은 이 컴퓨터에서 다른 사람으로 하나 더 열려요. 통화와 측정 숫자는 로그에도 남아요.";
-                    color: Palette.muted-text;
-                    font-size: 12px;
+                    color: Theme.sub;
+                    font-size: Theme.small;
                     wrap: word-wrap;
                 }
                 Text {
                     text: "1080p 영상 표시 시험";
-                    color: Palette.muted-text;
+                    color: Theme.sub;
                 }
                 HorizontalLayout {
                     spacing: 8px;
-                    ComboBox {
+                    Picker {
                         model: root.video-sources;
                         current-index <=> root.video-source-index;
                         enabled: !root.video-on;
                     }
-                    Button {
+                    Btn {
                         text: root.video-on ? "끄기" : "켜기";
                         clicked => { root.set-video(!root.video-on); }
                     }
                 }
-                CheckBox {
+                Check {
                     text: "화면 공유 숫자 보기";
                     checked <=> root.show-share-stats;
                 }
@@ -418,7 +399,7 @@ export component AppWindow inherits Window {
         // ── 왼쪽: 내 키, 친구, 연결 설정 ──
         Rectangle {
             width: 260px;
-            background: Palette.panel;
+            background: Theme.bar;
             VerticalLayout {
                 padding: 16px;
                 spacing: 10px;
@@ -427,35 +408,34 @@ export component AppWindow inherits Window {
                     text: root.person-label == "" ? "조잘" : "조잘 · " + root.person-label;
                     font-size: 22px;
                     font-weight: 800;
-                    color: Palette.text;
+                    color: Theme.ink;
                 }
 
                 SectionTitle { text: root.nickname-chosen ? "내 닉네임" : "닉네임을 정해 주세요"; }
                 HorizontalLayout {
                     spacing: 6px;
-                    LineEdit {
+                    Field {
                         placeholder-text: "닉네임";
                         text <=> root.nickname-edit;
                         accepted(t) => { root.set-nickname(t); }
                     }
-                    Button {
+                    Btn {
                         text: "정하기";
-                        primary: !root.nickname-chosen;
+                        kind: !root.nickname-chosen ? BtnKind.go : BtnKind.plain;
                         enabled: root.nickname-edit != "" && (!root.nickname-chosen || root.nickname-edit != root.my-nickname);
                         clicked => { root.set-nickname(root.nickname-edit); }
                     }
                 }
                 if root.nickname-chosen: HorizontalLayout {
                     spacing: 6px;
-                    handle-edit := LineEdit {
+                    handle-edit := Field {
                         text: root.my-handle;
                         read-only: true;
                     }
-                    Button {
+                    Btn {
                         text: "복사";
                         clicked => {
-                            handle-edit.select-all();
-                            handle-edit.copy();
+                            handle-edit.copy-all();
                         }
                     }
                 }
@@ -463,14 +443,14 @@ export component AppWindow inherits Window {
                 SectionTitle { text: "친구 추가"; }
                 HorizontalLayout {
                     spacing: 6px;
-                    friend-handle := LineEdit {
+                    friend-handle := Field {
                         placeholder-text: "친구의 닉네임#태그";
                         accepted(t) => {
                             root.add-friend(t);
                             if root.friend-error == "" { self.text = ""; }
                         }
                     }
-                    Button {
+                    Btn {
                         text: "추가";
                         enabled: friend-handle.text != "";
                         clicked => {
@@ -481,8 +461,8 @@ export component AppWindow inherits Window {
                 }
                 if root.friend-error != "": Text {
                     text: root.friend-error;
-                    color: Palette.danger;
-                    font-size: 12px;
+                    color: Theme.stop-ink;
+                    font-size: Theme.small;
                     wrap: word-wrap;
                 }
                 for item in root.sent: HorizontalLayout {
@@ -491,13 +471,13 @@ export component AppWindow inherits Window {
                         horizontal-stretch: 1;
                         Text {
                             text: item.handle;
-                            color: Palette.text;
-                            font-size: 12px;
+                            color: Theme.ink;
+                            font-size: Theme.small;
                             overflow: elide;
                         }
                         Text {
                             text: item.text;
-                            color: Palette.muted-text;
+                            color: Theme.sub;
                             font-size: 11px;
                             overflow: elide;
                         }
@@ -511,7 +491,7 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
                     if root.friends.length == 0: Text {
                         text: "아직 친구가 없어요";
-                        color: Palette.muted-text;
+                        color: Theme.sub;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
@@ -524,30 +504,40 @@ export component AppWindow inherits Window {
                                 padding-left: 10px;
                                 padding-right: 4px;
                                 spacing: 6px;
-                                Rectangle {
-                                    y: (parent.height - self.height) / 2;
-                                    width: 8px;
-                                    height: 8px;
-                                    border-radius: 4px;
-                                    background: f.action == "offline" ? Palette.line : Palette.good;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Head {
+                                        bird: f.bird;
+                                        off: f.action == "offline";
+                                        if f.action != "offline": Rectangle {
+                                            x: parent.width - 10px;
+                                            y: parent.height - 10px;
+                                            width: 12px;
+                                            height: 12px;
+                                            border-radius: 6px;
+                                            border-width: 2px;
+                                            border-color: Theme.win;
+                                            background: Theme.online;
+                                        }
+                                    }
                                 }
                                 VerticalLayout {
                                     alignment: center;
                                     horizontal-stretch: 1;
                                     Text {
                                         text: f.name;
-                                        color: f.action == "offline" ? Palette.muted-text : Palette.text;
+                                        color: f.action == "offline" ? Theme.sub : Theme.ink;
                                         overflow: elide;
                                     }
                                     if f.tag != "": Text {
                                         text: f.tag;
-                                        color: Palette.muted-text;
+                                        color: Theme.sub;
                                         font-size: 11px;
                                     }
                                 }
                                 if !asking && (f.action == "call" || f.action == "invite"): VerticalLayout {
                                     alignment: center;
-                                    Button {
+                                    Btn {
                                         text: f.action == "call" ? "통화" : "초대";
                                         enabled: root.call-phase != "starting";
                                         clicked => { root.call-friend(f.name); }
@@ -555,13 +545,13 @@ export component AppWindow inherits Window {
                                 }
                                 if !asking && f.action != "call" && f.action != "invite": Text {
                                     text: f.action == "ringing" ? "부르는 중" : f.action == "in-call" ? "통화 중" : "꺼짐";
-                                    color: f.action == "offline" ? Palette.muted-text : Palette.good;
-                                    font-size: 12px;
+                                    color: f.action == "offline" ? Theme.sub : Theme.go-ink;
+                                    font-size: Theme.small;
                                     vertical-alignment: center;
                                 }
                                 if asking: VerticalLayout {
                                     alignment: center;
-                                    Button {
+                                    Btn {
                                         text: "친구 삭제";
                                         clicked => {
                                             asking = false;
@@ -576,28 +566,30 @@ export component AppWindow inherits Window {
                 }
 
                 SectionTitle { text: "소리"; }
-                ComboBox {
+                Picker {
+                    label: "마이크";
                     model: root.microphones;
                     current-index <=> root.mic-index;
                     enabled: root.call-phase == "idle" && !root.tone-mode;
                 }
-                ComboBox {
+                Picker {
+                    label: "스피커";
                     model: root.speakers;
                     current-index <=> root.speaker-index;
                     enabled: root.call-phase == "idle";
                 }
-                CheckBox {
+                Check {
                     text: "마이크 대신 시험음 보내기";
                     checked <=> root.tone-mode;
                     enabled: root.call-phase == "idle";
                 }
                 Text {
                     text: root.server-status;
-                    color: Palette.muted-text;
+                    color: Theme.sub;
                     font-size: 11px;
                     wrap: word-wrap;
                 }
-                Button {
+                Btn {
                     text: "설정";
                     clicked => { root.show-settings = true; }
                 }
@@ -613,7 +605,7 @@ export component AppWindow inherits Window {
             // 상태 줄
             Rectangle {
                 height: 40px;
-                background: Palette.panel;
+                background: Theme.bar;
                 border-radius: 8px;
                 HorizontalLayout {
                     padding-left: 14px;
@@ -624,12 +616,12 @@ export component AppWindow inherits Window {
                         width: 10px;
                         height: 10px;
                         border-radius: 5px;
-                        background: root.peer-connected ? Palette.good
-                            : root.call-phase == "idle" ? Palette.line : Palette.warn;
+                        background: root.peer-connected ? Theme.go-ink
+                            : root.call-phase == "idle" ? Theme.hair : Theme.weak;
                     }
                     Text {
                         text: root.status-text;
-                        color: Palette.text;
+                        color: Theme.ink;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -639,7 +631,7 @@ export component AppWindow inherits Window {
             // 무대: 영상 시험 중이면 영상, 아니면 상대 칸
             stage := Rectangle {
                 vertical-stretch: 1;
-                background: #000000;
+                background: root.video-on || root.remote-sharing ? #0E0F0F : Theme.win;
                 border-radius: 12px;
                 clip: true;
 
@@ -661,6 +653,7 @@ export component AppWindow inherits Window {
                         width: parent.tile-w;
                         height: parent.tile-h;
                         name: p.name;
+                        bird: p.bird;
                         state-text: p.state-text;
                         connected: p.connected;
                         sharing: p.sharing;
@@ -709,7 +702,7 @@ export component AppWindow inherits Window {
                         x: 10px;
                         y: 8px;
                         text: root.share-stats;
-                        color: #e8ffe8;
+                        color: white;
                         font-size: 12px;
                         font-family: "monospace";
                     }
@@ -720,7 +713,7 @@ export component AppWindow inherits Window {
                     y: 12px;
                     width: sharing-row.preferred-width + 28px;
                     height: 40px;
-                    background: Palette.danger;
+                    background: Theme.stop;
                     border-radius: 20px;
                     sharing-row := HorizontalLayout {
                         x: 14px;
@@ -771,7 +764,7 @@ export component AppWindow inherits Window {
                         x: 10px;
                         y: 8px;
                         text: root.share-stats;
-                        color: #e8ffe8;
+                        color: white;
                         font-size: 12px;
                         font-family: "monospace";
                     }
@@ -787,7 +780,7 @@ export component AppWindow inherits Window {
                         x: 10px;
                         y: 8px;
                         text: root.video-stats;
-                        color: #e8ffe8;
+                        color: white;
                         font-size: 12px;
                         font-family: "monospace";
                     }
@@ -796,16 +789,21 @@ export component AppWindow inherits Window {
 
             // 아래 조작 줄
             HorizontalLayout {
-                height: 44px;
+                height: 36px;
                 spacing: 10px;
-                Button {
+                Btn {
                     text: "끊기";
+                    kind: BtnKind.stop;
+                    font-size: Theme.body;
+                    font-weight: 600;
+                    height: 36px;
                     enabled: root.call-phase == "in-call";
                     min-width: 110px;
                     clicked => { root.hang-up(); }
                 }
-                Button {
-                    text: root.muted ? "음소거 풀기" : "음소거";
+                Btn {
+                    text: root.muted ? "음소거 해제" : "음소거";
+                    height: 36px;
                     min-width: 100px;
                     clicked => {
                         root.muted = !root.muted;
@@ -813,15 +811,17 @@ export component AppWindow inherits Window {
                     }
                 }
                 Rectangle { horizontal-stretch: 1; }
-                Button {
+                Btn {
                     text: root.sharing ? "공유 멈추기" : "화면 공유";
-                    primary: !root.sharing;
+                    height: 36px;
+                    kind: !root.sharing ? BtnKind.go : BtnKind.plain;
                     enabled: root.call-phase == "in-call" && !root.share-starting;
                     min-width: 100px;
                     clicked => { root.toggle-share(); }
                 }
-                Button {
+                Btn {
                     text: "정보";
+                    height: 36px;
                     clicked => { about-popup.show(); }
                 }
             }
@@ -830,7 +830,7 @@ export component AppWindow inherits Window {
         // ── 오른쪽: 채팅 ──
         Rectangle {
             width: 270px;
-            background: Palette.panel;
+            background: Theme.bar;
             VerticalLayout {
                 padding: 16px;
                 spacing: 10px;
@@ -846,13 +846,13 @@ export component AppWindow inherits Window {
                                 padding-right: 10px;
                                 Text {
                                     text: line.who;
-                                    color: line.mine ? Palette.accent : Palette.good;
+                                    color: line.mine ? Theme.go : Theme.go-ink;
                                     font-size: 11px;
                                     font-weight: 600;
                                 }
                                 Text {
                                     text: line.text;
-                                    color: Palette.text;
+                                    color: Theme.ink;
                                     wrap: word-wrap;
                                 }
                             }
@@ -861,7 +861,7 @@ export component AppWindow inherits Window {
                 }
                 HorizontalLayout {
                     spacing: 6px;
-                    chat-input := LineEdit {
+                    chat-input := Field {
                         placeholder-text: root.chat-ready ? "메시지 입력" : "연결되면 채팅할 수 있어요";
                         enabled: root.chat-ready;
                         accepted(text) => {
@@ -871,7 +871,7 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    Button {
+                    Btn {
                         text: "보내기";
                         enabled: root.chat-ready && chat-input.text != "";
                         clicked => {
@@ -910,16 +910,16 @@ export component AppWindow inherits Window {
     // ── 설정 ──
     // 공유할 대상 고르기 (화면 공유 버튼을 누르면 뜬다)
     if root.share-picker-open: Rectangle {
-        background: #000000a0;
+        background: Theme.shade;
         // 뒤에 있는 단추가 눌리지 않게 막고, 바깥을 누르면 닫는다.
         TouchArea { clicked => { root.cancel-share-picker(); } }
         Rectangle {
             width: min(560px, root.width - 40px);
             height: min(picker-body.preferred-height, root.height - 40px);
-            background: Palette.panel;
+            background: Theme.bar;
             border-radius: 12px;
             border-width: 1px;
-            border-color: Palette.line;
+            border-color: Theme.hair;
             TouchArea { }
             picker-body := VerticalLayout {
                 padding: 20px;
@@ -930,11 +930,11 @@ export component AppWindow inherits Window {
                         text: "무엇을 공유할까요?";
                         font-size: 18px;
                         font-weight: 700;
-                        color: Palette.text;
+                        color: Theme.ink;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
-                    Button {
+                    Btn {
                         text: "↻ 다시 읽기";
                         clicked => { root.refresh-share-sources(); }
                     }
@@ -943,7 +943,7 @@ export component AppWindow inherits Window {
                     height: min(360px, max(120px, root.share-sources.length * 44px));
                     for source[i] in root.share-sources: Rectangle {
                         height: 44px;
-                        background: i == root.share-source-index ? #2f4170 : (pick-area.has-hover ? Palette.panel-2 : transparent);
+                        background: i == root.share-source-index ? Theme.on : (pick-area.has-hover ? Theme.hover : transparent);
                         border-radius: 8px;
                         pick-area := TouchArea {
                             clicked => { root.pick-share-source(i); }
@@ -957,7 +957,7 @@ export component AppWindow inherits Window {
                             padding-right: 14px;
                             Text {
                                 text: source;
-                                color: Palette.text;
+                                color: Theme.ink;
                                 vertical-alignment: center;
                                 overflow: elide;
                             }
@@ -968,26 +968,27 @@ export component AppWindow inherits Window {
                     spacing: 8px;
                     Text {
                         text: "1초에";
-                        color: Palette.muted-text;
+                        color: Theme.sub;
                         vertical-alignment: center;
                     }
-                    ComboBox {
+                    Picker {
                         model: root.share-fps-options;
                         current-index <=> root.share-fps-index;
                         width: 96px;
+                        horizontal-stretch: 0;
                     }
-                    CheckBox {
+                    Check {
                         text: "컴퓨터 소리도 보내기";
                         checked <=> root.share-audio;
                     }
                     Rectangle { horizontal-stretch: 1; }
-                    Button {
+                    Btn {
                         text: "취소";
                         clicked => { root.cancel-share-picker(); }
                     }
-                    Button {
+                    Btn {
                         text: "공유 시작";
-                        primary: true;
+                        kind: BtnKind.go;
                         clicked => { root.start-share(); }
                     }
                 }
@@ -996,16 +997,16 @@ export component AppWindow inherits Window {
     }
 
     if root.show-settings: Rectangle {
-        background: #000000a0;
+        background: Theme.shade;
         // 뒤에 있는 단추가 눌리지 않게 막고, 바깥을 누르면 닫는다.
         TouchArea { clicked => { root.show-settings = false; } }
         Rectangle {
             width: 460px;
             height: settings-body.preferred-height;
-            background: Palette.panel;
+            background: Theme.bar;
             border-radius: 12px;
             border-width: 1px;
-            border-color: Palette.line;
+            border-color: Theme.hair;
             TouchArea { }
             settings-body := VerticalLayout {
                 padding: 20px;
@@ -1014,37 +1015,37 @@ export component AppWindow inherits Window {
                     text: "설정";
                     font-size: 18px;
                     font-weight: 700;
-                    color: Palette.text;
+                    color: Theme.ink;
                 }
                 SectionTitle { text: "서버"; }
                 Text {
                     text: root.server-status;
-                    color: Palette.muted-text;
-                    font-size: 12px;
+                    color: Theme.sub;
+                    font-size: Theme.small;
                     wrap: word-wrap;
                 }
                 SectionTitle { text: "차단한 사람"; }
                 if root.blocked.length == 0: Text {
                     text: "차단한 사람이 없어요";
-                    color: Palette.muted-text;
-                    font-size: 12px;
+                    color: Theme.sub;
+                    font-size: Theme.small;
                 }
                 for name in root.blocked: HorizontalLayout {
                     Text {
                         text: name;
-                        color: Palette.text;
+                        color: Theme.ink;
                         vertical-alignment: center;
                         overflow: elide;
                         horizontal-stretch: 1;
                     }
-                    Button {
+                    Btn {
                         text: "풀기";
                         clicked => { root.unblock(name); }
                     }
                 }
                 HorizontalLayout {
                     alignment: end;
-                    Button {
+                    Btn {
                         text: "닫기";
                         clicked => { root.show-settings = false; }
                     }

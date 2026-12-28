@@ -45,6 +45,8 @@ tauri-winrt-notification = "0.9"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [dev-dependencies]
+# 단추를 이름으로 찾아 누르고 크기와 자리를 본다. slint가 이미 쓰는 것과 같은 판이다.
+i-slint-backend-testing = "1.19"
 # 통화 시험에서 서버를 이 프로세스 안에 띄운다.
 jojal-signaling = { path = "../signaling" }
 tokio = { version = "1", features = ["net"] }
