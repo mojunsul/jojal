@@ -17,7 +17,15 @@ fn person(name: &str, bird: i32) -> PeerItem {
     }
 }
 
-const NAMES: [&str; 7] = ["가온", "나래", "다솜", "라온", "마루", "바다", "사랑"];
+const NAMES: [&str; 7] = [
+    "가온",
+    "나래",
+    "다솜",
+    "라온",
+    "마루",
+    "바다",
+    "사랑이네큰집",
+];
 
 /// 이만큼 통화하는 창.
 fn call_with(people: usize) -> AppWindow {
@@ -106,7 +114,7 @@ fn a_name_makes_room_for_its_menu() {
         w.window()
             .dispatch_event(WindowEvent::PointerMoved { position: at });
         pump();
-        let menu = find(&w, "사랑 메뉴");
+        let menu = find(&w, "사랑이네큰집 메뉴");
         let (x, _, menu_width, _) = area(&menu);
         let now = name();
         assert!(menu.computed_opacity() > 0.9);
@@ -188,12 +196,13 @@ fn chat_groups_lines_of_the_same_person() {
             ("가온", "들려?"),
             ("동균", "응"),
             ("가온", "좋아"),
+            ("나래", "나도"),
         ] {
             push_chat(&w, who, text, who == "동균");
         }
         pump();
         let first: Vec<bool> = w.get_chat().iter().map(|l| l.first).collect();
-        assert_eq!(first, [true, false, true, true]);
+        assert_eq!(first, [true, false, true, true, true]);
         assert!(shows(&w, "들려?") && shows(&w, "좋아"));
         let y = |t: &str| {
             let mut all = ElementHandle::find_by_accessible_label(&w, t);
@@ -239,13 +248,21 @@ fn a_long_chat_shows_the_newest_line() {
             push_chat(&w, "가온", &format!("{i}번째"), false);
             pump();
         }
-        let last = || ElementHandle::find_by_accessible_label(&w, "119번째").next();
-        wait_until("맨 아래 말", || {
-            // 그려야 자리가 정해진다.
-            w.window().take_snapshot().unwrap();
-            last().is_some()
-        });
-        let last = last().unwrap();
+        let seen = |t: &str| ElementHandle::find_by_accessible_label(&w, t).next();
+        // 그려야 자리가 정해진다.
+        let wait = |t: &str| {
+            wait_until(t, || {
+                w.window().take_snapshot().unwrap();
+                seen(t).is_some()
+            })
+        };
+        wait("119번째");
+        // 다 내려온 뒤에 온 긴 말도 끝까지 보인다.
+        let long = "아주 긴 말이라서 여러 줄이 된다. ".repeat(30);
+        push_chat(&w, "가온", &long, false);
+        push_chat(&w, "가온", "마지막", false);
+        wait("마지막");
+        let last = seen("마지막").unwrap();
         assert!(last.absolute_position().y < find(&w, "메시지").absolute_position().y);
     });
 }
