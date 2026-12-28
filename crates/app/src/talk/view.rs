@@ -407,8 +407,12 @@ fn what_i_send_to_a_friend_who_is_off_waits_and_is_kept() {
         assert_eq!(b.texts(), ["이따 보자"]);
         assert_eq!(b.waiting(), [true]);
 
+        b.say("늦지 마");
+        b.wait("둘째 말", |w| w.get_talk().row_count() == 2);
         let (friend, upto) = (b.gaon, 1);
         on_event(&b.w, ChatEvent::Delivered { friend, upto });
+        assert_eq!(b.waiting(), [false, true], "간 말만 바뀐다");
+        on_event(&b.w, ChatEvent::Delivered { friend, upto: 2 });
         pump();
         assert!(!shows(&b.w, "대기 중"));
         assert!(shows(&b.w, "이따 보자"));
@@ -647,6 +651,7 @@ fn a_new_word_does_not_pull_me_down_while_i_read_old_ones() {
         b.hear(61, "아래에 있으면 따라간다");
         let y = |b: &Bench, t: &str| labelled(&b.w, t)[0].absolute_position().y;
         assert!(y(&b, "아래에 있으면 따라간다") < 656.0);
+        assert!(!b.w.get_talk_news(), "이미 보인다");
         scroll(&b.w, 300.0);
         let before = y(&b, "옛말 40");
         b.hear(62, "새 말");
