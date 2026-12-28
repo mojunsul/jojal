@@ -285,6 +285,29 @@ fn a_cleared_conversation_is_gone_from_the_disk() {
 }
 
 #[test]
+fn a_power_cut_right_after_clearing_does_not_bring_words_back() {
+    let b = Bench::new();
+    let (s, mut talk) = b.open();
+    for i in 1..=5 {
+        talk.write("지울 말", i).unwrap();
+        talk.receive("그쪽", i, i, "지울 답").unwrap();
+    }
+    talk.clear().unwrap();
+    // 새 말은 기록에만 남고 상태는 지운 직후의 것이다
+    let state = fs::read(b.file("state")).unwrap();
+    talk.receive("그쪽", 6, 6, "새 답").unwrap();
+    talk.write("새 말", 7).unwrap();
+    talk.flush().unwrap();
+    drop((s, talk));
+    fs::write(b.file("state"), state).unwrap();
+    let (_s, mut talk) = b.open();
+    assert_eq!(all(&mut talk), ["새 답", "새 말"]);
+    assert_eq!((talk.unread(), waiting(&mut talk)), (1, vec![6]));
+    assert_eq!(talk.receive("그쪽", 5, 5, "지울 답").unwrap(), None);
+    assert_eq!(talk.receive("그쪽", 6, 6, "새 답").unwrap(), None);
+}
+
+#[test]
 fn clearing_that_was_cut_short_is_finished_next_time() {
     let b = Bench::new();
     let old = {
@@ -643,6 +666,8 @@ fn an_answer_for_something_never_sent_does_not_swallow_later_messages() {
     assert!(waiting(&mut talk).is_empty());
     talk.write("둘", 2).unwrap();
     assert_eq!(waiting(&mut talk), [2]);
+    drop((_s, talk));
+    assert_eq!(waiting(&mut b.open().1), [2], "다시 켜도 기다린다");
 }
 
 #[test]
