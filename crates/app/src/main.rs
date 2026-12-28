@@ -657,8 +657,12 @@ fn run_bench(
         Source::Synthetic => 0,
         Source::Loopback => 1,
     });
-    window.show().context("창을 띄우지 못했어요")?;
     window.invoke_set_video(true);
+    // 잴 때마다, 화면을 바꾼 뒤에도 같은 크기로 잰다.
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280.0, 780.0));
+    window.show().context("창을 띄우지 못했어요")?;
 
     /// 잰 숫자, GPU에서 색을 바꿨는지, 색 차이
     type Measured = (stats::Summary, bool, Option<u8>);
