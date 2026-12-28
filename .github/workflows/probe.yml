@@ -4,23 +4,54 @@ on:
     branches: [probe/notify]
 permissions:
   contents: read
+concurrency:
+  group: probe-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONUTF8: "1"
 jobs:
-  mac:
-    runs-on: macos-latest
-    timeout-minutes: 15
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    name: check-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - run: bash probe/mac.sh
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: mac, path: out }
-  win:
-    runs-on: windows-latest
-    timeout-minutes: 15
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "rustfmt, clippy" }
+      - uses: Swatinem/rust-cache@v2
+        with: { save-if: false }
+      - run: cargo clippy -p jojal-app --all-targets -- -D warnings
+      - run: cargo test -p jojal-app notify
+      - run: python3 probe/break.py
+        shell: bash
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Mac, os: macos-latest }
+          - { name: Windows, os: windows-latest }
+    name: build-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults: { run: { shell: bash } }
     steps:
       - uses: actions/checkout@v4
-      - shell: powershell
-        run: probe/win.ps1
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with: { name: win, path: out }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { save-if: false }
+      - run: python3 probe/patch.py
+      - run: cargo build --release --locked -p jojal-app
+      - name: 서버 이름을 이 컴퓨터로 돌리기
+        run: |
+          entry='127.0.0.1 jojal.mojunsul.com\n::1 jojal.mojunsul.com\n'
+          if [ "$RUNNER_OS" = Windows ]; then printf "$entry" >> /c/Windows/System32/drivers/etc/hosts; else printf "$entry" | sudo tee -a /etc/hosts; fi
+      - if: runner.os == 'macOS'
+        run: bash probe/mac.sh
+      - if: runner.os == 'Windows'
+        run: python3 probe/win.py
