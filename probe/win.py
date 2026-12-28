@@ -1,9 +1,9 @@
-import subprocess, os, time, ctypes, tempfile, pathlib
+import sys, subprocess, os, time, ctypes, tempfile, pathlib
 from ctypes import wintypes
 u=ctypes.WinDLL('user32'); H=pathlib.Path('out/home').absolute(); L=H/'logs/jojal.log'
 subprocess.run([ 'python','-m','pip','install','-q','pillow'])
 from PIL import ImageGrab
-def shot(n): pathlib.Path('out').mkdir(exist_ok=True); ImageGrab.grab().save(f'out/{n}.png'); subprocess.run(['bash','probe/show.sh',f'out/{n}.png'])
+def shot(n): pathlib.Path('out').mkdir(exist_ok=True); ImageGrab.grab().save(f'out/{n}.png'); subprocess.run([sys.executable,'probe/show.py',f'out/{n}.png'])
 def keys(*k):
     for x in k: u.keybd_event(x,0,0,0)
     for x in reversed(k): u.keybd_event(x,0,2,0)

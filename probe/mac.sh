@@ -46,16 +46,18 @@ end run
 S
 nc() { osascript nc.applescript "$1" "$2" 2>&1; }
 front() { osascript -e 'tell application "System Events" to get name of first process whose frontmost is true'; }
+waitnc() { for _ in $(seq 25); do r=$(nc "$1" ""); [ "$r" != 없음 ] && break; sleep .3; done; echo "$r" | head -1; }
 say() { echo "=== $*"; }
 echo 6 > "$(getconf DARWIN_USER_TEMP_DIR)/jojal-probe-notify"
 open -n "$A" --args --home "$H"; sleep 4
 say "허용 물음"; screencapture -x out/ask.png; nc "Notifications may" ""; nc "Notifications may" "| Allow"; sleep 1; grep 알림 "$L"
-say "앞에 있을 때"; front; sleep 6; nc "전화" ""; screencapture -x out/front.png; grep 알림 "$L" | tail -2
-say "뒤에 있을 때"; open -a TextEdit; sleep 7; front; screencapture -x out/back.png; nc "전화" ""; grep 알림 "$L" | tail -2
+say "앞에 있을 때"; front; waitnc "전화"; screencapture -x out/front.png; grep 알림 "$L" | tail -2
+say "뒤에 있을 때"; open -a TextEdit; sleep 3; front; waitnc "전화"; screencapture -x out/back.png; grep 알림 "$L" | tail -2
 say "누르기"; nc "전화" "AXPress"; sleep 1.5; front; screencapture -x out/clicked.png; grep 알림 "$L" | tail -2
 say "최소화"; osascript -e 'tell application "System Events" to tell process "Jojal" to set value of attribute "AXMinimized" of window 1 to true'
-sleep 7; front; screencapture -x out/min.png; nc "전화" "AXPress"; sleep 2; front
+sleep 1; waitnc "전화"; front; screencapture -x out/min.png; nc "전화" "AXPress"; sleep 2; front
 osascript -e 'tell application "System Events" to tell process "Jojal" to get value of attribute "AXMinimized" of window 1'
 grep 알림 "$L" | tail -3
-for f in ask front back clicked min; do bash probe/show.sh out/$f.png; done
+python3 -m pip install -q --break-system-packages pillow >/dev/null 2>&1
+for f in ask front back clicked min; do python3 probe/show.py out/$f.png; done
 exit 0
