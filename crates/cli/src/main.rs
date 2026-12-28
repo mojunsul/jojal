@@ -574,6 +574,14 @@ fn print_event(ev: CallEvent) -> Option<Result<()>> {
         CallEvent::ShareResized { width, height } => {
             println!("내 화면 공유 크기가 {width}x{height}로 바뀌었어요");
         }
+        CallEvent::ShareLowered { name, height } => match height {
+            Some(h) => println!("📶 신호가 약해서 {name} 님에게 {h}p로 보내는 중"),
+            None => println!("{name} 님에게 다시 원래 크기로 보내요"),
+        },
+        CallEvent::RemoteShareLowered { name, height } => match height {
+            Some(h) => println!("📶 신호가 약해서 {name} 님 화면을 {h}p로 받는 중"),
+            None => println!("{name} 님 화면을 다시 원래 크기로 받아요"),
+        },
         CallEvent::ShareStopped { reason } => match reason {
             Some(r) => println!("⚠️  화면 공유가 멈췄어요: {r}"),
             None => println!("화면 공유를 멈췄어요"),

@@ -257,6 +257,75 @@ fn sharing_my_screen_and_theirs() {
 }
 
 #[test]
+fn a_weak_signal_is_told_on_both_sides() {
+    // 확정 디자인(통화 화면 아래 막대 왼쪽): "신호가 약해서 화질을 낮췄어요". 크기는 화면 위 숫자에 있다.
+    on_ui(|| {
+        let w = window();
+        show(&w, connected("가"));
+        show(&w, connected("나"));
+        let started = || CallEvent::ShareStarted {
+            width: 1920,
+            height: 1080,
+        };
+        show(&w, started());
+        let mine = |who: &str, height| CallEvent::ShareLowered {
+            name: name(who),
+            height,
+        };
+        let sent = "신호가 약해서 화질을 낮췄어요";
+        show(&w, mine("가", Some(720)));
+        assert_eq!(w.get_weak_text(), sent);
+        // 한 명이라도 낮췄으면 남는다
+        show(&w, mine("나", Some(540)));
+        show(&w, mine("가", None));
+        assert_eq!(w.get_weak_text(), sent);
+        show(&w, mine("나", None));
+        assert_eq!(w.get_weak_text(), "", "모두 돌아오면 사라짐");
+        show(&w, mine("가", Some(720)));
+        show(&w, CallEvent::ShareStopped { reason: None });
+        assert_eq!(w.get_weak_text(), "");
+        show(&w, mine("가", Some(720)));
+        show(&w, started());
+        assert_eq!(w.get_weak_text(), "", "새 공유는 원래 크기부터");
+
+        let theirs = |height| CallEvent::RemoteShareLowered {
+            name: name("나"),
+            height,
+        };
+        let share = |sharing| CallEvent::RemoteShare {
+            name: name("나"),
+            sharing,
+        };
+        let seen = "나 님 신호가 약해서 화질이 낮아졌어요";
+        show(&w, share(true));
+        show(&w, theirs(Some(720)));
+        assert_eq!(w.get_weak_text(), seen);
+        show(&w, theirs(None));
+        assert_eq!(w.get_weak_text(), "");
+        show(&w, theirs(Some(540)));
+        assert_eq!(w.get_weak_text(), seen);
+        // 내 쪽도 낮췄으면 내 안내가 먼저
+        show(&w, mine("가", Some(720)));
+        assert_eq!(w.get_weak_text(), sent);
+        show(&w, mine("가", None));
+        assert_eq!(w.get_weak_text(), seen);
+        show(&w, share(false));
+        assert_eq!(w.get_weak_text(), "");
+        // 통화가 끝나면 모두 지운다
+        show(&w, share(true));
+        show(&w, theirs(Some(720)));
+        show(&w, mine("가", Some(720)));
+        show(
+            &w,
+            CallEvent::Stopped {
+                reason: "끝".into(),
+            },
+        );
+        assert_eq!(w.get_weak_text(), "");
+    });
+}
+
+#[test]
 fn share_button_works_again_after_the_picker_is_cancelled() {
     on_ui(|| {
         let w = window();

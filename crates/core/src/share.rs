@@ -74,6 +74,9 @@ pub(crate) enum ControlMessage {
     ProbeStart { bytes: u64 },
     /// 공유하는 사람이 후보에게: 받은 속도 (bps)
     ProbeResult { bps: u64 },
+    /// 공유하는 사람이 시청자에게: 신호가 약해서 이 세로 픽셀로 낮춰 보낸다 (`None`이면 원래대로).
+    /// 옛 앱은 모르는 종류라 버린다.
+    ShareLowered { height: Option<u32> },
 }
 
 impl ControlMessage {
