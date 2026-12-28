@@ -6,7 +6,11 @@ permissions:
   contents: read
 jobs:
   build:
-    name: Windows
+    name: Windows ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2]
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -28,18 +32,4 @@ jobs:
           printf '127.0.0.1 jojal.mojunsul.com\n::1 jojal.mojunsul.com\n' >> /c/Windows/System32/drivers/etc/hosts
           ipconfig //flushdns
           python3 packaging/server-is-blocked.py jojal.mojunsul.com
-      - shell: pwsh
-        run: |
-          $k='HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
-          New-Item -Path $k -Force | Out-Null
-          New-ItemProperty -Path $k -Name DumpFolder -Value 'D:\dumps' -PropertyType ExpandString -Force | Out-Null
-          New-ItemProperty -Path $k -Name DumpType -Value 1 -PropertyType DWord -Force | Out-Null
-          New-ItemProperty -Path $k -Name DumpCount -Value 12 -PropertyType DWord -Force | Out-Null
-      - run: python3 .github/start.py app.zip 0 | cut -c1-200 | grep -a "BAD\|SUMMARY" | tail -40
-      - run: |
-          ls -la /d/dumps || true
-          cdb="/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe"; ls "$cdb"
-          for d in $(ls /d/dumps/*.dmp | head -6); do
-            echo "=== $d"
-            "$cdb" -z "$(cygpath -w $d)" -y "$(cygpath -w $PWD/target/release)" -c ".ecxr; k 40; ~*k 14; q" 2>&1 | cut -c1-200 | head -260
-          done
+      - run: python3 .github/crash.py z/Jojal/Jojal.exe
