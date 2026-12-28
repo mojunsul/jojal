@@ -378,8 +378,11 @@ Slint는 GPL-3.0 또는 무료 로열티 프리 라이선스 중 하나를 골�
 - **화질:** 기본은 최대 1920x1080(큰 화면은 비율을 지키며 줄임), 60fps입니다. 최대 비트레이트는 화면 크기와 fps에 맞춰
   정합니다 (1080p 30fps 3Mbps 기준, 친구 한 명에 1~6Mbps, 1080p 60fps는 6Mbps). 업로드가 모자라면
   libwebrtc 혼잡 제어가 잰 업로드에 맞춰 자동으로 낮춥니다. 글자가 읽히도록 해상도는 지키고 프레임을 줄입니다.
-- **코덱:** H.264를 먼저 씁니다. Mac은 VideoToolbox 하드웨어 인코더를, Windows는 OpenH264 소프트웨어 인코더를 씁니다
-  (지금 쓰는 libwebrtc 빌드에 Windows 하드웨어 인코더가 없음).
+- **코덱:** 공유하는 컴퓨터가 정합니다. Mac은 H.264를 VideoToolbox 하드웨어 인코더로 보냅니다.
+  Windows는 지금 쓰는 libwebrtc 빌드에 하드웨어 인코더가 없어서 VP9를 CPU로 압축해 보냅니다. 소프트웨어 H.264(OpenH264)는
+  창을 옮기는 것처럼 화면이 크게 움직이면 비트레이트에 안 들어가는 장을 건너뛰어, 60fps가 10fps 아래로 떨어집니다.
+  VP9는 친구마다 따로 압축하는 CPU를 더 쓰므로, CPU 스레드가 보는 사람 수의 3배보다 적으면 H.264로 보냅니다
+  (12스레드면 보는 사람 4명까지 VP9). `--share-codec`으로 고르면 그 코덱만 씁니다.
 - 공유하는 동안 왼쪽 아래에 빨간 점과 **내 화면을 공유하고 있어요**가 늘 보이고, **공유 멈추기**로 끌 수 있습니다.
 
 ### 준비
@@ -414,12 +417,12 @@ target/release/jojal share-bench --share-source screen --seconds 20
 - Mac에서 `--share-source picker`(기본)를 쓰면 macOS 고르기 화면이 뜹니다. 창을 골라야 측정이 시작됩니다.
 - 창 하나만 재려면 `jojal sources`로 번호를 보고 `--share-source window --share-id 번호`를 씁니다.
 
-**Windows에서 부탁:** 아래 두 줄의 결과(마지막 "결과" 부분)를 알려 주세요. OpenH264의 CPU 사용이 크면
-VP8을 기본으로 바꾸거나 Media Foundation 하드웨어 인코더를 붙일지 이 숫자로 정합니다.
+**화면이 크게 움직일 때:** `--share-source motion`은 바탕 화면 위에서 글자가 가득한 창을 계속 끄는 시험 영상입니다. 진짜 화면처럼 찍는 시간도 장마다 조금씩 다르게 합니다.
+늘 같은 그림이라 코덱이나 컴퓨터를 견주기 좋습니다. `[찍기]`, `[보내기]`, `[받기]` 줄의 fps를 견주면 어디서 막히는지 보입니다.
 
 ```sh
-target/release/jojal share-bench --share-source screen --seconds 20 --share-codec h264
-target/release/jojal share-bench --share-source screen --seconds 20 --share-codec vp8
+target/release/jojal share-bench --share-source motion --seconds 20
+target/release/jojal share-bench --share-source motion --seconds 20 --share-codec h264
 ```
 
 ### 2. 두 대로 화면 공유하기 (Mac ↔ Windows)
@@ -459,7 +462,7 @@ M3가 끝나는 조건은 **1080p 30fps를 3Mbps 이하로 보내기**와 **공�
 | 항목 | 어디서 보나 |
 | --- | --- |
 | 보내는 해상도, fps, 비트레이트 | 공유하는 쪽 "보내기 …" 줄 |
-| 인코더와 하드웨어 여부 | 같은 줄 (예: `VideoToolbox(하드웨어)`, `OpenH264`) |
+| 인코더와 하드웨어 여부 | 같은 줄 (예: `VideoToolbox(하드웨어)`, `libvpx`) |
 | 화질을 낮춘 까닭 | 같은 줄 끝의 "대역폭/CPU 때문에 낮춤" (없으면 안 낮춘 것) |
 | 받는 fps, 멈춤 횟수 | 보는 쪽 "받기 …" 줄 |
 | 공유하는 쪽 CPU | 터미널의 "[이 프로그램] CPU", 앱은 작업 관리자/활동 모니터 |
@@ -470,7 +473,7 @@ M3가 끝나는 조건은 **1080p 30fps를 3Mbps 이하로 보내기**와 **공�
 
 | 옵션 | 뜻 |
 | --- | --- |
-| `--share-source window\|screen\|picker\|test` | 공유 대상. 기본은 Mac `picker`, 다른 OS `window`. `test`는 화면 대신 시험 영상 |
+| `--share-source window\|screen\|picker\|test\|motion` | 공유 대상. 기본은 Mac `picker`, 다른 OS `window`. `test`는 화면 대신 시험 영상, `motion`은 창을 계속 옮기는 시험 영상 |
 | `--share-id 번호` | 화면이나 창 번호 (`jojal sources`로 확인) |
 | `--share-fps 60` | 1초에 찍는 장 수 (1~60, 기본 60) |
 | `--share-max 1920x1080` | 이보다 큰 화면은 비율을 지키며 줄임 |
@@ -481,7 +484,7 @@ M3가 끝나는 조건은 **1080p 30fps를 3Mbps 이하로 보내기**와 **공�
 
 ### 아직 안 되는 것
 
-- Windows 하드웨어 인코딩(지금은 OpenH264 소프트웨어). 실측 숫자를 보고 정합니다.
+- Windows 하드웨어 인코딩(지금은 소프트웨어 VP9). 실측 숫자를 보고 정합니다.
 - 캡처한 화면을 GPU에서 바로 인코더로 넘기기, Mac 하드웨어 디코더가 푼 화면을 메모리에 꺼내지 않고 그리기.
   받은 화면의 색 바꾸기는 GPU에서 합니다.
 - 화면 공유 소리를 스테레오로 보내기 (지금은 모노).

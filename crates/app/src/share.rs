@@ -150,7 +150,9 @@ fn initial_targets(picker: bool) -> Vec<(String, CaptureTarget)> {
 /// 화면 전체와 시험 영상(시험음)은 켠 채로 시작한다. 고른 뒤에 직접 바꿀 수 있다.
 fn sound_by_default(target: &CaptureTarget) -> bool {
     match target {
-        CaptureTarget::Screen(_) | CaptureTarget::TestPattern { .. } => true,
+        CaptureTarget::Screen(_)
+        | CaptureTarget::TestPattern { .. }
+        | CaptureTarget::MovingWindow { .. } => true,
         CaptureTarget::Window(_) | CaptureTarget::Picker => false,
     }
 }
