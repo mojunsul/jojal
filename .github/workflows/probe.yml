@@ -1,0 +1,30 @@
+name: 테마 보기 (임시)
+on: { push: { branches: ["probe/m6-**"] } }
+permissions: { contents: write }
+jobs:
+  shots:
+    runs-on: ${{ matrix.os }}
+    strategy: { fail-fast: false, matrix: { os: [macos-latest, windows-latest] } }
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { save-if: false }
+      - run: cargo build -p jojal-app
+      - timeout-minutes: 8
+        run: |
+          mkdir -p shots; app=target/debug/jojal-app; [ "$RUNNER_OS" = Windows ] && app=$app.exe
+          shot() { if [ "$RUNNER_OS" = macOS ]; then screencapture -x "$1"; else powershell -Command "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \$b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \$i=New-Object System.Drawing.Bitmap \$b.Width,\$b.Height; \$g=[System.Drawing.Graphics]::FromImage(\$i); \$g.CopyFromScreen(0,0,0,0,\$i.Size); \$i.Save('$1')"; fi; }
+          sys() { if [ "$RUNNER_OS" = macOS ]; then osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to $1"; sleep 2; else powershell -Command "Set-ItemProperty HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize AppsUseLightTheme $([ $1 = true ] && echo 0 || echo 1)"; fi; }
+          sys false > shots/log.txt 2>&1
+          for c in home:light home:--dark call:light; do
+            d=${c#*:}; [ $d = light ] && d=
+            $app --sample ${c%:*} $d >> shots/log.txt 2>&1 & p=$!
+            sleep 7; shot shots/${c%:*}${d}.png; kill $p || true; sleep 1
+          done; ls -la shots
+      - if: always()
+        run: |
+          b=probe/m6-shots-$RUNNER_OS; cd shots; git init -q; git add -A
+          git -c user.name=mojunsul -c user.email=16537168+mojunsul@users.noreply.github.com commit -qm "화면 찍어 보기 (임시)"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" HEAD:refs/heads/$b
