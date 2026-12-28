@@ -4,24 +4,21 @@ on:
     branches: [probe/win-start]
 permissions:
   contents: read
-  actions: read
 jobs:
-  many:
-    name: Fixed ${{ matrix.part }}
+  rest:
+    name: Rest ${{ matrix.part }}
     strategy:
       fail-fast: false
-      matrix: {part: [0, 1, 2, 3, 4, 5]}
+      matrix: {part: [a, b]}
     runs-on: windows-latest
-    timeout-minutes: 15
-    env: {PYTHONUTF8: "1", GH_TOKEN: "${{ github.token }}"}
+    timeout-minutes: 30
+    env: {CARGO_PROFILE_DEV_DEBUG: "0"}
     defaults: {run: {shell: bash}}
     steps:
       - uses: actions/checkout@v4
-      - run: |
-          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/18027751669/zip > app.zip; ls -l app.zip; 7z l app.zip | tail -8
-          printf '127.0.0.1 jojal.mojunsul.com\n::1 jojal.mojunsul.com\n' >> /c/Windows/System32/drivers/etc/hosts
-          ipconfig //flushdns
-          python3 packaging/server-is-blocked.py jojal.mojunsul.com
-      - run: |
-          SECS=150 python3 .github/start.py app.zip one
-          SECS=100 python3 .github/start.py app.zip spread
+        with: {ref: 78fd18f67117b9fcf88040e9ad62ba2ad8ba5b78}
+      - uses: dtolnay/rust-toolchain@stable
+      - if: matrix.part == 'a'
+        run: cargo test --locked --no-fail-fast -p jojal-core --test hide_ip --test ice_from_server --test lobby --test relay_plan --test screen_share --test source_list -- --test-threads=1
+      - if: matrix.part == 'b'
+        run: cargo test --locked --no-fail-fast --workspace --exclude jojal-core --exclude jojal-app --exclude jojal-cli -- --test-threads=1
