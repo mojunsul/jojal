@@ -176,6 +176,10 @@ impl LocalShare {
         let feed = config
             .audio
             .then(|| ShareAudioFeed::for_target(&config.target));
+        // 켜고 싶은 소리를 캡처를 띄우기 전에 적어 둔다: 첫 화면 알림은 캡처를 띄우자마자 올 수
+        // 있고, 그때 엔진이 바로 소리를 켠다 (`start_audio`).
+        *self.audio_wanted.lock().unwrap_or_else(|e| e.into_inner()) =
+            feed.map(|f| (f, Arc::new(on_audio_problem) as OnProblem));
         let source = self.source.clone();
         let capture = ScreenCapture::start(
             config,
@@ -188,11 +192,19 @@ impl LocalShare {
                 });
             },
             on_event,
-        )?;
-        *self.capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture);
+        );
+        let capture = match capture {
+            Ok(c) => c,
+            Err(e) => {
+                self.audio_wanted
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
+                return Err(e);
+            }
+        };
         // 맥 고르기 화면에서는 창을 고르기 전에 여기까지 온다. 소리는 첫 화면을 찍은 뒤에 시작한다.
-        *self.audio_wanted.lock().unwrap_or_else(|e| e.into_inner()) =
-            feed.map(|f| (f, Arc::new(on_audio_problem) as OnProblem));
+        *self.capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(capture);
         Ok(())
     }
 
@@ -241,7 +253,6 @@ impl LocalShare {
     }
 
     /// 공유 소리를 녹음해 보내고 있는지.
-    #[cfg(test)]
     pub(crate) fn sending_audio(&self) -> bool {
         self.audio
             .lock()
@@ -262,6 +273,66 @@ impl LocalShare {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sound_starts_even_when_the_first_picture_comes_at_once() {
+        // 통화 엔진은 첫 화면 알림을 받자마자 소리를 켠다 (`start_audio`). 시험 화면은 첫 장이
+        // 곧바로 나오므로, 켜고 싶은 소리를 캡처를 띄우기 전에 적어 둬야 한다 (#171, main에서
+        // 리눅스 검사가 가끔 "공유 소리가 와야 함 (0개)"로 실패).
+        let share = LocalShare::new();
+        // 엔진처럼: 캡처 스레드의 알림을 통로로 받아 엔진 태스크에서 소리를 켠다.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let engine = share.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if matches!(ev, CaptureEvent::Started { .. }) {
+                    engine.start_audio();
+                }
+            }
+        });
+        let mut missed = 0;
+        for _ in 0..400 {
+            let tx = tx.clone();
+            share
+                .start(
+                    CaptureConfig {
+                        target: crate::capture::CaptureTarget::TestPattern {
+                            width: 64,
+                            height: 64,
+                        },
+                        fps: 60,
+                        audio: true,
+                        ..CaptureConfig::default()
+                    },
+                    move |ev| {
+                        let _ = tx.send(ev);
+                    },
+                    |_| {},
+                )
+                .unwrap();
+            let t = std::time::Instant::now();
+            while !share.sending_audio() && t.elapsed() < std::time::Duration::from_millis(300) {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            if !share.sending_audio() {
+                missed += 1;
+            }
+            share.stop();
+        }
+        assert_eq!(missed, 0, "400번 중 {missed}번 소리가 시작되지 않음");
+        // 캡처를 띄우지 못하면 적어 둔 소리도 지운다
+        let bad = CaptureConfig {
+            target: crate::capture::CaptureTarget::TestPattern {
+                width: 16,
+                height: 16,
+            },
+            audio: true,
+            ..CaptureConfig::default()
+        };
+        assert!(share.start(bad, |_| {}, |_| {}).is_err());
+        share.start_audio();
+        assert!(!share.sending_audio());
+    }
 
     #[test]
     fn control_messages_round_trip() {
