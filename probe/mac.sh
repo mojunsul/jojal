@@ -49,7 +49,7 @@ front() { osascript -e 'tell application "System Events" to get name of first pr
 say() { echo "=== $*"; }
 echo 6 > "$(getconf DARWIN_USER_TEMP_DIR)/jojal-probe-notify"
 open -n "$A" --args --home "$H"; sleep 4
-say "허용 물음"; screencapture -x out/ask.png; nc "Notifications may" ""; nc "Notifications may" "Allow"; sleep 1; grep 알림 "$L"
+say "허용 물음"; screencapture -x out/ask.png; nc "Notifications may" ""; nc "Notifications may" "| Allow"; sleep 1; grep 알림 "$L"
 say "앞에 있을 때"; front; sleep 6; nc "전화" ""; screencapture -x out/front.png; grep 알림 "$L" | tail -2
 say "뒤에 있을 때"; open -a TextEdit; sleep 7; front; screencapture -x out/back.png; nc "전화" ""; grep 알림 "$L" | tail -2
 say "누르기"; nc "전화" "AXPress"; sleep 1.5; front; screencapture -x out/clicked.png; grep 알림 "$L" | tail -2
