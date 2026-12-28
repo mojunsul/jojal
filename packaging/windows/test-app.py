@@ -14,6 +14,8 @@ import zipfile
 from ctypes import wintypes
 from pathlib import Path
 
+from app_window import windows_of
+
 work = Path(tempfile.mkdtemp())
 zipfile.ZipFile(sys.argv[1]).extractall(work)
 exe, home = work / "Jojal/Jojal.exe", work / "home"
@@ -23,25 +25,7 @@ head = exe.read_bytes()[:4096]
 pe = struct.unpack_from("<I", head, 0x3C)[0]
 assert struct.unpack_from("<H", head, pe + 24 + 68)[0] == 2, "터미널 창이 뜨는 프로그램으로 빌드됨"
 
-user32, kernel32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
-
-
-def windows_of(pid):
-    found = []
-
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    def each(hwnd, _):
-        owner = wintypes.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-        if owner.value == pid and user32.IsWindowVisible(hwnd):
-            text = ctypes.create_unicode_buffer(256)
-            user32.GetWindowTextW(hwnd, text, 256)
-            # 제목 없는 창은 winit이 이벤트를 받으려고 만드는, 화면에 안 보이는 창이다.
-            found.extend([text.value] if text.value else [])
-        return True
-
-    user32.EnumWindows(each, 0)
-    return found
+kernel32 = ctypes.WinDLL("kernel32")
 
 
 def start(folder, *args):
