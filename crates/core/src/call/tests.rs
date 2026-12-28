@@ -1864,3 +1864,82 @@ async fn viewer_gets_the_picture_through_the_forwarder() {
         "공유하던 사람이 나가면 되돌린다"
     );
 }
+
+/// 이 연결의 공유 소리를 보내고 있는지 (인코딩이 켜져 있는지).
+fn share_audio_on(s: &mut Side, k: &PublicKey) -> bool {
+    let sender = s.s(k).share_audio_sender.clone().expect("공유 소리 자리");
+    sender.parameters().encodings[0].active
+}
+
+fn tone_share() -> CaptureConfig {
+    CaptureConfig {
+        target: crate::capture::CaptureTarget::TestPattern {
+            width: 64,
+            height: 64,
+        },
+        fps: 15,
+        audio: true,
+        ..CaptureConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn share_sound_is_sent_only_while_it_is_recorded() {
+    let (mut a, mut b) = pair_with(config(), config()).await;
+    let (ka, kb) = (a.e.me, b.e.me);
+    // 공유하지 않을 때는 조용한 소리도 압축해 보내지 않는다
+    assert!(!share_audio_on(&mut a, &kb));
+    assert!(!share_audio_on(&mut b, &ka));
+
+    a.e.share.start(tone_share(), |_| {}, |_| {}).unwrap();
+    a.e.on_share_changed(true, None);
+    assert!(!share_audio_on(&mut a, &kb), "첫 화면 전에는 아직 안 보냄");
+    a.e.on_capture_event(CaptureEvent::Started {
+        width: 64,
+        height: 64,
+    });
+    assert!(share_audio_on(&mut a, &kb));
+    // 상한은 그대로
+    let sender = a.s(&kb).share_audio_sender.clone().unwrap();
+    assert_eq!(
+        sender.parameters().encodings[0].max_bitrate,
+        Some(crate::share_audio::SHARE_AUDIO_MAX_BITRATE)
+    );
+
+    a.e.share.stop();
+    a.e.on_share_changed(false, None);
+    assert!(!share_audio_on(&mut a, &kb));
+
+    // 소리를 끄고 공유하면 켜지 않는다
+    a.e.share
+        .start(
+            CaptureConfig {
+                audio: false,
+                ..tone_share()
+            },
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+    a.e.on_share_changed(true, None);
+    a.e.on_capture_event(CaptureEvent::Started {
+        width: 64,
+        height: 64,
+    });
+    assert!(!share_audio_on(&mut a, &kb));
+}
+
+#[tokio::test]
+async fn a_friend_who_joins_mid_share_gets_the_sound() {
+    let [ia, ib] = identities();
+    let (mut a, mut b) = (Side::with(ia, config()), Side::with(ib, config()));
+    a.e.share.start(tone_share(), |_| {}, |_| {}).unwrap();
+    a.e.on_share_changed(true, None);
+    a.e.on_capture_event(CaptureEvent::Started {
+        width: 64,
+        height: 64,
+    });
+    negotiate(&mut a, &mut b, ("가", "나")).await;
+    let kb = b.e.me;
+    assert!(share_audio_on(&mut a, &kb));
+}

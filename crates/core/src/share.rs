@@ -241,7 +241,6 @@ impl LocalShare {
     }
 
     /// 공유 소리를 녹음해 보내고 있는지.
-    #[cfg(test)]
     pub(crate) fn sending_audio(&self) -> bool {
         self.audio
             .lock()
