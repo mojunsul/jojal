@@ -5,6 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use slint::winit_030::winit::window::WindowAttributes;
 use slint::winit_030::WinitWindowAccessor;
@@ -112,12 +113,33 @@ fn open(
     toast.window().set_size(size);
     let typing_here = w.window().with_winit_window(|win| win.has_focus());
     toast.show()?;
-    // Mac은 새 창이 입력을 가져간다. 앱 창에서 채팅을 쓰던 중이면 돌려준다.
-    // 다른 앱을 쓰던 중이면 그 앱의 입력은 그대로라 건드리지 않는다.
     if cfg!(target_os = "macos") && typing_here == Some(true) {
-        w.window().with_winit_window(|win| win.focus_window());
+        give_back_focus(w, &toast);
     }
     Ok(toast)
+}
+
+/// Mac은 같은 앱의 새 창이 입력을 가져간다. 앱 창에서 채팅을 쓰던 중이면 돌려준다.
+/// 띄우자마자 돌려주면 듣지 않아서, 전화 창을 처음 그린 다음에 한다.
+/// 다른 앱을 쓰던 중이면 그 앱의 입력은 그대로라 부르지 않는다.
+fn give_back_focus(w: &AppWindow, toast: &CallToast) {
+    let weak = w.as_weak();
+    let mut back = Some(move || {
+        if let Some(w) = weak.upgrade() {
+            w.window().with_winit_window(|win| win.focus_window());
+        }
+    });
+    let after_drawing = move |state, _: &slint::GraphicsAPI| {
+        if matches!(state, slint::RenderingState::AfterRendering) {
+            if let Some(back) = back.take() {
+                slint::Timer::single_shot(Duration::ZERO, back);
+            }
+        }
+    };
+    // GPU 없이 그리면 그렸다는 신호가 없다. 그때는 돌려주지 못하고 기록만 남긴다.
+    if let Err(e) = toast.window().set_rendering_notifier(after_drawing) {
+        log::warn!("전화 창이 가져간 입력을 돌려주지 못함: {e}");
+    }
 }
 
 /// 모니터의 오른쪽 위 구석.
