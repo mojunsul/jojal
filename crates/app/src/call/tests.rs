@@ -1460,7 +1460,10 @@ fn what_two_people_say_in_a_call_stays_in_their_talk() {
             crate::testing::find_all(&rig.w, "통화 채팅으로 돌아가기").is_empty(),
             "이 대화가 곧 통화 채팅이다"
         );
-        // 상대가 통화 채팅으로 말하면 통화 채팅으로 바뀐다
+        // 상대가 통화 채팅으로 말하면 통화 채팅으로 바뀐다. 상대 쪽 채팅이 열리기 전에 쓴 말은 가지 않는다.
+        friend.wait("상대도 채팅할 수 있음", |ev| {
+            matches!(ev, CallEvent::ChatReady { .. })
+        });
         friend.handle.send_text("셋째가 왔어").unwrap();
         rig.wait("통화 채팅", |w| {
             w.get_talking() == "" && w.get_chat().row_count() == 1
