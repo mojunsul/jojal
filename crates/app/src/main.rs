@@ -33,6 +33,7 @@ mod share;
 mod stats;
 #[cfg(test)]
 mod testing;
+mod theme;
 mod toast;
 mod video;
 
@@ -52,6 +53,8 @@ use slint::{ComponentHandle, Model, ModelRc, RenderingState, SharedString, VecMo
 use crate::call::UiCommand;
 use crate::desktop::Home;
 use crate::settings::AppSettings;
+#[cfg(test)]
+use crate::settings::ThemeChoice;
 use crate::stats::{ProcessProbe, VideoStats};
 use crate::video::{FrameSlot, Source, VideoConfig, VideoRunner};
 
@@ -250,6 +253,7 @@ fn run(args: Args, home: &Home) -> Result<i32> {
     }
     let saved = AppSettings::load(profile.dir());
     window.set_tone_mode(saved.tone_mode);
+    theme::wire(&window, saved.theme, profile.dir());
 
     // 영상 표시 성능 기록
     let stats = Arc::new(VideoStats::new());
@@ -533,6 +537,7 @@ fn read_audio(w: &AppWindow, dir: &std::path::Path) -> AudioMode {
         microphone: mic_name,
         speaker: spk_name,
         tone_mode: tone,
+        ..AppSettings::load(dir)
     }
     .save(dir);
     if let Some(model) = w.get_chat().as_any().downcast_ref::<VecModel<ChatLine>>() {
@@ -940,6 +945,12 @@ mod tests {
             let device = |mic, speaker| AudioMode::Device { mic, speaker };
             assert_eq!(read_audio(&w, &dir.0), device(None, None));
             assert_eq!(AppSettings::load(&dir.0).microphone, "");
+            // 통화를 시작하며 소리 장치를 저장해도 고른 테마는 그대로다
+            AppSettings {
+                theme: ThemeChoice::Dark,
+                ..AppSettings::default()
+            }
+            .save(&dir.0);
 
             w.set_mic_index(2);
             w.set_speaker_index(1);
@@ -948,6 +959,7 @@ mod tests {
                 microphone: "마이크 나".into(),
                 speaker: "스피커 가".into(),
                 tone_mode: false,
+                theme: ThemeChoice::Dark,
             };
             assert_eq!(AppSettings::load(&dir.0), want);
 

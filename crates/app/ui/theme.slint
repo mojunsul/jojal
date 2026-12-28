@@ -1,14 +1,21 @@
 // 색과 글자 크기. 확정한 디자인(이슈 #62)의 "색과 크기" 표를 그대로 옮긴 것이다.
-// 밝은 화면과 어두운 화면은 운영체제 설정을 따라 저절로 바뀐다.
+// 밝은 화면과 어두운 화면은 설정에서 고른다. 처음에는 운영체제를 따른다 (이슈 #187).
 
 import { Palette } from "std-widgets.slint";
 
+export enum ThemeMode { system, light, dark }
+
 export global Theme {
-    // 견본을 찍을 때 어두운 화면으로 고정한다.
-    in-out property <bool> force-dark;
-    // 친구 화면을 볼 때는 운영체제 설정과 상관없이 어둡게 한다.
+    // 설정에서 고른 것
+    in-out property <ThemeMode> mode;
+    // 친구 화면을 볼 때는 무엇을 골랐든 어둡게 한다.
     in-out property <bool> watching;
-    out property <bool> dark: root.force-dark || root.watching || Palette.color-scheme == ColorScheme.dark;
+    // 창이 이 값을 Palette.color-scheme에 넣어야 스크롤 막대와 메뉴도 같은 색이 된다. unknown은 운영체제를 따른다는 뜻이다.
+    out property <ColorScheme> forced: root.watching || root.mode == ThemeMode.dark ? ColorScheme.dark :
+        root.mode == ThemeMode.light ? ColorScheme.light : ColorScheme.unknown;
+    // Palette.color-scheme은 한 번 정하면 운영체제 값을 더 알려 주지 않는다. 그래서 Palette가 고른 바탕색으로 안다.
+    private property <color> ground: Palette.background;
+    out property <bool> dark: root.forced == ColorScheme.unknown ? root.ground.to-hsv().value < 0.5 : root.forced == ColorScheme.dark;
 
     // ── 바탕 ──
     out property <color> win: dark ? #191D1B : #FFFFFF;

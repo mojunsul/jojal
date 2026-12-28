@@ -7,6 +7,19 @@ use serde::{Deserialize, Serialize};
 
 const FILE: &str = "app.json";
 
+/// 화면을 밝게 할지 어둡게 할지.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    Light,
+    Dark,
+    /// 운영체제를 따른다.
+    /// 이 판이 모르는 테마도 이것으로 읽는다. 그래야 나머지 설정을 잃지 않는다.
+    #[default]
+    #[serde(other)]
+    System,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -15,6 +28,7 @@ pub struct AppSettings {
     /// 고른 스피커 이름 (비어 있으면 기본 장치)
     pub speaker: String,
     pub tone_mode: bool,
+    pub theme: ThemeChoice,
 }
 
 impl AppSettings {
@@ -63,6 +77,7 @@ mod tests {
             microphone: "USB 마이크".into(),
             speaker: String::new(),
             tone_mode: true,
+            theme: ThemeChoice::Dark,
         };
         s.save(&dir);
         assert_eq!(AppSettings::load(&dir), s);
@@ -92,6 +107,13 @@ mod tests {
         fs::write(dir.0.join(FILE), old).unwrap();
         let s = AppSettings::load(&dir.0);
         assert_eq!((s.microphone.as_str(), s.tone_mode), ("마이크", false));
+        assert_eq!(s.theme, ThemeChoice::System, "테마를 고를 수 없던 판");
+        // 다음 판이 새로 만든 테마를 모르더라도 나머지 설정은 읽는다
+        let new = r#"{"theme":"sepia","microphone":"마이크","tone_mode":true}"#;
+        fs::write(dir.0.join(FILE), new).unwrap();
+        let s = AppSettings::load(&dir.0);
+        assert_eq!((s.microphone.as_str(), s.tone_mode), ("마이크", true));
+        assert_eq!(s.theme, ThemeChoice::System);
         // 폴더를 만들 수 없어도 멈추지 않는다
         s.save(&dir.0.join(FILE));
         assert_eq!(AppSettings::load(&dir.0), s);

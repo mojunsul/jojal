@@ -261,6 +261,61 @@ export component Check inherits Rectangle {
     }
 }
 
+// 두세 개 가운데 하나를 고르는 칸. 모두 나란히 보인다. 키보드로는 왼쪽과 오른쪽으로 바꾼다.
+export component Choice inherits Rectangle {
+    in property <[string]> model;
+    in property <int> current-index;
+    in property <string> label;
+    callback picked(int);
+    function choose(i: int) {
+        if i >= 0 && i < root.model.length && i != root.current-index {
+            root.picked(i);
+        }
+    }
+
+    accessible-role: radio-group;
+    accessible-label: root.label;
+
+    height: 28px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.field-line;
+    background: Theme.field;
+
+    if focus.has-focus: FocusRing { }
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow || e.text == Key.UpArrow { root.choose(root.current-index - 1); return accept; }
+            if e.text == Key.RightArrow || e.text == Key.DownArrow { root.choose(root.current-index + 1); return accept; }
+            reject
+        }
+        for item[i] in root.model: Rectangle {
+            property <length> seat: (root.width - 4px) / root.model.length;
+            x: 2px + i * self.seat;
+            y: 2px;
+            width: self.seat;
+            height: root.height - 4px;
+            border-radius: 4px;
+            background: i == root.current-index ? Theme.on : area.has-hover ? Theme.hover : transparent;
+            accessible-role: radio-button;
+            accessible-label: item;
+            accessible-checkable: true;
+            accessible-checked: i == root.current-index;
+            accessible-action-default => { root.choose(i); }
+            Text {
+                text: item;
+                color: i == root.current-index ? Theme.ink : Theme.sub;
+                font-size: Theme.button;
+                font-weight: i == root.current-index ? 600 : 400;
+            }
+            area := TouchArea { clicked => { root.choose(i); } }
+        }
+    }
+}
+
 // 하나를 고르는 칸. 누르면 목록이 뜨고, 키보드 위아래로도 바꾼다.
 export component Picker inherits Rectangle {
     in property <[string]> model;

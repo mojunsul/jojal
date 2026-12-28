@@ -6,10 +6,10 @@
 //
 // 창은 하나다. 평소에는 친구 목록만 있고, 통화하면 오른쪽으로 넓어진다 (이슈 #175).
 
-import { ListView, AboutSlint } from "std-widgets.slint";
-import { Theme } from "theme.slint";
+import { ListView, AboutSlint, Palette } from "std-widgets.slint";
+import { Theme, ThemeMode } from "theme.slint";
 import { Birds, Head } from "birds.slint";
-import { Btn, BtnKind, Field, Check, Picker, IconBtn, Sheet } from "widgets.slint";
+import { Btn, BtnKind, Field, Check, Choice, Picker, IconBtn, Sheet } from "widgets.slint";
 import { Chrome, TitleBar, CaptionButtons } from "chrome.slint";
 import { ChatLine, PeerItem, FriendItem, SentItem, NoticeItem, ShareSource } from "data.slint";
 import { FriendPanel } from "friends.slint";
@@ -19,7 +19,7 @@ import { CallControls } from "controls.slint";
 import { CallToast } from "toast.slint";
 import { Heads, Numbers, SharePicker } from "share.slint";
 
-export { CallToast, Theme, Birds, Chrome, ChatLine, PeerItem, FriendItem, SentItem, NoticeItem }
+export { CallToast, Palette, Theme, ThemeMode, Birds, Chrome, ChatLine, PeerItem, FriendItem, SentItem, NoticeItem }
 
 component SectionTitle inherits Text {
     color: Theme.sub;
@@ -56,6 +56,15 @@ export component AppWindow inherits Window {
     // 창 폭을 맞춘다 (src/frame.rs)
     callback fit-window(bool);
     changed expanded => { root.fit-window(root.expanded); }
+    // 설정에서 테마를 골랐다 (src/theme.rs)
+    callback theme-picked(ThemeMode);
+    // 정해 둔 밝기가 바뀌었다. 운영체제가 그리는 창 단추도 맞춘다.
+    callback theme-forced(ColorScheme);
+    private property <ColorScheme> forced: Theme.forced;
+    changed forced => {
+        Palette.color-scheme = root.forced;
+        root.theme-forced(root.forced);
+    }
     // 상태 줄에 쓰던 말을 목록 아래에 잠깐 보여 준다.
     private property <bool> note-shown;
     changed status-text => {
@@ -565,6 +574,20 @@ export component AppWindow inherits Window {
             color: Theme.stop-ink;
             font-size: Theme.small;
             wrap: word-wrap;
+        }
+        Rectangle { height: 14px; }
+        SectionTitle { text: "테마"; }
+        HorizontalLayout {
+            padding-top: 6px;
+            Choice {
+                label: "테마";
+                model: ["시스템", "라이트", "다크"];
+                current-index: Theme.mode == ThemeMode.light ? 1 : Theme.mode == ThemeMode.dark ? 2 : 0;
+                picked(i) => {
+                    Theme.mode = i == 1 ? ThemeMode.light : i == 2 ? ThemeMode.dark : ThemeMode.system;
+                    root.theme-picked(Theme.mode);
+                }
+            }
         }
         Rectangle { height: 14px; }
         SectionTitle { text: "차단한 사람"; }

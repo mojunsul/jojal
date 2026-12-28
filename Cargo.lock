@@ -2815,6 +2815,7 @@ dependencies = [
  "env_logger",
  "glow",
  "i-slint-backend-testing",
+ "i-slint-core",
  "jojal-core",
  "jojal-signaling",
  "log",
