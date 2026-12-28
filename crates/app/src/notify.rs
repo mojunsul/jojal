@@ -133,6 +133,15 @@ pub mod tests {
         false
     }
 
+    /// 이 제목으로 띄운 알림들의 제목과 내용. 제목이 비어 있으면 모두.
+    pub fn shown(title: &str) -> Vec<(String, String)> {
+        let all = SHOWN.lock().unwrap();
+        all.iter()
+            .filter(|(t, _, _)| title.is_empty() || t == title)
+            .map(|(t, b, _)| (t.clone(), b.clone()))
+            .collect()
+    }
+
     #[test]
     fn a_call_makes_only_a_sound_when_its_window_is_up() {
         on_ui(|| {

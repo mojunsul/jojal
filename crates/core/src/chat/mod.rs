@@ -18,7 +18,7 @@ pub(crate) mod talks;
 
 use jojal_protocol::PublicKey;
 
-pub use store::{Message, Page, MAX_PENDING, MAX_TEXT_BYTES};
+pub use store::{check_text, Message, Page, MAX_PENDING, MAX_TEXT_BYTES};
 
 /// 친구 한 명과의 대화에 일어나는 일.
 #[derive(Debug, Clone, PartialEq, Eq)]

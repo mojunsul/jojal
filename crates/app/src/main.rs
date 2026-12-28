@@ -31,6 +31,7 @@ mod sample;
 mod settings;
 mod share;
 mod stats;
+mod talk;
 #[cfg(test)]
 mod testing;
 mod theme;
@@ -319,6 +320,7 @@ fn run(args: Args, home: &Home) -> Result<i32> {
         wire_call(&window, &commands, &profile);
         share::wire(&window, &commands, rt.handle());
         friends::wire(&window, &lobby, &commands);
+        talk::wire(&window, lobby.clone());
         notify::prepare(&window);
         Some((commands, task))
     };

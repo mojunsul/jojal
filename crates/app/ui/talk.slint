@@ -1,0 +1,227 @@
+// 통화 밖에서 친구와 나누는 대화 (이슈 #195). 말 한 줄의 모양은 통화 중 채팅과 같다.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Btn, BtnKind, IconBtn, Field } from "widgets.slint";
+import { ChatLine } from "data.slint";
+import { Line } from "chat.slint";
+
+export component TalkPanel inherits Rectangle {
+    in property <string> friend;
+    in property <[ChatLine]> lines;
+    // 더 오래된 말이 있는지
+    in property <bool> more;
+    // 위로 많이 올라가서 최근 말을 화면에서 뺐는지
+    in property <bool> cut;
+    // 앞에 오래된 말을 붙일 때마다 바뀐다. 그때는 보던 자리를 지킨다.
+    in property <int> grown;
+    // 맨 아래로 내릴 때마다 바뀐다.
+    in property <int> to-end;
+    // 못 보낸 말이 왜 기다리는지 (평소에는 빈 글)
+    in property <string> hint;
+    in-out property <bool> asking;
+    // 통화 중에는 채팅 자리에 뜨므로 이름과 닫기가 여기 있다
+    in property <bool> titled;
+    // 아래에 있지 않을 때 새 말이 왔는지
+    in-out property <bool> news;
+    callback send(string) -> bool;
+    callback older();
+    callback latest();
+    callback clear();
+    callback close();
+
+    out property <bool> at-end: true;
+    public function focus-input() { input.focus(); }
+
+    background: Theme.win;
+    VerticalLayout {
+        if root.titled: HorizontalLayout {
+            height: 36px;
+            padding-left: 16px;
+            padding-right: 8px;
+            Text {
+                text: root.friend;
+                color: Theme.ink;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            VerticalLayout {
+                alignment: center;
+                IconBtn {
+                    icon: @image-url("icons/x.svg");
+                    icon-size: 12px;
+                    label: "통화 채팅으로 돌아가기";
+                    clicked => { root.close(); }
+                }
+            }
+        }
+        Text {
+            height: 26px;
+            text: "대화는 이 컴퓨터에만 저장돼요.";
+            color: Theme.sub;
+            font-size: Theme.small;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 60px;
+            clip: true;
+            if root.lines.length == 0 && !root.more: Text {
+                text: "아직 나눈 말이 없어요";
+                color: Theme.sub;
+            }
+            list := ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.width;
+                content-height: max(self.visible-height, all.preferred-height);
+
+                property <length> old-height;
+                property <int> grown: root.grown;
+                property <int> kept;
+                property <int> down: root.to-end;
+                // 맨 아래까지 남은 길이
+                property <length> below: self.content-height + self.content-y - self.visible-height;
+
+                // 앞에 오래된 말이 붙는 동안 지킬, 맨 아래까지의 길이. 줄의 높이가 몇 번에 나뉘어
+                // 정해지므로 잠깐 동안 계속 맞춘다. 지킬 것이 없으면 음수다.
+                property <length> keep: -1px;
+                Timer {
+                    interval: 200ms;
+                    running: list.keep >= 0px;
+                    triggered => { list.keep = -1px; }
+                }
+                function hold() {
+                    if self.kept != self.grown {
+                        self.kept = self.grown;
+                        self.keep = max(0px, self.old-height + self.content-y - self.visible-height);
+                    }
+                }
+                function bottom() { self.content-y = min(0px, self.visible-height - self.content-height); }
+                init => {
+                    self.kept = root.grown;
+                    self.old-height = self.content-height;
+                    self.bottom();
+                }
+                changed content-height => {
+                    self.hold();
+                    if self.keep >= 0px {
+                        self.content-y = min(0px, self.visible-height - self.content-height + self.keep);
+                    } else if root.at-end {
+                        self.bottom();
+                    }
+                    self.old-height = self.content-height;
+                }
+                changed grown => { self.hold(); }
+                changed visible-height => { if root.at-end { self.bottom(); } }
+                changed down => {
+                    root.at-end = true;
+                    self.keep = -1px;
+                    self.bottom();
+                }
+                changed content-y => {
+                    // 길이가 바뀌는 중이면 위에서 자리를 맞춘 다음에 본다.
+                    if self.old-height == self.content-height {
+                        root.at-end = self.below < 24px;
+                        if root.at-end { root.news = false; }
+                        if self.keep >= 0px { self.keep = max(0px, self.below); }
+                    }
+                    if self.content-y > -240px && root.more { root.older(); }
+                }
+                all := VerticalLayout {
+                    width: list.width;
+                    height: list.content-height;
+                    alignment: end;
+                    padding-top: 6px;
+                    for line[i] in root.lines: VerticalLayout {
+                        if line.day != "": HorizontalLayout {
+                            height: 34px;
+                            padding-left: 16px;
+                            padding-right: 16px;
+                            padding-top: 6px;
+                            spacing: 10px;
+                            Rectangle { Rectangle { height: 1px; background: Theme.hair; } }
+                            Text {
+                                text: line.day;
+                                color: Theme.sub;
+                                font-size: Theme.small;
+                                vertical-alignment: center;
+                                horizontal-stretch: 0;
+                            }
+                            Rectangle { Rectangle { height: 1px; background: Theme.hair; } }
+                        }
+                        Line {
+                            line: line;
+                            top: i == 0 || line.day != "";
+                        }
+                    }
+                }
+            }
+            if root.cut || !root.at-end: Btn {
+                x: (parent.width - self.width) / 2;
+                y: parent.height - self.height - 8px;
+                width: self.preferred-width;
+                text: root.news ? "새 말 보기" : "최근 말로";
+                kind: root.news ? BtnKind.go : BtnKind.plain;
+                clicked => { root.latest(); }
+            }
+            if root.asking: Rectangle {
+                y: 8px;
+                width: min(question.preferred-width, root.width - 24px);
+                height: 40px;
+                border-radius: 9px;
+                border-width: 1px;
+                border-color: Theme.edge;
+                background: Theme.pop;
+                TouchArea { }
+                question := HorizontalLayout {
+                    padding: 8px;
+                    padding-left: 14px;
+                    spacing: 8px;
+                    Text {
+                        text: "대화를 모두 지울까요? 친구 쪽에는 남아요.";
+                        color: Theme.ink;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Btn {
+                        text: "취소";
+                        clicked => { root.asking = false; }
+                    }
+                    Btn {
+                        text: "지우기";
+                        kind: BtnKind.stop;
+                        clicked => {
+                            root.asking = false;
+                            root.clear();
+                        }
+                    }
+                }
+            }
+        }
+        if root.hint != "": Text {
+            height: 20px;
+            text: root.hint;
+            color: Theme.sub;
+            font-size: Theme.small;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        HorizontalLayout {
+            padding: 16px;
+            padding-top: 12px;
+            padding-bottom: 14px;
+            input := Field {
+                height: 32px;
+                label: "메시지";
+                placeholder-text: root.friend + " 님에게 메시지 보내기";
+                accepted(text) => {
+                    if root.send(text) { self.text = ""; }
+                }
+            }
+        }
+    }
+}
