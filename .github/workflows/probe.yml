@@ -18,15 +18,14 @@ jobs:
         timeout-minutes: 12
   # 이름을 check로 둬야 main이 저장한 빌드 캐시를 읽는다.
   check:
-    name: ${{ matrix.part }}
+    name: ${{ matrix.run }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { part: app, os: macos-latest }
-          - { part: app-check, os: macos-latest }
-          - { part: linux-asan, os: ubuntu-latest }
+          - { part: app, run: variants, os: macos-latest }
+          - { part: app, run: gmalloc, os: macos-latest }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -45,5 +44,5 @@ jobs:
           sudo bash llvm.sh 21
           echo "CC=clang-21" >> "$GITHUB_ENV"
           echo "CXX=clang++-21" >> "$GITHUB_ENV"
-      - run: PART=${{ matrix.part }} bash .github/probe/run.sh
+      - run: PART=${{ matrix.part }} RUN=${{ matrix.run }} bash .github/probe/run.sh
         timeout-minutes: 30

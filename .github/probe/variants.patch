@@ -1,0 +1,60 @@
+diff --git a/crates/app/src/gpu_video.rs b/crates/app/src/gpu_video.rs
+index 56d1659..bf3f44e 100644
+--- a/crates/app/src/gpu_video.rs
++++ b/crates/app/src/gpu_video.rs
+@@ -193,6 +193,8 @@ pub fn on_render(window: &Weak<AppWindow>, state: &RenderingState, api: &Graphic
+         }
+         RenderingState::BeforeRendering => {
+             if let Some(w) = window.upgrade() {
++                #[cfg(target_os = "macos")]
++                probe_before_rendering(&w);
+                 s.convert_waiting(&w);
+             }
+         }
+@@ -392,3 +394,27 @@ mod tests {
+         });
+     }
+ }
++
++/// 임시: 그리기 직전 창 크기를 적고, JOJAL_PROBE=update면 OpenGL에 창이 바뀌었다고 다시 알린다.
++#[cfg(target_os = "macos")]
++#[allow(unsafe_code)]
++fn probe_before_rendering(w: &AppWindow) {
++    use objc2::{class, msg_send, runtime::AnyObject};
++    thread_local!(static LAST: RefCell<(u32, u32, u32)> = RefCell::default());
++    let size = w.window().size();
++    LAST.with_borrow_mut(|last| {
++        last.2 += 1;
++        if (last.0, last.1) != (size.width, size.height) {
++            eprintln!("SIZE {}x{} -> {}x{} at frame {}", last.0, last.1, size.width, size.height, last.2);
++            (last.0, last.1) = (size.width, size.height);
++        }
++    });
++    if std::env::var("JOJAL_PROBE").is_ok_and(|v| v == "update") {
++        unsafe {
++            let gl: *mut AnyObject = msg_send![class!(NSOpenGLContext), currentContext];
++            if !gl.is_null() {
++                let _: () = msg_send![gl, update];
++            }
++        }
++    }
++}
+diff --git a/crates/app/src/main.rs b/crates/app/src/main.rs
+index 7a065f3..b9aca7d 100644
+--- a/crates/app/src/main.rs
++++ b/crates/app/src/main.rs
+@@ -663,9 +663,11 @@ fn run_bench(
+     });
+     window.invoke_set_video(true);
+     // 잴 때마다, 화면을 바꾼 뒤에도 같은 크기로 잰다.
+-    window
+-        .window()
+-        .set_size(slint::LogicalSize::new(1280.0, 780.0));
++    if !std::env::var("JOJAL_PROBE").is_ok_and(|v| v == "nosize") {
++        window
++            .window()
++            .set_size(slint::LogicalSize::new(1280.0, 780.0));
++    }
+     window.show().context("창을 띄우지 못했어요")?;
+ 
+     /// 잰 숫자, GPU에서 색을 바꿨는지, 색 차이

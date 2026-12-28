@@ -40,14 +40,17 @@ static GLuint shader(GLenum kind, const char *src) {
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    BOOL window = argc > 1 && !strcmp(argv[1], "window");
+    BOOL window = argc > 1 && strcmp(argv[1], "fbo");
+    BOOL resize = window && !strncmp(argv[1], "resize", 6);
+    BOOL tell = window && !strcmp(argv[1], "resize-update");
     int seconds = argc > 2 ? atoi(argv[2]) : 20;
     NSOpenGLPixelFormatAttribute attrs[] = {NSOpenGLPFAOpenGLProfile, NSOpenGLProfileVersion3_2Core,
         NSOpenGLPFAColorSize, 24, NSOpenGLPFAAlphaSize, 8, NSOpenGLPFAStencilSize, 8,
         NSOpenGLPFADoubleBuffer, NSOpenGLPFAAllowOfflineRenderers, 0};
     NSOpenGLPixelFormat *format = [[NSOpenGLPixelFormat alloc] initWithAttributes:attrs];
     NSOpenGLContext *gl = [[NSOpenGLContext alloc] initWithFormat:format shareContext:nil];
-    const int W = 1100, H = 642;
+    int W = 1100, H = 642;
+    NSWindow *win = nil;
     if (window) {
       [NSApplication sharedApplication];
       [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
@@ -55,6 +58,9 @@ int main(int argc, char **argv) {
           styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
       [NSApp finishLaunching];
       [w makeKeyAndOrderFront:nil];
+      [w.contentView setWantsBestResolutionOpenGLSurface:YES];
+      [w.contentView setWantsLayer:YES];
+      win = w;
       [gl setView:w.contentView];
     }
     [gl makeCurrentContext];
@@ -105,6 +111,13 @@ int main(int argc, char **argv) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1920, 1080, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
         free(rgba);
+        if (resize && frames % 20 == 10) {
+          W = W == 1100 ? 700 : 1100;
+          [win setContentSize:NSMakeSize(W, H)];
+          if (tell) [gl update];
+        }
+        glViewport(0, 0, W, H);
+        glClearColor(0xED / 255.0, 0xF2 / 255.0, 0xEF / 255.0, 1);
         glClear(GL_COLOR_BUFFER_BIT);
         glDrawArrays(GL_TRIANGLES, 0, 3);
         if (window) {
