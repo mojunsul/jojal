@@ -1,11 +1,11 @@
 ; Windows 설치 파일 Jojal-windows-setup.exe를 만든다 (Inno Setup 6).
 ;   ISCC.exe /DBuild="2026-12-29 abc1234" packaging\windows\jojal.iss
-; target\installer에 Jojal.exe와 THIRD-PARTY-LICENSES.txt를 넣어 두고 돌리면 저장소 맨 위에 생긴다.
+; target\zip\Jojal에 Jojal.exe와 THIRD-PARTY-LICENSES.txt를 넣어 두고 돌리면 저장소 맨 위에 생긴다.
 ;
 ; 지금 로그인한 사람에게만 설치해서 관리자 확인 창이 뜨지 않는다.
 ; 신원과 친구 목록(%APPDATA%\jojal)은 만들지도 지우지도 않는다. 새 판을 설치하거나 지웠다 다시 설치해도 이어진다.
 
-#define Source "..\..\target\installer"
+#define Source "..\..\target\zip\Jojal"
 #define Exe Source + "\Jojal.exe"
 #define Version GetVersionNumbersString(Exe)
 #ifndef Build
