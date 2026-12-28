@@ -18,11 +18,15 @@
 // Windows에서 더블클릭했을 때 검은 터미널 창이 함께 뜨지 않게 한다.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod birds;
 mod call;
 mod desktop;
 mod friends;
 mod gpu_video;
+#[cfg(test)]
+mod look;
 mod notify;
+mod sample;
 mod settings;
 mod share;
 mod stats;
@@ -79,6 +83,18 @@ struct Args {
     /// 영상 시험에 쓸 영상
     #[arg(long, value_enum, default_value_t = Source::Synthetic)]
     source: Source,
+
+    /// 디자인을 볼 때 쓰는 견본 화면을 띄운다. 서버에 접속하지 않고 아무것도 저장하지 않는다
+    #[arg(long, value_enum, conflicts_with_all = ["bench", "test_person"])]
+    sample: Option<sample::Sample>,
+
+    /// 견본을 어두운 화면으로 띄운다
+    #[arg(long, requires = "sample")]
+    dark: bool,
+
+    /// 견본 화면을 BMP 그림으로 저장하고 끝낸다
+    #[arg(long, requires = "sample")]
+    snapshot: Option<PathBuf>,
 
     /// 재는 시간 (초, 예열 2초 제외)
     #[arg(long, default_value_t = 15)]
@@ -154,6 +170,18 @@ const WARMUP: Duration = Duration::from_secs(2);
 fn main() {
     desktop::attach_terminal();
     let args = Args::parse();
+    if let Some(sample) = args.sample {
+        desktop::log_to_terminal();
+        let shown = select_renderer(args.renderer)
+            .and_then(|_| sample::run(sample, args.dark, args.snapshot.as_deref(), args.seconds));
+        std::process::exit(match shown {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("오류: {e:#}");
+                1
+            }
+        });
+    }
     let result = open_home(&args).and_then(|home| {
         if args.bench {
             desktop::log_to_terminal();
@@ -211,6 +239,7 @@ fn run(args: Args, home: &Home) -> Result<i32> {
     let identity = Arc::new(identity);
 
     let window = AppWindow::new().context("창을 만들지 못했어요")?;
+    birds::wire(&window);
     window.set_chat(ModelRc::new(VecModel::<ChatLine>::default()));
 
     if home.person > 1 {
@@ -774,6 +803,14 @@ mod tests {
         assert!(fails(&["--bench", "--test-person"]));
         assert!(fails(&["--fps", "0"]) && fails(&["--fps", "241"]));
         assert!(!fails(&["--renderer", "software", "--source", "loopback"]));
+        assert!(fails(&["--dark"]) && fails(&["--snapshot", "a.bmp"]));
+        assert!(!fails(&[
+            "--sample",
+            "home",
+            "--dark",
+            "--snapshot",
+            "a.bmp"
+        ]));
     }
 
     #[test]

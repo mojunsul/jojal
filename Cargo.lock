@@ -2814,6 +2814,7 @@ dependencies = [
  "clap",
  "env_logger",
  "glow",
+ "i-slint-backend-testing",
  "jojal-core",
  "jojal-signaling",
  "log",

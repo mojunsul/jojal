@@ -2,9 +2,13 @@
 //! Windows에서는 실행 파일에 아이콘과 이름도 넣는다.
 
 fn main() {
+    // 시험은 단추를 이름으로 찾는다. 그러려면 이름표가 필요한데, 받는 앱(release)에는 넣지 않는다.
+    let for_tests = std::env::var("PROFILE").as_deref() == Ok("debug");
     slint_build::compile_with_config(
         "ui/app.slint",
-        slint_build::CompilerConfiguration::new().with_style("fluent-dark".into()),
+        slint_build::CompilerConfiguration::new()
+            .with_style("fluent".into())
+            .with_debug_info(for_tests),
     )
     .expect("ui/app.slint 컴파일 실패");
 

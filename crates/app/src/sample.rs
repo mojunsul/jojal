@@ -1,0 +1,236 @@
+//! 견본 화면: 꾸며 낸 친구들로 화면을 채워 창을 띄우거나 그림으로 저장한다.
+//!
+//! 디자인을 볼 때만 쓴다 (`--sample home --snapshot home.bmp`). 서버에 접속하지 않고
+//! 신원 키, 친구 목록, 설정을 읽거나 쓰지 않는다.
+
+use std::path::Path;
+use std::rc::Rc;
+use std::time::Duration;
+
+use anyhow::{ensure, Context, Result};
+use jojal_core::lobby::{FriendStatus, LobbyState, Person};
+use jojal_core::protocol::Tag;
+use jojal_core::{Handle, Identity, PublicKey};
+use slint::{ComponentHandle, Global, Model, ModelRc, VecModel};
+
+use crate::friends::{self, CallView};
+use crate::{birds, AppWindow, ChatLine, PeerItem, Theme};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Sample {
+    /// 평소: 친구 목록과 친구 요청
+    Home,
+    /// 네 명과 통화 중
+    Call,
+}
+
+fn key() -> Result<PublicKey> {
+    Ok(Identity::generate()?.public_key())
+}
+
+/// 친구 이름, 켜져 있는지, 새 번호
+const FRIENDS: [(&str, bool, i32); 8] = [
+    ("지우", true, 1),
+    ("harin", true, 2),
+    ("민재", true, 3),
+    ("도윤", true, 4),
+    ("yuna", true, 5),
+    ("서준", false, 6),
+    ("오리너구리", false, 9),
+    ("박감자", false, 8),
+];
+
+fn lobby(requests: &[&str]) -> Result<LobbyState> {
+    let friends = FRIENDS.iter().map(|(name, online, _)| {
+        let key = key()?;
+        Ok(FriendStatus {
+            name: (*name).into(),
+            key,
+            tag: Tag::of(&key),
+            online: *online,
+        })
+    });
+    let requests = requests.iter().map(|name| {
+        let key = key()?;
+        Ok(Person {
+            key,
+            handle: Handle::of(&key, name)?,
+            introduced_by: None,
+        })
+    });
+    Ok(LobbyState {
+        me: Handle::of(&key()?, "동균")?,
+        nickname_chosen: true,
+        friends: friends.collect::<Result<_>>()?,
+        requests: requests.collect::<Result<_>>()?,
+        introductions: vec![],
+        sent: vec![],
+        blocked: vec![],
+        connected: true,
+    })
+}
+
+/// 시안과 견주기 쉽게 새 색을 시안과 똑같이 맞춘다 (진짜 앱은 태그로 정한다).
+fn same_birds_as_the_design(w: &AppWindow) {
+    let friends = w.get_friends();
+    for i in 0..friends.row_count() {
+        let Some(mut f) = friends.row_data(i) else {
+            continue;
+        };
+        if let Some((_, _, bird)) = FRIENDS.iter().find(|(n, _, _)| f.name == *n) {
+            f.bird = *bird;
+            friends.set_row_data(i, f);
+        }
+    }
+}
+
+fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
+    Rc::new(VecModel::from(items)).into()
+}
+
+/// 창을 견본으로 채운다.
+pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
+    let call = match sample {
+        Sample::Home => CallView::default(),
+        Sample::Call => CallView {
+            in_call: true,
+            members: ["지우", "harin", "민재", "도윤"].map(String::from).into(),
+            ringing: vec![],
+        },
+    };
+    let requests: &[&str] = if sample == Sample::Home {
+        &["나은"]
+    } else {
+        &[]
+    };
+    friends::render(w, &lobby(requests)?, &call, &[]);
+    same_birds_as_the_design(w);
+    if sample == Sample::Call {
+        w.set_call_phase("in-call".into());
+        w.set_status_text("4명과 통화 중".into());
+        w.set_peer_connected(true);
+        w.set_chat_ready(true);
+        let peer = |(i, name): (usize, &String)| PeerItem {
+            name: name.as_str().into(),
+            bird: i as i32 + 1,
+            state_text: if i == 3 { "연결하는 중" } else { "" }.into(),
+            connected: i != 3,
+            sharing: false,
+            secure: i != 3,
+        };
+        w.set_peers(model(call.members.iter().enumerate().map(peer).collect()));
+        let line = |who: &str, text: &str| ChatLine {
+            who: who.into(),
+            text: text.into(),
+            mine: who == "나",
+        };
+        w.set_chat(model(vec![
+            line("나", "지금 화면에 15번째 줄?"),
+            line("지우", "ㅇㅇ 거기"),
+            line("민재", "아 나도 넣을 때 했네"),
+            line("민재", "ㅋㅋㅋ 이러니까 안 되지"),
+            line("도윤", "나 물 좀 떠올게"),
+            line("harin", "오 통과"),
+        ]));
+    }
+    Ok(())
+}
+
+/// 견본 창을 띄운다. `snapshot`이 있으면 그림으로 저장하고 닫고, 없으면 `seconds`초 동안 열어 둔다.
+pub fn run(sample: Sample, dark: bool, snapshot: Option<&Path>, seconds: u64) -> Result<i32> {
+    let window = AppWindow::new().context("창을 만들지 못했어요")?;
+    birds::wire(&window);
+    if dark {
+        Theme::get(&window).set_force_dark(true);
+    }
+    fill(&window, sample)?;
+    window.show().context("창을 띄우지 못했어요")?;
+    let wait = Duration::from_secs(if snapshot.is_some() { 1 } else { seconds });
+    slint::Timer::single_shot(wait, || {
+        let _ = slint::quit_event_loop();
+    });
+    slint::run_event_loop_until_quit().context("화면 실행 실패")?;
+    if let Some(path) = snapshot {
+        let shot = window
+            .window()
+            .take_snapshot()
+            .context("그림을 찍지 못했어요")?;
+        save_bmp(path, shot.width(), shot.height(), shot.as_bytes())?;
+    }
+    let _ = window.hide();
+    Ok(0)
+}
+
+/// RGBA 그림을 24비트 BMP로 저장한다.
+fn save_bmp(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+    let row = (width as usize * 3).next_multiple_of(4);
+    let size = 54 + row * height as usize;
+    ensure!(
+        rgba.len() == (width * height * 4) as usize,
+        "그림 크기가 안 맞아요"
+    );
+    let mut out = Vec::with_capacity(size);
+    out.extend(b"BM");
+    for v in [
+        size as u32,
+        0,
+        54,
+        40,
+        width,
+        height,
+        1 | 24 << 16,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ] {
+        out.extend(v.to_le_bytes());
+    }
+    for line in rgba.chunks_exact(width as usize * 4).rev() {
+        let start = out.len();
+        for p in line.as_chunks::<4>().0 {
+            out.extend([p[2], p[1], p[0]]);
+        }
+        out.resize(start + row, 0);
+    }
+    std::fs::write(path, out).with_context(|| format!("그림 저장 실패: {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{on_ui, window, TempDir};
+
+    #[test]
+    fn every_sample_fills_the_screen() {
+        use clap::ValueEnum;
+        on_ui(|| {
+            for sample in Sample::value_variants() {
+                let w = window();
+                fill(&w, *sample).unwrap();
+                assert_eq!(w.get_friends().row_count(), FRIENDS.len(), "{sample:?}");
+            }
+        });
+    }
+
+    #[test]
+    fn pictures_are_saved_the_right_way_up() {
+        let dir = TempDir::new();
+        let path = dir.0.join("a.bmp");
+        // 위 줄: 빨강, 초록, 파랑. 아래 줄: 검정
+        let mut px = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255];
+        px.extend([0, 0, 0, 255].repeat(3));
+        save_bmp(&path, 3, 2, &px).unwrap();
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(b.len(), 54 + 12 * 2);
+        assert_eq!(&b[54..66], [0; 12], "BMP는 아래 줄부터 적는다");
+        assert_eq!(
+            &b[66..75],
+            [0, 0, 255, 0, 255, 0, 255, 0, 0],
+            "파랑, 초록, 빨강 순서"
+        );
+        assert!(save_bmp(&path, 4, 2, &px).is_err());
+    }
+}
