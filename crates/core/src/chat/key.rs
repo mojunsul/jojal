@@ -172,10 +172,13 @@ mod tests {
             fs::write(dir.path().join(FILE), "깨짐").unwrap();
             let key = ChatKey::load_or_create(&profile, &me).unwrap();
             assert_eq!(ChatKey::load_or_create(&profile, &me).unwrap(), key);
+            // 또 깨져도 먼저 옮겨 둔 것을 덮어쓰지 않는다
+            fs::write(dir.path().join(FILE), "깨짐").unwrap();
+            assert_ne!(ChatKey::load_or_create(&profile, &me).unwrap(), key);
             let kept = fs::read_dir(dir.path())
                 .unwrap()
                 .filter(|e| fs::read(e.as_ref().unwrap().path()).unwrap() == "깨짐".as_bytes());
-            assert_eq!(kept.count(), 1, "깨진 파일은 지우지 않는다");
+            assert_eq!(kept.count(), 2, "깨진 파일은 지우지 않는다");
         }
 
         #[test]
@@ -183,7 +186,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             // 폴더라서 읽을 수 없다
             fs::create_dir(dir.path().join(FILE)).unwrap();
-            assert!(ChatKey::load_or_create(&Profile::at(dir.path()), &me()).is_err());
+            let err = ChatKey::load_or_create(&Profile::at(dir.path()), &me()).unwrap_err();
+            assert!(format!("{err:#}").contains("읽기 실패"), "{err:#}");
         }
     }
 
