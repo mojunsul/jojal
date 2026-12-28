@@ -514,7 +514,19 @@ async fn full_hd_share_uses_the_right_codec_under_bitrate_cap() {
 #[cfg(not(target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dragging_a_window_keeps_the_frame_rate() {
-    let (a, mut b) = connected_pair("drag-room").await;
+    drag_and_count("drag-room", 1920, 1080, 30).await;
+}
+
+/// 60fps에서는 찍는 데 걸리는 시간이 장마다 몇 ms만 달라도 티가 난다. 그래도 버리는 장이 없어야 한다.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uneven_capture_loses_no_frames() {
+    drag_and_count("uneven-room", 1280, 720, 60).await;
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn drag_and_count(room: &str, width: u32, height: u32, fps: u32) {
+    let (a, mut b) = connected_pair(room).await;
     if b.video.is_none() {
         b.wait("B 영상 자리", 10, |e| {
             matches!(e, CallEvent::RemoteVideo { .. })
@@ -531,11 +543,8 @@ async fn dragging_a_window_keeps_the_frame_rate() {
     });
     a.handle
         .start_share(CaptureConfig {
-            target: CaptureTarget::MovingWindow {
-                width: 1920,
-                height: 1080,
-            },
-            ..pattern(1920, 1080, 30)
+            target: CaptureTarget::MovingWindow { width, height },
+            ..pattern(width, height, fps)
         })
         .unwrap();
     // 대역폭 추정이 올라갈 시간을 준 뒤 6초 동안 찍은 장과 받은 장을 견준다. 느린 CI 기기에서는
@@ -556,7 +565,7 @@ async fn dragging_a_window_keeps_the_frame_rate() {
     );
     assert!(captured > 0);
     assert!(
-        received * 10 >= captured * 8,
+        received * 10 >= captured * 9,
         "6초 동안 {captured}장을 찍어 {received}장만 받음"
     );
     drain.abort();
