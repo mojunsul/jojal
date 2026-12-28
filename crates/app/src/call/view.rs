@@ -2,7 +2,7 @@
 
 use i_slint_backend_testing::ElementHandle;
 use slint::platform::{Key, WindowEvent};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, LogicalPosition};
 
 use super::*;
 use crate::testing::{find, find_all, log, on_ui, pump, shows, wait_until, window};
@@ -83,6 +83,34 @@ fn one_to_seven_birds_sit_on_the_wire() {
             }
             w.hide().unwrap();
         }
+    });
+}
+
+#[test]
+fn a_name_makes_room_for_its_menu() {
+    on_ui(|| {
+        let w = call_with(7);
+        let name = || {
+            let mut all = ElementHandle::find_by_element_id(&w, "Perch::name");
+            area(&all.nth(6).unwrap())
+        };
+        let before = name();
+        let (left, _, width, _) = wire(&w);
+        let seat = left + width / 7.0 * 6.5;
+        assert!(
+            (before.0 + before.2 / 2.0 - seat).abs() < 1.0,
+            "이름은 새 아래 가운데"
+        );
+        // 사람을 가리키면 단추가 나오고, 이름과 겹치지 않는다.
+        let at = LogicalPosition::new(seat, before.1);
+        w.window()
+            .dispatch_event(WindowEvent::PointerMoved { position: at });
+        pump();
+        let menu = find(&w, "사랑 메뉴");
+        let (x, _, menu_width, _) = area(&menu);
+        let now = name();
+        assert!(menu.computed_opacity() > 0.9);
+        assert!(now.0 + now.2 <= x && x + menu_width <= left + width);
     });
 }
 

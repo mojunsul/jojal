@@ -17,6 +17,10 @@ component Perch inherits Rectangle {
 
     property <string> doing: root.person.state-text != "" ? root.person.state-text : root.person.sharing ? "화면 공유 중" : "";
 
+    property <bool> menu-focused;
+    property <bool> menu-hovered;
+    property <bool> menu-shown: root.has-menu && (over.has-hover || root.menu-focused || root.menu-hovered);
+
     accessible-role: list-item;
     accessible-label: root.person.name + (root.doing != "" ? ", " + root.doing : "");
 
@@ -30,9 +34,11 @@ component Perch inherits Rectangle {
             opacity: root.person.connected ? 1 : 0.34;
         }
         name := Text {
-            x: (parent.width - self.width) / 2;
+            // 자리가 좁으면 단추가 나올 때만 이름이 왼쪽으로 비켜 준다.
+            property <length> room: parent.width - (root.menu-shown ? 36px : 8px);
+            x: min((parent.width - self.width) / 2, 4px + self.room - self.width);
             y: root.name-y;
-            width: min(self.preferred-width, parent.width - 60px);
+            width: min(self.preferred-width, self.room);
             text: root.person.name;
             color: Theme.sky-ink;
             font-weight: 600;
@@ -57,7 +63,9 @@ component Perch inherits Rectangle {
                 tint: Theme.sky-ink;
                 back: #FFFFFF47;
                 hover-back: #FFFFFF6B;
-                opacity: over.has-hover || self.has-hover || self.has-focus ? 1 : 0;
+                opacity: root.menu-shown ? 1 : 0;
+                changed has-focus => { root.menu-focused = self.has-focus; }
+                changed has-hover => { root.menu-hovered = self.has-hover; }
                 clicked => { menu.show({ x: self.x, y: self.y + self.height + 2px }); }
             }
             Menu {
