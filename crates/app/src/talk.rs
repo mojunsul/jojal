@@ -208,13 +208,21 @@ fn send(w: &AppWindow, text: &str) -> bool {
         w.set_talk_hint(e.to_string().into());
         return false;
     }
-    TALKS.with_borrow(|t| {
+    let sent = TALKS.with_borrow(|t| {
         let (Some(o), Some(lobby)) = (&t.open, &t.lobby) else {
             return false;
         };
-        lobby.send_chat(o.key, text);
-        true
-    })
+        // 기록을 열지 못했으면 쓴 말이 갈 곳이 없다.
+        if o.loaded {
+            lobby.send_chat(o.key, text);
+        }
+        o.loaded
+    });
+    if !sent {
+        // 다시 열어 본다. 못 열면 까닭이 안내로 뜬다.
+        latest(w);
+    }
+    sent
 }
 
 fn older(_: &AppWindow) {

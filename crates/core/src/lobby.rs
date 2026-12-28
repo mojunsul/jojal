@@ -82,7 +82,8 @@ pub struct FriendStatus {
     pub tag: Tag,
     /// 친구 앱이 켜져 있는지
     pub online: bool,
-    /// 친구 앱이 통화 밖에서 보낸 말을 받을 수 있는지. 켜져 있는데 `false`면 옛 판이다.
+    /// 통화 밖에서 말을 주고받을 수 있는지. 친구가 켜져 있는데 `false`면 친구 앱이 옛 판이거나,
+    /// 내 대화 기록을 열지 못했다.
     pub chat: bool,
 }
 
@@ -542,7 +543,7 @@ impl Lobby {
                 .map(|f| FriendStatus {
                     tag: self.tag(f.key),
                     online: self.is_online(&f.key),
-                    chat: self.chatters.contains(&f.key),
+                    chat: self.chat_ready && self.chatters.contains(&f.key),
                     name: f.name,
                     key: f.key,
                 })
@@ -591,6 +592,7 @@ impl Lobby {
                 for key in self.friend_keys() {
                     self.send_presence(key, true, false);
                 }
+                self.publish_state();
             }
             Output::Knock { to, room } => self.send(to, LobbyBody::Chat { room }),
         }
@@ -2933,6 +2935,8 @@ mod tests {
         let mut b = Bench::with_friends(&[&p]);
         let conn = b.conn_id().unwrap();
         let key = p.key();
+        b.lobby.on_chats(Output::Ready);
+        b.sent(conn, &p);
         assert_eq!(talkers(&mut b), [[(key, false)]]);
         // 옛 앱은 켜져 있어도 말을 받을 수 없다
         p.say(&mut b, conn, here("가", true, false));
@@ -2966,6 +2970,19 @@ mod tests {
         assert_eq!(b.sent(conn, &p), [here("나", true, true)]);
         b.lobby.send_presence(p.key(), true, false);
         assert_eq!(b.sent(conn, &p), [here("나", true, true)]);
+    }
+
+    #[tokio::test]
+    async fn nobody_can_be_written_to_until_my_history_is_open() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        let conn = b.conn_id().unwrap();
+        p.say(&mut b, conn, here("가", true, true));
+        // 내 기록을 못 열면 끝까지 이대로다. 그때는 통화 채팅을 써야 한다.
+        assert!(!b.state().friends[0].chat);
+        b.lobby.on_chats(Output::Ready);
+        assert!(b.state().friends[0].chat, "열리면 바로 알린다");
+        assert_eq!(talkers(&mut b).last().unwrap(), &[(p.key(), true)]);
     }
 
     #[tokio::test]
