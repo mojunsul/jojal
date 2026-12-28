@@ -5,31 +5,41 @@ on:
 permissions:
   contents: read
 jobs:
-  start:
-    name: start ${{ matrix.part }}
+  build:
+    name: Windows
     runs-on: windows-latest
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [0, 1, 2, 3, 4, 5]
+    timeout-minutes: 30
     env:
       PYTHONUTF8: "1"
-      GH_TOKEN: ${{ github.token }}
+      CARGO_PROFILE_RELEASE_STRIP: "none"
+      CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-      - name: 서버 이름을 이 컴퓨터로 돌리기
-        run: |
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked -p jojal-app
+      - run: |
+          mkdir -p z/Jojal; cp target/release/jojal-app.exe z/Jojal/Jojal.exe; cp target/release/jojal_app.pdb z/Jojal/ || ls target/release
+          (cd z && 7z a -tzip ../app.zip Jojal >/dev/null)
           printf '127.0.0.1 jojal.mojunsul.com\n::1 jojal.mojunsul.com\n' >> /c/Windows/System32/drivers/etc/hosts
           ipconfig //flushdns
           python3 packaging/server-is-blocked.py jojal.mojunsul.com
-      - run: gh release download app-latest -p Jojal-windows.zip
-      - run: python3 .github/start.py Jojal-windows.zip ${{ matrix.part }}
-      - name: 이벤트 기록
-        if: always()
-        shell: pwsh
+      - shell: pwsh
         run: |
-          Get-WinEvent -FilterHashtable @{LogName='Application'; ProviderName='Application Error','Windows Error Reporting','Application Hang'} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'ojal' } | Select-Object -First 12 | ForEach-Object { '----'; $_.TimeCreated; $_.Message }
+          $k='HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item -Path $k -Force | Out-Null
+          New-ItemProperty -Path $k -Name DumpFolder -Value 'D:\dumps' -PropertyType ExpandString -Force | Out-Null
+          New-ItemProperty -Path $k -Name DumpType -Value 1 -PropertyType DWord -Force | Out-Null
+          New-ItemProperty -Path $k -Name DumpCount -Value 12 -PropertyType DWord -Force | Out-Null
+      - run: python3 .github/start.py app.zip 0 | cut -c1-200 | grep -a "BAD\|SUMMARY" | tail -40
+      - run: |
+          ls -la /d/dumps || true
+          cdb="/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe"; ls "$cdb"
+          for d in $(ls /d/dumps/*.dmp | head -6); do
+            echo "=== $d"
+            "$cdb" -z "$(cygpath -w $d)" -y "$(cygpath -w $PWD/target/release)" -c ".ecxr; k 40; ~*k 14; q" 2>&1 | cut -c1-200 | head -260
+          done

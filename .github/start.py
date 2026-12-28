@@ -17,7 +17,7 @@ def windows_of(pid):
     user32.EnumWindows(each, 0)
     return found
 n = bad = 0
-end = time.time() + 420
+end = time.time() + 90
 rnd = 0
 while time.time() < end:
     rnd += 1
