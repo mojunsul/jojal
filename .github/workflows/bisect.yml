@@ -1,0 +1,36 @@
+name: probe windows bisect
+on:
+  push:
+    branches: [probe/win-start]
+permissions:
+  contents: read
+jobs:
+  start:
+    name: ${{ matrix.mode }} ${{ matrix.part }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [one, together, spread, software, bench, benchloop]
+        part: [0, 1]
+    env:
+      PYTHONUTF8: "1"
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          printf '127.0.0.1 jojal.mojunsul.com\n::1 jojal.mojunsul.com\n' >> /c/Windows/System32/drivers/etc/hosts
+          ipconfig //flushdns
+          python3 packaging/server-is-blocked.py jojal.mojunsul.com
+          gh release download app-latest -p Jojal-windows.zip
+          python3 .github/start.py Jojal-windows.zip ${{ matrix.mode }}
+      - if: matrix.mode == 'one' && matrix.part == 0
+        shell: pwsh
+        run: |
+          Get-Service WerSvc | Format-List Name,Status,StartType
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting' | Format-List
+          Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebug' | Format-List
