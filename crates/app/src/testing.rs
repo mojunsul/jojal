@@ -4,6 +4,7 @@
 //! 차례로 돌고, 다른 스레드가 `upgrade_in_event_loop`로 보낸 일은 [`pump`]를 부를 때 실행한다.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -145,6 +146,18 @@ pub fn find(w: &AppWindow, label: &str) -> ElementHandle {
     let mut found = find_all(w, label);
     assert_eq!(found.len(), 1, "'{label}'이(가) {}개", found.len());
     found.remove(0)
+}
+
+/// 화면에 이 글이 보이는지.
+pub fn shows(w: &AppWindow, text: &str) -> bool {
+    ElementHandle::find_by_accessible_label(w, text).any(|e| e.computed_opacity() > 0.0)
+}
+
+/// 불린 값을 차례로 적어 두는 곳과, 적는 함수.
+pub fn log<T: 'static>() -> (Rc<RefCell<Vec<T>>>, impl Fn(T)) {
+    let seen = Rc::new(RefCell::new(vec![]));
+    let into = seen.clone();
+    (seen, move |v| into.borrow_mut().push(v))
 }
 
 pub fn runtime() -> tokio::runtime::Runtime {

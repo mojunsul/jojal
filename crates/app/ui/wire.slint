@@ -1,0 +1,181 @@
+// 전깃줄: 통화하는 사람이 한 명씩 앉는다. 아직 이어지지 않은 사람은 흐리다 (이슈 #176).
+
+import { Theme } from "theme.slint";
+import { Birds } from "birds.slint";
+import { Btn, BtnKind, IconBtn } from "widgets.slint";
+import { PeerItem } from "data.slint";
+
+component Perch inherits Rectangle {
+    in property <PeerItem> person;
+    // 발이 닿을 높이
+    in property <length> wire-y;
+    in property <length> size;
+    in property <length> name-y;
+    in property <bool> has-menu;
+    in property <bool> can-kick;
+    callback ask(string);
+
+    property <string> doing: root.person.state-text != "" ? root.person.state-text : root.person.sharing ? "화면 공유 중" : "";
+
+    accessible-role: list-item;
+    accessible-label: root.person.name + (root.doing != "" ? ", " + root.doing : "");
+
+    over := TouchArea {
+        bird := Image {
+            source: Birds.perch(root.person.bird);
+            width: root.size;
+            height: root.size * 1.02;
+            x: (parent.width - self.width) / 2 - root.size * 0.02;
+            y: root.wire-y - self.height + 1px;
+            opacity: root.person.connected ? 1 : 0.34;
+        }
+        name := Text {
+            x: (parent.width - self.width) / 2;
+            y: root.name-y;
+            width: min(self.preferred-width, parent.width - 60px);
+            text: root.person.name;
+            color: Theme.sky-ink;
+            font-weight: 600;
+            overflow: elide;
+        }
+        Text {
+            y: root.name-y + 17px;
+            width: parent.width;
+            horizontal-alignment: center;
+            text: root.doing;
+            color: Theme.sky-ink;
+            font-size: Theme.small;
+            overflow: elide;
+        }
+        // 사람을 가리키거나 키보드로 고르면 이름 옆에 나온다.
+        if root.has-menu: menu := ContextMenuArea {
+            more := IconBtn {
+                x: name.x + name.width + 4px;
+                y: root.name-y - 5px;
+                icon: @image-url("icons/more.svg");
+                label: root.person.name + " 메뉴";
+                tint: Theme.sky-ink;
+                back: #FFFFFF47;
+                hover-back: #FFFFFF6B;
+                opacity: over.has-hover || self.has-hover || self.has-focus ? 1 : 0;
+                clicked => { menu.show({ x: self.x, y: self.y + self.height + 2px }); }
+            }
+            Menu {
+                MenuItem {
+                    title: "차단…";
+                    activated => { root.ask("block"); }
+                }
+                if root.can-kick: MenuItem {
+                    title: "통화에서 내보내기…";
+                    activated => { root.ask("kick"); }
+                }
+            }
+        }
+    }
+}
+
+export component WireView inherits Rectangle {
+    in property <[PeerItem]> people;
+    // 전화를 걸었지만 아직 받지 않은 친구
+    in property <[PeerItem]> ringing;
+    in property <bool> is-host;
+    callback kick(string);
+    callback block(string);
+
+    in-out property <string> asking-name;
+    in-out property <string> asking;
+
+    property <int> count: root.people.length + root.ringing.length;
+    property <length> seat: root.width / max(1, root.count);
+    property <length> size: min(108px, root.seat * 0.72);
+    // 정한 높이(236)보다 크면 줄을 가운데로 내린다.
+    property <length> drop: max(0px, (root.height - 236px) / 2);
+    pure function wire-at(i: int) -> length {
+        let t = ((i + 0.5) / max(1, root.count)) * 2 - 1;
+        return root.drop + 150px + 22px * (1 - t * t);
+    }
+
+    background: Theme.sky;
+    clip: true;
+    accessible-role: list;
+    accessible-label: "통화하는 사람";
+
+    // 그림 도구가 가장자리에 틈을 남기므로 줄을 양옆으로 조금 더 길게 그린다.
+    Path {
+        property <length> over: 20px;
+        property <float> t: 1 + 2 * self.over / root.width;
+        property <length> end: root.drop + 150px + 22px * (1 - self.t * self.t);
+        x: -self.over;
+        width: root.width + 2 * self.over;
+        height: 100%;
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        stroke: Theme.wire;
+        stroke-width: 3px;
+        MoveTo { x: 0; y: parent.end / 1px; }
+        QuadraticTo {
+            control-x: parent.width / 2px;
+            control-y: (2 * (root.drop + 172px) - parent.end) / 1px;
+            x: parent.width / 1px;
+            y: parent.end / 1px;
+        }
+    }
+    for p[i] in root.people: Perch {
+        x: i * root.seat;
+        width: root.seat;
+        height: root.height;
+        person: p;
+        size: root.size;
+        wire-y: root.wire-at(i);
+        name-y: root.drop + 186px;
+        has-menu: true;
+        can-kick: root.is-host;
+        ask(what) => {
+            root.asking-name = p.name;
+            root.asking = what;
+        }
+    }
+    for p[i] in root.ringing: Perch {
+        x: (root.people.length + i) * root.seat;
+        width: root.seat;
+        height: root.height;
+        person: p;
+        size: root.size;
+        wire-y: root.wire-at(root.people.length + i);
+        name-y: root.drop + 186px;
+    }
+
+    if root.asking != "": Rectangle {
+        y: 12px;
+        width: min(question.preferred-width, root.width - 24px);
+        height: 40px;
+        border-radius: 9px;
+        border-width: 1px;
+        border-color: Theme.edge;
+        background: Theme.pop;
+        TouchArea { }
+        question := HorizontalLayout {
+            padding: 8px;
+            padding-left: 14px;
+            spacing: 8px;
+            Text {
+                text: root.asking == "kick" ? root.asking-name + " 님을 통화에서 내보낼까요?" : root.asking-name + " 님을 차단할까요?";
+                color: Theme.ink;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Btn {
+                text: "취소";
+                clicked => { root.asking = ""; }
+            }
+            Btn {
+                text: root.asking == "kick" ? "내보내기" : "차단";
+                kind: BtnKind.stop;
+                clicked => {
+                    if root.asking == "kick" { root.kick(root.asking-name); } else { root.block(root.asking-name); }
+                    root.asking = "";
+                }
+            }
+        }
+    }
+}

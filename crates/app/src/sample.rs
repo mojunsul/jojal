@@ -13,8 +13,9 @@ use jojal_core::protocol::Tag;
 use jojal_core::{Handle, Identity, PublicKey};
 use slint::{ComponentHandle, Global, Model, ModelRc, VecModel};
 
+use crate::call;
 use crate::friends::{self, CallView};
-use crate::{AppWindow, ChatLine, PeerItem, Theme};
+use crate::{AppWindow, ChatLine, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Sample {
@@ -34,6 +35,21 @@ pub enum Sample {
     About,
     /// 네 명과 통화 중
     Call,
+    /// 한 명과 통화 중, 채팅을 접음
+    CallOne,
+    /// 일곱 명과 통화 중 (한 명은 화면 공유, 한 명은 전화 거는 중), 채팅을 접음
+    CallSeven,
+}
+
+impl Sample {
+    fn members(self) -> &'static [&'static str] {
+        match self {
+            Self::Call => &["지우", "harin", "민재", "도윤"],
+            Self::CallOne => &["지우"],
+            Self::CallSeven => &["지우", "harin", "민재", "도윤", "yuna", "서준"],
+            _ => &[],
+        }
+    }
 }
 
 fn key() -> Result<PublicKey> {
@@ -102,13 +118,16 @@ fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 
 /// 창을 견본으로 채운다.
 pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
-    let call = match sample {
-        Sample::Call => CallView {
-            in_call: true,
-            members: ["지우", "harin", "민재", "도윤"].map(String::from).into(),
-            ringing: vec![],
-        },
-        _ => CallView::default(),
+    let members = sample.members();
+    let ringing = if sample == Sample::CallSeven {
+        vec!["박감자".to_owned()]
+    } else {
+        vec![]
+    };
+    let view = CallView {
+        in_call: !members.is_empty(),
+        members: members.iter().map(|m| (*m).to_owned()).collect(),
+        ringing: ringing.clone(),
     };
     let requests: &[&str] = if sample == Sample::Home {
         &["나은"]
@@ -126,39 +145,37 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
             delivered: true,
         }];
     }
-    friends::render(w, &state, &call, &[]);
+    friends::render(w, &state, &view, &[]);
     w.set_show_add(sample == Sample::Add);
     w.set_show_settings(sample == Sample::Settings);
     w.set_show_sound(sample == Sample::Sound);
     w.set_show_about(sample == Sample::About);
     same_birds_as_the_design(w);
-    if sample == Sample::Call {
+    if !members.is_empty() {
         w.set_call_phase("in-call".into());
-        w.set_status_text("4명과 통화 중".into());
-        w.set_peer_connected(true);
+        w.set_chat_open(sample == Sample::Call);
+        for (i, name) in members.iter().enumerate() {
+            let on = i != 3;
+            call::upsert_peer(w, name, if on { "" } else { "연결 중" }, on);
+            call::set_peer_secure(w, name, on);
+        }
+        if sample == Sample::CallSeven {
+            call::set_peer_sharing(w, "harin", true);
+            w.set_muted(true);
+        }
+        call::show_ringing(w, &ringing);
+        w.set_all_secure(true);
         w.set_chat_ready(true);
-        let peer = |(i, name): (usize, &String)| PeerItem {
-            name: name.as_str().into(),
-            bird: i as i32 + 1,
-            state_text: if i == 3 { "연결하는 중" } else { "" }.into(),
-            connected: i != 3,
-            sharing: false,
-            secure: i != 3,
-        };
-        w.set_peers(model(call.members.iter().enumerate().map(peer).collect()));
-        let line = |who: &str, text: &str| ChatLine {
-            who: who.into(),
-            text: text.into(),
-            mine: who == "나",
-        };
-        w.set_chat(model(vec![
-            line("나", "지금 화면에 15번째 줄?"),
-            line("지우", "ㅇㅇ 거기"),
-            line("민재", "아 나도 넣을 때 했네"),
-            line("민재", "ㅋㅋㅋ 이러니까 안 되지"),
-            line("도윤", "나 물 좀 떠올게"),
-            line("harin", "오 통과"),
-        ]));
+        for (who, text) in [
+            ("동균", "지금 화면에 15번째 줄?"),
+            ("지우", "ㅇㅇ 거기"),
+            ("민재", "아 나도 넣을 때 했네"),
+            ("민재", "ㅋㅋㅋ 이러니까 안 되지"),
+            ("도윤", "나 물 좀 떠올게"),
+            ("harin", "오 통과"),
+        ] {
+            call::push_chat(w, who, text, who == "동균");
+        }
     }
     Ok(())
 }
@@ -167,6 +184,7 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
 pub fn run(sample: Sample, dark: bool, snapshot: Option<&Path>, seconds: u64) -> Result<i32> {
     let window = AppWindow::new().context("창을 만들지 못했어요")?;
     crate::prepare(&window);
+    window.set_chat(model(Vec::<ChatLine>::new()));
     if dark {
         Theme::get(&window).set_force_dark(true);
     }
