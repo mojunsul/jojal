@@ -733,7 +733,7 @@ fn screens_are_shared_both_ways() {
         // 화면 위에는 해상도와 fps만 작게 (자세한 것은 로그에만)
         r.wait("보내기 숫자", |w| {
             let s = w.get_share_stats();
-            s.starts_with("보내기 640×360 ") && s.ends_with("fps")
+            s.starts_with("640×360 ") && s.ends_with("fps") && !s.contains('\n')
         });
         assert!(!r.w.get_share_stats().contains("Mbps"));
         r.send(UiCommand::StopShare);
@@ -748,7 +748,7 @@ fn screens_are_shared_both_ways() {
         assert_eq!(r.w.get_remote_sharer(), "나래");
         r.wait("받기 숫자", |w| {
             let s = w.get_share_stats();
-            s.starts_with("받기 640×360 ") && s.ends_with("fps")
+            s.starts_with("640×360 ") && s.ends_with("fps") && !s.contains('\n')
         });
         assert!(!r.w.get_share_stats().contains("Mbps"));
         friend.handle.stop_share();
@@ -1261,24 +1261,36 @@ fn share_numbers_on_screen_are_only_size_and_fps() {
         }),
         ..CallStats::default()
     };
+    // 하나만 보이면 이름 없이 크기와 fps만
     let one = [("나래".to_owned(), send(1660, 1080, 60.4))];
-    assert_eq!(overlay_text(&one, None), "보내기 1660×1080 60fps");
-    // 여러 명에게 보내면 이름을 붙인다
+    assert_eq!(overlay_text(&one, None), "1660×1080 60fps");
+    assert_eq!(overlay_text(&[], Some(("나래", &recv))), "1660×1080 60fps");
+    // 여러 명에게 같은 크기로 보내면 한 줄
+    let same = [
+        ("나래".to_owned(), send(1660, 1080, 60.0)),
+        ("다온".to_owned(), send(1660, 1080, 59.7)),
+    ];
+    assert_eq!(overlay_text(&same, None), "1660×1080 60fps");
+    // 크기가 다르면 받는 사람 이름을 붙인다
     let two = [
         ("나래".to_owned(), send(1660, 1080, 60.0)),
         ("다온".to_owned(), send(1280, 720, 30.0)),
     ];
     assert_eq!(
         overlay_text(&two, None),
-        "보내기 → 나래 1660×1080 60fps\n보내기 → 다온 1280×720 30fps"
+        "나래에게 1660×1080 60fps\n다온에게 1280×720 30fps"
     );
-    assert_eq!(overlay_text(&[], Some(&recv)), "받기 1660×1080 60fps");
+    // 보내면서 받으면 누구 화면인지 붙인다
+    assert_eq!(
+        overlay_text(&one, Some(("나래", &recv))),
+        "내 화면 1660×1080 60fps\n나래 화면 1660×1080 60fps"
+    );
     // 아직 한 장도 없으면 비운다
     assert_eq!(
         overlay_text(&[("나래".to_owned(), CallStats::default())], None),
         ""
     );
-    for text in [overlay_text(&two, Some(&recv))] {
+    for text in [overlay_text(&two, Some(("나래", &recv)))] {
         for detail in ["Mbps", "VideoToolbox", "H264", "여유", "왕복", "대역폭"] {
             assert!(!text.contains(detail), "{text}");
         }

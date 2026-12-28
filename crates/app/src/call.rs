@@ -526,13 +526,13 @@ async fn run(
                     let stats = peers.iter().find(|p| p.name == sharer);
                     if let Some(l) = stats.and_then(|p| p.stats.recv_line()) {
                         lines.push(format!("받기 ← {sharer} {l}"));
-                        recv = stats.map(|p| p.stats.clone());
+                        recv = stats.map(|p| (sharer.to_owned(), p.stats.clone()));
                     }
                 }
                 for l in &lines {
                     log::info!("{l}");
                 }
-                let text = overlay_text(&sends, recv.as_ref());
+                let text = overlay_text(&sends, recv.as_ref().map(|(n, st)| (n.as_str(), st)));
                 ui(&window, move |w| w.set_share_stats(text.into()));
             }
             ev = event => {
@@ -702,27 +702,39 @@ async fn start(
 }
 
 /// 화면 위에 작게 보여 줄 공유 숫자: 해상도와 fps만. 자세한 것은 로그에만 남긴다.
-fn overlay_text(sends: &[(String, CallStats)], recv: Option<&CallStats>) -> String {
+///
+/// 화면이 하나면 "1660×1080 60fps"만 쓰고, 둘 이상이면 누구 화면인지(받는 사람이 여럿이고
+/// 크기가 다르면 누구에게인지) 앞에 붙인다.
+fn overlay_text(sends: &[(String, CallStats)], recv: Option<(&str, &CallStats)>) -> String {
     let size = |w: u32, h: u32, fps: f64| format!("{w}×{h} {fps:.0}fps");
-    let shown: Vec<(&str, String)> = sends
+    let mut sent: Vec<(&str, String)> = sends
         .iter()
         .filter_map(|(name, st)| {
             let v = st.video_send.as_ref().filter(|v| v.width > 0)?;
             Some((name.as_str(), size(v.width, v.height, v.fps)))
         })
         .collect();
-    let mut lines: Vec<String> = match shown.as_slice() {
-        [(_, one)] => vec![format!("보내기 {one}")],
+    // 모두 같은 크기로 받으면 한 줄로 충분하다.
+    if sent.windows(2).all(|p| p[0].1 == p[1].1) {
+        sent.truncate(1);
+    }
+    let received = recv.and_then(|(name, st)| {
+        let r = st.video_recv.as_ref().filter(|r| r.width > 0)?;
+        Some((name, size(r.width, r.height, r.fps)))
+    });
+    let mut lines: Vec<String> = match sent.as_slice() {
+        [] => vec![],
+        [(_, one)] if received.is_some() => vec![format!("내 화면 {one}")],
+        [(_, one)] => vec![one.clone()],
         many => many
             .iter()
-            .map(|(name, s)| format!("보내기 → {name} {s}"))
+            .map(|(name, s)| format!("{name}에게 {s}"))
             .collect(),
     };
-    if let Some(r) = recv
-        .and_then(|st| st.video_recv.as_ref())
-        .filter(|r| r.width > 0)
-    {
-        lines.push(format!("받기 {}", size(r.width, r.height, r.fps)));
+    match received {
+        Some((_, s)) if lines.is_empty() => lines.push(s),
+        Some((name, s)) => lines.push(format!("{name} 화면 {s}")),
+        None => {}
     }
     lines.join("\n")
 }
