@@ -69,12 +69,43 @@ fn colors_are_the_ones_that_were_chosen() {
         assert_eq!(
             table(),
             [
-                "#191D1B", "#212826", "#EAEEEC", "#9DA8A3", "#343D3A", "#33403B", "#3A4742",
-                "#44504B", "#4A5550", "#2F4C42", "#EAF2EE", "#A9BDB4",
+                "#1B1B1C", "#242425", "#F3F3F1", "#A9A9A8", "#3A3A3C", "#343436", "#434346",
+                "#4A4A4D", "#626266", "#2F4C42", "#EAF2EE", "#A9BDB4",
             ]
         );
         let sizes = (t.get_body(), t.get_button(), t.get_small());
         assert_eq!(sizes, (13.0, 12.0, 11.0));
+    });
+}
+
+/// 뜻이 있는 색(통화, 끊기, 켜짐, 전깃줄 자리)이 아니면 초록기가 없어야 한다 (이슈 #190).
+#[test]
+fn dark_surfaces_are_charcoal_without_a_tint() {
+    on_ui(|| {
+        let w = window();
+        let t = w.global::<Theme>();
+        t.set_mode(ThemeMode::Dark);
+        for (what, c) in [
+            ("채팅", t.get_win()),
+            ("목록과 막대", t.get_bar()),
+            ("떠 있는 창", t.get_pop()),
+            ("떠 있는 창 테두리", t.get_edge()),
+            ("뒤를 가리는 색", t.get_shade()),
+            ("공유 화면 둘레", t.get_stage()),
+            ("글자", t.get_ink()),
+            ("보조 글자", t.get_sub()),
+            ("선", t.get_hair()),
+            ("가리킨 줄", t.get_hover()),
+            ("켜진 단추", t.get_on()),
+            ("단추", t.get_ctl()),
+            ("단추 테두리", t.get_ctl_line()),
+            ("입력 칸", t.get_field()),
+            ("입력 칸 테두리", t.get_field_line()),
+        ] {
+            let parts = [c.red(), c.green(), c.blue()];
+            let spread = parts.iter().max().unwrap() - parts.iter().min().unwrap();
+            assert!(spread <= 4, "{what}: {}", hex(c));
+        }
     });
 }
 
@@ -97,6 +128,8 @@ fn text_is_readable_on_every_background() {
                 ("보조 글자/통화 바탕", t.get_sub(), t.get_win()),
                 ("보조 글자/막대", t.get_sub(), t.get_bar()),
                 ("보조 글자/작은 창", t.get_sub(), t.get_pop()),
+                ("보조 글자/가리킨 줄", t.get_sub(), t.get_hover()),
+                ("초록 글자/작은 창", t.get_go_ink(), t.get_pop()),
                 ("초록 글자/막대", t.get_go_ink(), t.get_bar()),
                 ("빨간 글자/막대", t.get_stop_ink(), t.get_bar()),
                 ("빨간 글자/작은 창", t.get_stop_ink(), t.get_pop()),

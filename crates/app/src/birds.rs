@@ -67,7 +67,7 @@ fn head_svg(bird: i32, off: bool, dark: bool) -> String {
     let (cap, back, cheek, ink) = match (off, dark) {
         (false, _) => (cap, back, CREAM, INK),
         (true, false) => ("#AEB6B1", "#DDE3DF", "#F4F6F5", "#7E8782"),
-        (true, true) => ("#5C625F", "#363B38", "#868C89", "#2A2E2C"),
+        (true, true) => ("#5F5F61", "#38383A", "#89898B", "#2B2B2D"),
     };
     let eye = if off {
         format!(
@@ -190,5 +190,12 @@ mod tests {
             assert!(head_svg(4, false, dark).contains(FEATHERS[4][0]));
         }
         assert_ne!(head_svg(4, true, false), head_svg(4, true, true));
+        // 어두운 화면의 회색 새에는 초록기가 없다 (이슈 #190)
+        for color in head_svg(4, true, true).split("=\"#").skip(1) {
+            let part = |i: usize| i32::from_str_radix(&color[i..i + 2], 16).unwrap();
+            let (r, g, b) = (part(0), part(2), part(4));
+            let spread = r.max(g).max(b) - r.min(g).min(b);
+            assert!(spread <= 4, "#{}", &color[..6]);
+        }
     }
 }
