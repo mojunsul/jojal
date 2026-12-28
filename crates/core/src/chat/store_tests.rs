@@ -28,6 +28,8 @@ impl Bench {
         let mut files: Vec<PathBuf> = fs::read_dir(self.dir.path().join(FOLDER))
             .unwrap()
             .map(|e| e.unwrap().path())
+            // 앱이 켜져 있는 동안 Windows에서는 잠근 파일을 읽을 수 없다. 이 파일은 늘 비어 있다.
+            .filter(|p| !p.ends_with(LOCK_FILE))
             .collect();
         files.sort();
         files
@@ -446,6 +448,63 @@ fn a_lost_or_broken_state_file_loses_no_message() {
 }
 
 #[test]
+fn a_log_shorter_than_the_state_says_is_counted_again() {
+    let b = Bench::new();
+    let (s, mut talk) = b.open();
+    talk.write("갔던 말", 1).unwrap();
+    talk.write("기다리는 말", 2).unwrap();
+    talk.receive("그쪽", 1, 3, "남은 말").unwrap();
+    let whole = fs::metadata(b.file("log")).unwrap().len();
+    talk.receive("그쪽", 2, 4, "사라질 말").unwrap();
+    talk.delivered(1).unwrap();
+    talk.mark_read().unwrap();
+    talk.flush().unwrap();
+    drop((s, talk));
+    let log = OpenOptions::new().write(true).open(b.file("log")).unwrap();
+    log.set_len(whole).unwrap();
+    drop(log);
+    let (_s, mut talk) = b.open();
+    assert_eq!(all(&mut talk), ["갔던 말", "기다리는 말", "남은 말"]);
+    assert_eq!(waiting(&mut talk), [2], "간 말을 다시 보내지 않는다");
+    assert!(talk.receive("그쪽", 2, 4, "사라질 말").unwrap().is_some());
+}
+
+#[test]
+fn a_lost_state_after_clearing_still_finds_the_messages() {
+    let b = Bench::new();
+    let (s, mut talk) = b.open();
+    talk.write("지울 말", 1).unwrap();
+    talk.clear().unwrap();
+    talk.write("지운 뒤의 말", 2).unwrap();
+    talk.flush().unwrap();
+    drop((s, talk));
+    fs::remove_file(b.file("state")).unwrap();
+    assert_eq!(all(&mut b.open().1), ["지운 뒤의 말"]);
+}
+
+#[test]
+fn only_a_tail_too_large_for_one_message_is_copied() {
+    let one = usize::try_from(MAX_SEALED + 2 * LEN).unwrap();
+    for (tail, copied) in [
+        (vec![0xff; one], false),
+        (vec![0xff; one + 1], true),
+        (vec![0; one + 1], false),
+    ] {
+        let b = Bench::new();
+        b.open().1.write("멀쩡한 말", 1).unwrap();
+        let mut log = OpenOptions::new().append(true).open(b.file("log")).unwrap();
+        log.write_all(&tail).unwrap();
+        drop(log);
+        assert_eq!(all(&mut b.open().1), ["멀쩡한 말"]);
+        let found = b
+            .files()
+            .iter()
+            .any(|f| f.extension().is_some_and(|e| e == "broken"));
+        assert_eq!(found, copied, "{}바이트", tail.len());
+    }
+}
+
+#[test]
 fn a_half_written_new_state_is_ignored() {
     let b = Bench::new();
     {
@@ -492,6 +551,34 @@ fn with_another_key_old_files_are_moved_aside_not_deleted() {
     let again = b.open().0.set_aside().unwrap().to_owned();
     assert_ne!(again, aside);
     assert!(aside.exists() && again.exists());
+}
+
+#[test]
+fn a_first_start_moves_nothing_aside() {
+    let b = Bench::new();
+    assert_eq!(b.open().0.set_aside(), None);
+    assert_eq!(b.open().0.set_aside(), None);
+    let folders = fs::read_dir(b.dir.path()).unwrap().count();
+    assert_eq!(folders, 1, "대화 폴더뿐이다");
+}
+
+#[test]
+fn chats_without_the_check_file_are_not_mixed_with_new_ones() {
+    let b = Bench::new();
+    b.open().1.write("먼저 있던 말", 1).unwrap();
+    let check = b.dir.path().join(FOLDER).join(CHECK_FILE);
+    fs::remove_file(&check).unwrap();
+    let (s, mut talk) = b.open();
+    let aside = s.set_aside().expect("열쇠가 맞는지 알 수 없어 옮긴다");
+    assert!(all(&mut talk).is_empty() && aside.exists());
+    drop((s, talk));
+
+    // 읽지 못하는 까닭이 다른 데 있으면 아무것도 옮기지 않고 알린다
+    fs::remove_file(&check).unwrap();
+    fs::create_dir(&check).unwrap();
+    let err = ChatStore::open(b.dir.path(), &b.key).unwrap_err();
+    assert!(format!("{err:#}").contains("읽기 실패"), "{err:#}");
+    assert!(check.exists());
 }
 
 #[test]
