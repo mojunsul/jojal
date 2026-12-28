@@ -29,4 +29,5 @@ Start-Sleep 2; Shot 1; Start-Sleep 2; Shot 2
 "history: $([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory($id).Count)"
 Get-ItemProperty 'HKCU:\AppEvents\Schemes\Apps\.Default\Notification.Looping.Call\.Current' | Out-String
 Get-ChildItem C:\Windows\Media\Ring* | Select-Object Name | Out-String
+bash probe/show.sh out/1.png
 exit 0
