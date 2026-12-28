@@ -1446,7 +1446,7 @@ fn share_numbers_on_screen_are_only_size_and_fps() {
 #[test]
 fn what_two_people_say_in_a_call_stays_in_their_talk() {
     on_ui(|| {
-        let mut rig = Rig::new();
+        let rig = Rig::new();
         let mut friend = rig.talking("둘");
         rig.wait("대화가 채팅 자리에 뜸", |w| {
             w.get_talking() == "나래"
