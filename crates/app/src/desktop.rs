@@ -88,7 +88,7 @@ fn lock(dir: &Path) -> Result<Option<File>> {
                 .write(true)
                 .open(&path)
         })
-        .with_context(|| format!("{} 만들기 실패", path.display()))?;
+        .with_context(|| format!("{}를 만들지 못했어요", path.display()))?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),
