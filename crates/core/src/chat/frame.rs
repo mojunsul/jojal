@@ -92,5 +92,8 @@ mod tests {
             Frame::decode(&say("a".repeat(MAX_FRAME_BYTES)).encode()),
             None
         );
+        let room = MAX_FRAME_BYTES - say(String::new()).encode().len();
+        assert!(Frame::decode(&say("a".repeat(room)).encode()).is_some());
+        assert!(Frame::decode(&say("a".repeat(room + 1)).encode()).is_none());
     }
 }
