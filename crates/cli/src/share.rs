@@ -77,6 +77,7 @@ impl ShareArgs {
             fps: self.fps,
             max_size: self.max_size,
             include_cursor: !self.no_cursor,
+            audio: false,
         }
     }
 }

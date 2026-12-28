@@ -188,6 +188,7 @@ async fn forwarder_is_chosen_announced_and_handed_over() {
             fps: 15,
             max_size: (1920, 1080),
             include_cursor: false,
+            audio: false,
         })
         .unwrap();
     let p = m[0].wait_plan(Some("준")).await;
@@ -276,6 +277,7 @@ async fn uplink_is_measured_while_sharing() {
             fps: 30,
             max_size: (1920, 1080),
             include_cursor: false,
+            audio: false,
         })
         .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -387,6 +389,7 @@ async fn rough_candidates_are_probed() {
             fps: 15,
             max_size: (1920, 1080),
             include_cursor: false,
+            audio: false,
         })
         .unwrap();
     // 30초 안에 민·하 모두 "잰 값"이 된다 (한 명씩 2MB).

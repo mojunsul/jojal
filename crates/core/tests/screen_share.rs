@@ -6,9 +6,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use jojal_core::call::{start_call, AudioMode, CallConfig, CallEvent, CallHandle, RemoteVideo};
+use jojal_core::audio::{estimate_hz, peak};
+use jojal_core::call::{
+    start_call, AudioMode, CallConfig, CallEvent, CallHandle, RemoteAudio, RemoteVideo,
+};
 use jojal_core::capture::{CaptureConfig, CaptureTarget};
 use jojal_core::profile::Friends;
+use jojal_core::share_audio::SHARE_TEST_TONE_HZ;
 use jojal_core::video::{rgba_len, write_rgba, TestPattern};
 use jojal_core::Identity;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -47,6 +51,7 @@ fn pattern(width: u32, height: u32, fps: u32) -> CaptureConfig {
         fps,
         max_size: (1920, 1080),
         include_cursor: false,
+        audio: false,
     }
 }
 
@@ -54,6 +59,7 @@ struct Peer {
     handle: CallHandle,
     events: UnboundedReceiver<CallEvent>,
     video: Option<RemoteVideo>,
+    share_audio: Option<RemoteAudio>,
     log: Vec<String>,
 }
 
@@ -63,8 +69,10 @@ impl Peer {
             while let Some(ev) = self.events.recv().await {
                 self.log.push(format!("{ev:?}"));
                 let hit = pred(&ev);
-                if let CallEvent::RemoteVideo { video: v, .. } = ev {
-                    self.video = Some(v);
+                match ev {
+                    CallEvent::RemoteVideo { video: v, .. } => self.video = Some(v),
+                    CallEvent::RemoteShareAudio { audio, .. } => self.share_audio = Some(audio),
+                    _ => {}
                 }
                 if hit {
                     return true;
@@ -105,6 +113,26 @@ async fn watch(video: &mut RemoteVideo, secs: u64) -> (usize, usize, (u32, u32))
         }
     }
     (got, read, size)
+}
+
+/// 받은 공유 소리를 `secs`초 듣고 (소리 있는 10ms 조각 수, 주파수)를 돌려준다.
+async fn listen(audio: &mut RemoteAudio, secs: u64) -> (usize, f32) {
+    let mut loud = 0usize;
+    let mut tail: Vec<i16> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(frame)) = timeout(Duration::from_secs(2), audio.next_frame()).await else {
+            break;
+        };
+        if peak(&frame) > 1000 {
+            loud += 1;
+            tail.extend_from_slice(&frame);
+            if tail.len() > 48_000 {
+                tail.drain(..tail.len() - 48_000);
+            }
+        }
+    }
+    (loud, estimate_hz(&tail))
 }
 
 /// 영상 흐름(켜고 끄고 반대로) 시험에 쓸 코덱.
@@ -148,12 +176,14 @@ async fn connected_pair_with(room: &str, codec: jojal_core::quality::ShareCodec)
         handle: ha,
         events: ea,
         video: None,
+        share_audio: None,
         log: vec![],
     };
     let mut b = Peer {
         handle: hb,
         events: eb,
         video: None,
+        share_audio: None,
         log: vec![],
     };
     a.wait("A 연결", 20, |e| matches!(e, CallEvent::Connected { .. }))
@@ -254,6 +284,67 @@ async fn share_starts_streams_and_stops() {
     a.handle.hang_up().await;
 }
 
+/// 소리를 켜고 공유하면 받는 쪽이 공유 소리 트랙에서 시험음을 듣고, 끄면 조용하다 (#155).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn share_sends_its_sound_on_its_own_track() {
+    let (mut a, mut b) = connected_pair_with("share-audio-room", flow_codec()).await;
+    if b.share_audio.is_none() {
+        b.wait("B 공유 소리 자리", 10, |e| {
+            matches!(e, CallEvent::RemoteShareAudio { .. })
+        })
+        .await;
+    }
+    b.wait("B 채팅 준비", 10, |e| {
+        matches!(e, CallEvent::ChatReady { .. })
+    })
+    .await;
+
+    // 소리를 끄고 공유하면 화면만 간다.
+    let quiet = CaptureConfig {
+        audio: false,
+        ..pattern(640, 360, 15)
+    };
+    a.handle.start_share(quiet).unwrap();
+    b.wait("B 공유 알림", 10, |e| {
+        matches!(e, CallEvent::RemoteShare { sharing: true, .. })
+    })
+    .await;
+    let (loud, _) = listen(b.share_audio.as_mut().unwrap(), 2).await;
+    assert_eq!(loud, 0, "소리를 끄고 공유했는데 소리가 옴");
+
+    // 소리를 켜고 다시 공유하면 시험음이 간다.
+    let with_sound = CaptureConfig {
+        audio: true,
+        ..pattern(640, 360, 15)
+    };
+    a.handle.start_share(with_sound).unwrap();
+    let (loud, hz) = listen(b.share_audio.as_mut().unwrap(), 3).await;
+    println!("공유 소리: 소리 있는 조각 {loud}개, {hz:.0}Hz");
+    assert!(loud >= 100, "3초에 공유 소리가 와야 함 ({loud}개)");
+    assert!(
+        (hz - SHARE_TEST_TONE_HZ).abs() < 30.0,
+        "시험음 높이가 아님: {hz}Hz"
+    );
+    assert!(
+        !a.log.iter().any(|l| l.contains("Warning")),
+        "시험음은 늘 보낼 수 있다: {:#?}",
+        a.log
+    );
+
+    // 공유를 멈추면 소리도 멈춘다.
+    a.handle.stop_share();
+    a.wait("A 공유 멈춤", 5, |e| {
+        matches!(e, CallEvent::ShareStopped { reason: None })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (loud, _) = listen(b.share_audio.as_mut().unwrap(), 2).await;
+    assert!(loud <= 10, "공유를 멈췄는데 소리가 계속 옴 ({loud}개)");
+
+    b.handle.hang_up().await;
+    a.handle.hang_up().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn share_started_before_connecting_is_announced() {
     let url = start_server().await;
@@ -270,6 +361,7 @@ async fn share_started_before_connecting_is_announced() {
         handle: ha,
         events: ea,
         video: None,
+        share_audio: None,
         log: vec![],
     };
     // 친구가 오기 전에 공유부터 켠다.
@@ -290,6 +382,7 @@ async fn share_started_before_connecting_is_announced() {
         handle: hb,
         events: eb,
         video: None,
+        share_audio: None,
         log: vec![],
     };
     b.wait("B 공유 알림", 20, |e| {
@@ -429,12 +522,14 @@ async fn codec_choice_is_negotiated() {
         handle: ha,
         events: ea,
         video: None,
+        share_audio: None,
         log: vec![],
     };
     let mut b = Peer {
         handle: hb,
         events: eb,
         video: None,
+        share_audio: None,
         log: vec![],
     };
     a.wait("A 연결", 20, |e| matches!(e, CallEvent::Connected { .. }))
@@ -494,12 +589,14 @@ async fn sharers_codec_choice_wins_either_way() {
             handle: ha,
             events: ea,
             video: None,
+            share_audio: None,
             log: vec![],
         };
         let mut b = Peer {
             handle: hb,
             events: eb,
             video: None,
+            share_audio: None,
             log: vec![],
         };
         a.wait("A 연결", 20, |e| matches!(e, CallEvent::Connected { .. }))
