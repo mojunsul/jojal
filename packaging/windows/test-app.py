@@ -3,11 +3,13 @@
     python packaging/windows/test-app.py <Jojal-windows.zip>
 """
 import ctypes
+import os
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+import winreg
 import zipfile
 from ctypes import wintypes
 from pathlib import Path
@@ -79,6 +81,12 @@ opened = [
 ]
 for p in opened:
     p.kill()
+
+# 알림에 보일 이름과 아이콘을 등록했는지 (README에 적은 자리)
+with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Classes\AppUserModelId\io.github.mojunsul.jojal") as key:
+    name, icon = (winreg.QueryValueEx(key, v)[0] for v in ("DisplayName", "IconUri"))
+print(f"알림: {name}, {icon}")
+assert name == "Jojal" and Path(icon) == Path(os.environ["LOCALAPPDATA"], "jojal/icon.png") and Path(icon).exists()
 
 # 켤 때 하는 일들이 서로 부딪쳐 꺼지는 일이 없는지, 하나씩 되풀이해 켜 본다 (#164).
 STARTS = 15

@@ -403,20 +403,20 @@ async fn run(
                         phone.render();
                     }
                     LobbyEvent::IncomingCall(info) => {
-                        notify::show(format!("{} 님의 전화", info.name), "Jojal에서 받을 수 있어요");
+                        notify::show(&window, format!("{} 님의 전화", info.name), "Jojal에서 받을 수 있어요");
                         phone.incoming.push(info);
                         phone.render();
                     }
                     LobbyEvent::CallMissed { call: id, name } => {
                         if phone.incoming.iter().any(|c| c.call == id) {
                             phone.incoming.retain(|c| c.call != id);
-                            notify::show("받지 못한 전화", format!("{name} 님"));
+                            notify::show(&window, "받지 못한 전화", format!("{name} 님"));
                             say(&window, format!("{name} 님의 전화를 받지 못했어요"));
                             phone.render();
                         }
                     }
                     LobbyEvent::MissedWhileBusy { name } => {
-                        notify::show("통화 중에 온 전화", format!("{name} 님"));
+                        notify::show(&window, "통화 중에 온 전화", format!("{name} 님"));
                         say(&window, format!("통화 중에 {name} 님이 전화했어요. 친구 목록에서 부를 수 있어요"));
                     }
                     LobbyEvent::Ring { name, result } => {
@@ -462,14 +462,14 @@ async fn run(
                         if let Some((handle, _)) = &call {
                             let _ = handle.add_friend(&name, key);
                         }
-                        notify::show("친구가 됐어요", format!("{name} 님"));
+                        notify::show(&window, "친구가 됐어요", format!("{name} 님"));
                         say(&window, format!("{name} 님과 친구가 됐어요"));
                     }
                     LobbyEvent::Request(p) => {
-                        notify::show("친구 요청", format!("{} 님이 친구가 되고 싶어 해요", p.handle));
+                        notify::show(&window, "친구 요청", format!("{} 님이 친구가 되고 싶어 해요", p.handle));
                     }
                     LobbyEvent::Introduced(p) => {
-                        notify::show("같은 통화에 있는 사람", format!("{} 님과 친구가 되면 서로 들려요", p.handle));
+                        notify::show(&window, "같은 통화에 있는 사람", format!("{} 님과 친구가 되면 서로 들려요", p.handle));
                     }
                     LobbyEvent::Notice(text) => say(&window, text),
                 }
