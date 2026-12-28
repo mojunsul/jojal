@@ -33,6 +33,7 @@ mod share;
 mod stats;
 #[cfg(test)]
 mod testing;
+mod toast;
 mod video;
 
 use std::cell::RefCell;
@@ -444,7 +445,9 @@ fn select_renderer(wanted: Renderer) -> Result<Renderer> {
         slint::BackendSelector::new()
             .backend_name("winit".into())
             .renderer_name(r.slint_name().into())
-            .with_winit_window_attributes_hook(window_frame)
+            .with_winit_window_attributes_hook(|attributes| {
+                toast::without_focus(window_frame(attributes))
+            })
             .select()
     };
     match try_select(wanted) {

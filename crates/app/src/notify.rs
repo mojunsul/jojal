@@ -42,12 +42,12 @@ fn bring_to_front(window: &AppWindow) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Style {
     Banner,
-    /// 앱을 보고 있어서 앱 안 알림이 보인다
+    /// 앱을 보고 있거나 전화 창이 떠 있어서 이미 보인다
     SoundOnly,
 }
 
-fn style(focused: bool) -> Style {
-    if focused {
+fn style(seen: bool) -> Style {
+    if seen {
         Style::SoundOnly
     } else {
         Style::Banner
@@ -64,9 +64,29 @@ fn is_focused(window: &AppWindow) -> bool {
 
 /// 알림을 띄운다. 오래 걸릴 수 있어 따로 도는 스레드에서 한다. 바로 돌아온다.
 pub fn show(window: &Weak<AppWindow>, title: impl Into<String>, body: impl Into<String>) {
+    show_unless(window, title, body, || false);
+}
+
+/// 전화를 알린다. 작은 창([`crate::toast`])이 떠 있으면 시스템 알림은 겹치지 않게 소리만 낸다.
+pub fn ring(window: &Weak<AppWindow>, name: &str) {
+    let title = format!("{name} 님의 전화");
+    show_unless(
+        window,
+        title,
+        "Jojal에서 받을 수 있어요",
+        crate::toast::is_open,
+    );
+}
+
+fn show_unless(
+    window: &Weak<AppWindow>,
+    title: impl Into<String>,
+    body: impl Into<String>,
+    seen: fn() -> bool,
+) {
     let (title, body) = (title.into(), body.into());
     let _ = window.upgrade_in_event_loop(move |w| {
-        let style = style(is_focused(&w));
+        let style = style(is_focused(&w) || seen());
         std::thread::spawn(move || {
             if let Err(e) = deliver(&title, &body, style) {
                 log::warn!("알림을 띄우지 못함: {e}");
@@ -111,6 +131,24 @@ pub mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         false
+    }
+
+    #[test]
+    fn a_call_makes_only_a_sound_when_its_window_is_up() {
+        on_ui(|| {
+            let w = window();
+            let style_of = |title: &str| {
+                assert!(was_shown(title, "Jojal에서 받을 수 있어요"));
+                let shown = SHOWN.lock().unwrap();
+                shown.iter().rfind(|(t, _, _)| t == title).unwrap().2
+            };
+            ring(&w.as_weak(), "창없음");
+            assert_eq!(style_of("창없음 님의 전화"), Style::Banner);
+            crate::toast::tests::ring_once(&w);
+            ring(&w.as_weak(), "창있음");
+            assert_eq!(style_of("창있음 님의 전화"), Style::SoundOnly);
+            crate::toast::close();
+        });
     }
 
     #[test]

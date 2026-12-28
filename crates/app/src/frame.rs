@@ -4,9 +4,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use slint::winit_030::WinitWindowAccessor;
-use slint::{ComponentHandle, LogicalPosition, LogicalSize};
+use slint::{CloseRequestResponse, ComponentHandle, LogicalPosition, LogicalSize};
 
-use crate::{AppWindow, Chrome};
+use crate::{toast, AppWindow, Chrome};
 
 /// 처음 통화할 때의 창 폭.
 const CALL_WIDTH: f32 = 974.0;
@@ -81,8 +81,13 @@ pub fn wire(window: &AppWindow) {
     let weak = window.as_weak();
     chrome.on_close(move || {
         with(&weak, |w| {
+            toast::close();
             let _ = w.hide();
         })
+    });
+    window.window().on_close_requested(|| {
+        toast::close();
+        CloseRequestResponse::HideWindow
     });
 }
 
