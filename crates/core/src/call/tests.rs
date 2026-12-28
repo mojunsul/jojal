@@ -5,6 +5,7 @@
 //! 두 엔진이 실제로 소리와 화면을 주고받는 것은 `crates/core/tests`가 확인한다.
 
 use super::*;
+use crate::quality::ShareCodec;
 use crate::relay::UplinkBasis;
 use jojal_protocol::wire::ClientMessage;
 use jojal_protocol::SignedSignal;
@@ -1726,6 +1727,128 @@ async fn probe_result_is_used_only_if_i_was_measured() {
     assert!(s.e.last_probe.is_none());
 }
 
+// ── 보내는 코덱 (#199) ──
+
+impl Side {
+    /// 하드웨어 인코더가 없고 CPU 스레드가 `threads`개인 컴퓨터로 만든다.
+    fn software_encoder(&mut self, threads: usize) {
+        self.e.encoders.hardware.clear();
+        self.e.threads = threads;
+    }
+
+    /// 이 친구에게 내 화면을 보내는 코덱 이름.
+    fn sends_with(&mut self, k: &PublicKey) -> String {
+        let params = self.s(k).video_sender.as_ref().unwrap().parameters();
+        let wanted = params.encodings[0].codec_payload_type;
+        params
+            .codecs
+            .iter()
+            .find(|c| wanted.is_none_or(|pt| pt == c.payload_type))
+            .unwrap()
+            .mime_type
+            .clone()
+    }
+}
+
+fn started() -> CaptureEvent {
+    CaptureEvent::Started {
+        width: 1920,
+        height: 1080,
+    }
+}
+
+#[tokio::test]
+async fn the_sharer_without_a_hardware_encoder_sends_vp9() {
+    let (mut a, mut b) = pair_with(config(), config()).await;
+    let (ka, kb) = (a.e.me, b.e.me);
+    // 제안한 쪽이든 응답한 쪽이든 보내는 사람이 혼자 정한다. 상대는 하드웨어 인코더가 있어도 된다.
+    a.software_encoder(12);
+    a.e.on_capture_event(started());
+    assert_eq!(a.sends_with(&kb), "video/VP9");
+    b.e.encoders.hardware = vec!["H264".into()];
+    b.e.on_capture_event(started());
+    assert_eq!(b.sends_with(&ka), "video/H264");
+    b.software_encoder(12);
+    b.e.on_capture_event(started());
+    assert_eq!(b.sends_with(&ka), "video/VP9");
+}
+
+#[tokio::test]
+async fn a_codec_picked_by_hand_is_kept() {
+    for (mine, theirs) in [
+        (ShareCodec::H264, ShareCodec::Auto),
+        // 상대가 고르면 협상에 그 코덱만 남는다
+        (ShareCodec::Auto, ShareCodec::H264),
+    ] {
+        let with = |codec| {
+            let mut c = config();
+            c.share.codec = codec;
+            c
+        };
+        let (mut a, b) = pair_with(with(mine), with(theirs)).await;
+        let (ka, kb) = (a.e.me, b.e.me);
+        a.software_encoder(12);
+        a.e.on_capture_event(started());
+        assert_eq!(a.sends_with(&kb), "video/H264", "{mine:?} {theirs:?}");
+        let (mut b2, mut a2) = (a, b);
+        a2.software_encoder(12);
+        a2.e.on_capture_event(started());
+        assert_eq!(a2.sends_with(&ka), "video/H264", "{mine:?} {theirs:?}");
+        b2.events();
+    }
+}
+
+#[tokio::test]
+async fn the_codec_follows_the_number_of_viewers() {
+    let (mut a, b) = pair_with(config(), config()).await;
+    let kb = b.e.me;
+    a.software_encoder(8);
+    a.e.on_share_changed(true, None);
+    a.e.on_capture_event(started());
+    assert_eq!(a.sends_with(&kb), "video/VP9");
+    let second = a.connected("둘째");
+    a.e.refresh_share_codec();
+    assert_eq!(a.sends_with(&kb), "video/VP9", "8스레드로 두 명까지");
+    let third = a.connected("셋째");
+    a.e.refresh_share_codec();
+    assert_eq!(a.sends_with(&kb), "video/H264");
+    // 아직 이어지지 않은 사람은 세지 않는다
+    a.s(&third).connected = false;
+    a.e.refresh_share_codec();
+    assert_eq!(a.sends_with(&kb), "video/VP9");
+    // 비트레이트나 크기 같은 다른 설정은 그대로다
+    let e = a.encoding(&kb);
+    assert_eq!((e.max_bitrate, e.active), (Some(6_000_000), true));
+    a.e.teardown(&second);
+}
+
+#[tokio::test]
+async fn the_codec_stays_while_someone_forwards_my_screen() {
+    let mut c = config();
+    c.share.upload_bps = Some(4_000_000);
+    c.share.max_bitrate_auto = false;
+    let (mut a, b) = pair_with(c, config()).await;
+    let kb = b.e.me;
+    a.software_encoder(8);
+    let viewer = a.connected("시청자");
+    a.e.on_share_changed(true, None);
+    a.e.on_capture_event(started());
+    assert_eq!(a.sends_with(&kb), "video/VP9");
+    a.hear(kb, uplink(50, UplinkBasis::Measured)).await;
+    assert!(a.e.planner.current().unwrap().1.forwarder() == Some(&kb));
+    // 포워더는 첫 키프레임의 코덱으로 시청자 자리를 끼운다. 도중에 바꾸면 넘기지 못한다.
+    let third = a.connected("셋째");
+    a.e.refresh_share_codec();
+    a.e.apply_video_params_all();
+    assert_eq!(a.sends_with(&kb), "video/VP9");
+    // 넘기기가 끝나면 다시 정한다
+    a.e.planner.reset();
+    a.e.refresh_share_codec();
+    assert_eq!(a.sends_with(&kb), "video/H264");
+    a.e.teardown(&viewer);
+    a.e.teardown(&third);
+}
+
 // ── 포워더와 시청자 ──
 
 /// 세 사람: 공유하는 사람, 포워더, 시청자. 포워더는 두 사람과 협상을 마쳤다.
@@ -1769,15 +1892,13 @@ async fn forwarder_passes_the_picture_on() {
     f.e.on_forward_started(kv, Codec::VP8);
     assert!(f.control().is_empty(), "공유하는 사람의 화면만 넘긴다");
 
-    // 시청자와 협상한 코덱과 다르면 넘기지 못한다고 알린다
-    let mime = f.s(&kv).video_sender.as_ref().unwrap().parameters().codecs[0]
-        .mime_type
-        .clone();
-    let (same, other) = if mime.eq_ignore_ascii_case("video/VP8") {
-        (Codec::VP8, Codec::H264)
-    } else {
-        (Codec::H264, Codec::VP8)
-    };
+    // 포워더에게 하드웨어 인코더가 있는 경우(Mac)를 본다: 시청자에게는 H.264로 보내던 자리다.
+    f.e.encoders.hardware = vec!["H264".into()];
+    f.e.apply_video_params_all();
+    let first = f.sends_with(&kv);
+    assert_eq!(first, "video/H264");
+    // 시청자와 협상하지 않은 코덱이면 넘기지 못한다고 알린다. 협상한 코덱이면 첫 번째가 아니어도 된다.
+    let (same, other) = (Codec::VP9, Codec::H265);
     let ack = |refused: &[PublicKey]| ControlMessage::Forwarding {
         epoch: 1,
         refused: refused.iter().map(|r| r.to_string()).collect(),
@@ -1794,11 +1915,13 @@ async fn forwarder_passes_the_picture_on() {
         [(ks, ControlMessage::KeyFrame), (ks, ack(&[]))]
     );
     assert!(f.s(&kv).forwarding_to);
+    assert_eq!(f.sends_with(&kv), "video/VP9");
     assert!(f.s(&ks).video_sender.is_some() && !f.s(&ks).forwarding_to);
 
     // 시청자가 빠지면 되돌린다
     f.hear(ks, forward_plan(2, Some(kf), &[])).await;
     assert!(!f.s(&kv).forwarding_to && f.e.forward.is_some());
+    assert_eq!(f.sends_with(&kv), first, "내 화면은 다시 첫 코덱으로");
     f.hear(ks, forward_plan(3, Some(kf), &[kv])).await;
     assert!(f.s(&kv).forwarding_to);
     f.hear(ks, control_share(false)).await;

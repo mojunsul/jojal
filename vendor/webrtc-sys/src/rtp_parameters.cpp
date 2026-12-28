@@ -211,8 +211,18 @@ webrtc::RtpParameters to_native_rtp_parameters(RtpParameters params) {
   for (auto header : params.header_extensions)
     native.header_extensions.push_back(to_native_rtp_extension(header));
 
-  for (auto encoding : params.encodings)
+  for (auto encoding : params.encodings) {
     native.encodings.push_back(to_native_rtp_encoding_paramters(encoding));
+    // Jojal: the codec to send with, by the payload type of a negotiated codec.
+    if (encoding.has_codec_payload_type) {
+      for (const auto& codec : native.codecs) {
+        if (codec.payload_type == encoding.codec_payload_type) {
+          native.encodings.back().codec = codec;
+          break;
+        }
+      }
+    }
+  }
 
   native.rtcp = to_native_rtcp_paramaters(params.rtcp);
 
@@ -439,8 +449,21 @@ RtpParameters to_rust_rtp_parameters(webrtc::RtpParameters params) {
   for (auto header : params.header_extensions)
     rust.header_extensions.push_back(to_rust_rtp_extension(header));
 
-  for (auto encoding : params.encodings)
-    rust.encodings.push_back(to_rust_rtp_encoding_parameters(encoding));
+  for (auto encoding : params.encodings) {
+    RtpEncodingParameters rust_encoding =
+        to_rust_rtp_encoding_parameters(encoding);
+    // Jojal: see to_native_rtp_parameters.
+    if (encoding.codec.has_value()) {
+      for (const auto& codec : params.codecs) {
+        if (static_cast<const webrtc::RtpCodec&>(codec) == *encoding.codec) {
+          rust_encoding.has_codec_payload_type = true;
+          rust_encoding.codec_payload_type = codec.payload_type;
+          break;
+        }
+      }
+    }
+    rust.encodings.push_back(std::move(rust_encoding));
+  }
 
   rust.rtcp = to_rust_rtcp_parameters(params.rtcp);
 

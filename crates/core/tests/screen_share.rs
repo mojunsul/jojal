@@ -140,7 +140,7 @@ async fn listen(audio: &mut RemoteAudio, secs: u64) -> (usize, f32) {
 /// CI의 Mac 가상 머신은 붐빌 때 대역폭 추정이 0.4Mbps 아래로 떨어지면 VideoToolbox 하드웨어 인코더가
 /// 몇 초씩 프레임을 내지 않는다 (같은 시험을 따로 돌리거나 공유를 10번 열고 닫아도 정상).
 /// 흐름 시험은 우리 코드를 보는 것이라 Mac에서는 VP8로 돌리고, H.264 하드웨어 경로는
-/// `full_hd_share_uses_h264_under_bitrate_cap`이 계속 본다.
+/// `full_hd_share_uses_the_right_codec_under_bitrate_cap`이 계속 본다.
 fn flow_codec() -> jojal_core::quality::ShareCodec {
     if cfg!(target_os = "macos") {
         jojal_core::quality::ShareCodec::Vp8
@@ -416,9 +416,9 @@ async fn bad_share_settings_fail_right_away() {
     ha.hang_up().await;
 }
 
-/// 1080p 30fps 공유가 기본 설정(H.264 우선, 3Mbps 상한)대로 오가는지 통계로 본다.
+/// 1080p 30fps 공유가 기본 설정(하드웨어 인코더가 있으면 H.264, 없으면 VP9, 3Mbps 상한)대로 오가는지 통계로 본다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn full_hd_share_uses_h264_under_bitrate_cap() {
+async fn full_hd_share_uses_the_right_codec_under_bitrate_cap() {
     let (a, mut b) = connected_pair("hd-room").await;
     a.handle.start_share(pattern(1920, 1080, 30)).unwrap();
     b.wait("B 공유 알림", 10, |e| {
@@ -478,8 +478,14 @@ async fn full_hd_share_uses_h264_under_bitrate_cap() {
     println!("받는 쪽: {:?}", sb.recv_line());
     let send = sa.video_send.expect("보내는 통계");
     let recv = sb.video_recv.expect("받는 통계");
-    assert!(send.codec.contains("H264"), "H.264여야 함: {}", send.codec);
-    assert!(recv.codec.contains("H264"), "H.264여야 함: {}", recv.codec);
+    // 하드웨어 H.264 인코더가 없으면 VP9로 보낸다 (#199)
+    let codec = if a.handle.video_encoders().hardware.contains(&"H264".into()) {
+        "H264"
+    } else {
+        "VP9"
+    };
+    assert!(send.codec.contains(codec), "{codec}여야 함: {}", send.codec);
+    assert!(recv.codec.contains(codec), "{codec}여야 함: {}", recv.codec);
     if cfg!(target_os = "macos") {
         // Mac은 VideoToolbox 하드웨어 인코더를 써야 한다 (소프트웨어 OpenH264로 넘어가면 CPU를 많이 쓰고 fps가 떨어진다).
         assert!(
@@ -496,6 +502,63 @@ async fn full_hd_share_uses_h264_under_bitrate_cap() {
     // 얼마나 보내는지는 기기 속도에 달려 있다. 여기서는 화면이 오가는지만 본다.
     assert!(send.bitrate_bps > 0.0, "화면을 보내지 않음: {send:?}");
     assert!(recv.width > 0 && recv.fps > 0.0, "받는 화면: {recv:?}");
+    drain.abort();
+    a.handle.hang_up().await;
+    b.handle.hang_up().await;
+}
+
+/// 화면 전체를 공유하며 창을 이리저리 옮겨도 찍은 만큼 간다 (#199).
+///
+/// OpenH264로 보내면 비트레이트에 안 들어가는 장을 건너뛰어 30fps가 3~5fps로 떨어진다.
+/// 하드웨어 인코더를 쓰는 Mac은 이 문제가 없고, CI의 Mac 가상 머신은 그 인코더가 자주 멎어 돌리지 않는다.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dragging_a_window_keeps_the_frame_rate() {
+    let (a, mut b) = connected_pair("drag-room").await;
+    if b.video.is_none() {
+        b.wait("B 영상 자리", 10, |e| {
+            matches!(e, CallEvent::RemoteVideo { .. })
+        })
+        .await;
+    }
+    let mut video = b.video.take().unwrap();
+    let got = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = got.clone();
+    let drain = tokio::spawn(async move {
+        while video.next_frame().await.is_some() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    a.handle
+        .start_share(CaptureConfig {
+            target: CaptureTarget::MovingWindow {
+                width: 1920,
+                height: 1080,
+            },
+            ..pattern(1920, 1080, 30)
+        })
+        .unwrap();
+    // 대역폭 추정이 올라갈 시간을 준 뒤 6초 동안 찍은 장과 받은 장을 견준다. 느린 CI 기기에서는
+    // 찍는 장도 줄어들므로 절대 숫자로 보지 않는다.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let now = || {
+        let received = got.load(std::sync::atomic::Ordering::Relaxed);
+        (a.handle.share_counters().unwrap().frames, received)
+    };
+    let before = now();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let after = now();
+    let (captured, received) = (after.0 - before.0, after.1 - before.1);
+    let stats = a.handle.stats().await.unwrap();
+    println!(
+        "찍음 {captured}장, 받음 {received}장, {:?}",
+        stats[0].stats.send_line()
+    );
+    assert!(captured > 0);
+    assert!(
+        received * 10 >= captured * 8,
+        "6초 동안 {captured}장을 찍어 {received}장만 받음"
+    );
     drain.abort();
     a.handle.hang_up().await;
     b.handle.hang_up().await;

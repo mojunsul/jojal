@@ -12,6 +12,7 @@ use std::time::Duration;
 use jojal_core::call::{start_call, AudioMode, CallConfig, CallEvent, CallHandle, RemoteVideo};
 use jojal_core::capture::{CaptureConfig, CaptureTarget};
 use jojal_core::profile::Friends;
+use jojal_core::quality::ShareCodec;
 use jojal_core::Identity;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::timeout;
@@ -164,6 +165,18 @@ async fn pump_all(m: &mut [Member], d: Duration) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn forwarder_relays_ciphertext_and_hands_over() {
+    relay_and_hand_over(ShareCodec::Vp8).await;
+}
+
+/// 하드웨어 인코더가 없는 사람은 협상한 첫 코덱(H.264)이 아니라 VP9로 보낸다. 포워더도 그대로 넘긴다 (#199).
+/// CI의 Mac 가상 머신은 H.264 하드웨어 인코더가 자주 멎어 돌리지 않는다.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn forwarder_relays_the_codec_the_sharer_picked() {
+    relay_and_hand_over(ShareCodec::Auto).await;
+}
+
+async fn relay_and_hand_over(codec: ShareCodec) {
     let _ = env_logger::builder().is_test(true).try_init();
     // 솔이 공유한다. 화면 한 줄에 3Mbps(넉넉히 3.75Mbps)라 솔의 4Mbps로는 한 명에게만 보낼 수 있다.
     let people: [(&str, u64); 4] = [("솔", 4), ("민", 20), ("준", 50), ("하", 10)];
@@ -190,7 +203,7 @@ async fn forwarder_relays_ciphertext_and_hands_over() {
                 max_bitrate_bps: 3 * MBPS,
                 max_bitrate_auto: false,
                 upload_bps: Some(mbps * MBPS),
-                codec: jojal_core::quality::ShareCodec::Vp8,
+                codec,
                 ..Default::default()
             },
             hide_ip: false,

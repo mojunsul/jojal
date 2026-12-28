@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use jojal_core::call::{start_call, AudioMode, CallConfig, CallEvent, CallHandle};
-use jojal_core::capture::CaptureTarget;
+use jojal_core::capture::{CaptureSnapshot, CaptureTarget};
 use jojal_core::profile::Friends;
 use jojal_core::quality::CallStats;
 use jojal_core::Identity;
@@ -145,6 +145,7 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
     let mut mem = 0f32;
     let mut sends: Vec<CallStats> = Vec::new();
     let mut last_recv = CallStats::default();
+    let mut last_capture = (Instant::now(), CaptureSnapshot::default());
     let total = Duration::from_secs(args.seconds);
     while started.elapsed() < total {
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -159,11 +160,17 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
         }
         if measuring_since.is_none() {
             measuring_since = Some((Instant::now(), *received_rx.borrow_and_update()));
+            last_capture = (Instant::now(), sender.share_counters().unwrap_or_default());
             continue;
         }
         if let Some((c, m)) = sample {
             cpu.push(c);
             mem = mem.max(m);
+        }
+        if let Some(c) = sender.share_counters() {
+            let secs = last_capture.0.elapsed().as_secs_f64();
+            println!("[찍기]   {}", c.rate_line(&last_capture.1, secs));
+            last_capture = (Instant::now(), c);
         }
         if let Some(line) = s.send_line() {
             println!("[보내기] {line}");

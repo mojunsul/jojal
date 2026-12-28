@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use libwebrtc::media_stream_track::MediaStreamTrack;
 use libwebrtc::native::encoded_tap::{generate_key_frame, EncodedTap};
 use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
-use libwebrtc::rtp_sender::VideoEncoderBackend;
+use libwebrtc::rtp_parameters::RtpCodecParameters;
+use libwebrtc::rtp_sender::{RtpSender, VideoEncoderBackend};
 use libwebrtc::video_frame::{EncodedFrameType, EncodedVideoCodec, EncodedVideoFrame};
 use libwebrtc::video_source::native::NativeVideoSource;
 use libwebrtc::video_source::VideoResolution;
@@ -127,6 +128,30 @@ fn codec_mime(codec: EncodedVideoCodec) -> &'static str {
         EncodedVideoCodec::VP9 => "video/VP9",
         EncodedVideoCodec::AV1 => "video/AV1",
         _ => "",
+    }
+}
+
+/// 이 자리가 `codec`에 맞는 첫 코덱으로 보내게 한다. 협상한 코덱에 없으면 바꾸지 않고 `false`.
+fn send_with(sender: &RtpSender, codec: impl Fn(&RtpCodecParameters) -> bool) -> bool {
+    let mut params = sender.parameters();
+    let Some(i) = params.codecs.iter().position(codec) else {
+        return false;
+    };
+    let wanted = params.codecs[i].payload_type;
+    let current = params.encodings.first().and_then(|e| e.codec_payload_type);
+    // 목록 맨 앞이 지금 보내는 코덱이다.
+    if i == 0 && current.is_none_or(|pt| pt == wanted) {
+        return true;
+    }
+    for enc in &mut params.encodings {
+        enc.codec_payload_type = Some(wanted);
+    }
+    match sender.set_parameters(params) {
+        Ok(()) => true,
+        Err(e) => {
+            log::warn!("화면 코덱 정하기 실패: {e:?}");
+            false
+        }
     }
 }
 
@@ -417,16 +442,10 @@ impl Engine {
                 continue;
             };
             if wanted {
-                // 이 연결에서 협상한 코덱이 공유하는 사람의 코덱과 같아야 그대로 넘길 수 있다.
-                let negotiated = sender
-                    .parameters()
-                    .codecs
-                    .first()
-                    .map(|c| c.mime_type.clone())
-                    .unwrap_or_default();
-                if !negotiated.eq_ignore_ascii_case(want) {
+                // 공유하는 사람의 코덱이 이 연결에서 협상한 코덱에 있어야 그대로 넘길 수 있다.
+                if !send_with(&sender, |c| c.mime_type.eq_ignore_ascii_case(want)) {
                     log::info!(
-                        "{}와는 {negotiated}로 협상해서 {want} 화면을 넘길 수 없음",
+                        "{}와는 {want}를 협상하지 않아서 화면을 넘길 수 없음",
                         peer.short()
                     );
                     refused.push(peer);
@@ -463,6 +482,9 @@ impl Engine {
                 log::warn!("화면 공유 트랙 되돌리기 실패: {e:?}");
             }
             sender.set_video_encoder_backend(VideoEncoderBackend::Auto);
+            if let Some(first) = s.first_codec {
+                send_with(sender, |c| c.payload_type == first);
+            }
         }
         if let Some(fc) = s
             .video_sender_cryptor

@@ -28,7 +28,7 @@ use libwebrtc::desktop_capturer::{
 use libwebrtc::native::yuv_helper;
 use libwebrtc::video_frame::{I420Buffer, VideoBuffer};
 
-use crate::video::TestPattern;
+use crate::video::{MovingWindow, TestPattern};
 
 /// 무엇을 찍을 수 있는 대상의 종류.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,6 +77,8 @@ pub enum CaptureTarget {
     Picker,
     /// 실제 화면 대신 움직이는 시험 영상 (자동 테스트, CI용)
     TestPattern { width: u32, height: u32 },
+    /// 바탕 화면 위에서 창을 계속 끄는 시험 영상. 화면이 크게 움직일 때를 잴 때 쓴다 (#199)
+    MovingWindow { width: u32, height: u32 },
 }
 
 impl CaptureTarget {
@@ -89,6 +91,9 @@ impl CaptureTarget {
             CaptureTarget::Window(Some(id)) => format!("창 {id}"),
             CaptureTarget::Picker => "고르기 화면에서 고른 화면".into(),
             CaptureTarget::TestPattern { width, height } => format!("시험 영상 {width}×{height}"),
+            CaptureTarget::MovingWindow { width, height } => {
+                format!("창을 옮기는 시험 영상 {width}×{height}")
+            }
         }
     }
 }
@@ -397,7 +402,7 @@ pub(crate) fn capturer_for(target: &CaptureTarget, system_picker: bool) -> Optio
         CaptureTarget::Window(_) => Some(CapturerKind::Window),
         CaptureTarget::Picker if system_picker => Some(CapturerKind::SystemPicker),
         CaptureTarget::Picker => Some(CapturerKind::Window),
-        CaptureTarget::TestPattern { .. } => None,
+        CaptureTarget::TestPattern { .. } | CaptureTarget::MovingWindow { .. } => None,
     }
 }
 
@@ -548,7 +553,8 @@ type Mailbox = Arc<Mutex<Option<std::result::Result<Option<I420Buffer>, CaptureE
 impl Worker {
     fn run(&mut self, ready: std::sync::mpsc::Sender<Result<()>>) {
         match self.config.target.clone() {
-            CaptureTarget::TestPattern { width, height } => {
+            target @ (CaptureTarget::TestPattern { width, height }
+            | CaptureTarget::MovingWindow { width, height }) => {
                 if width < 64 || height < 64 || width % 2 != 0 || height % 2 != 0 {
                     let _ = ready.send(Err(anyhow!(
                         "시험 영상 크기는 64 이상의 짝수여야 함 ({width}×{height})"
@@ -556,7 +562,7 @@ impl Worker {
                     return;
                 }
                 let _ = ready.send(Ok(()));
-                self.run_pattern(width, height);
+                self.run_pattern(&target, width, height);
             }
             target => {
                 let (capturer, mailbox) = match self.open(&target) {
@@ -582,7 +588,7 @@ impl Worker {
         let (kind, wanted) = match target {
             CaptureTarget::Screen(id) => (SourceKind::Screen, *id),
             CaptureTarget::Window(id) => (SourceKind::Window, *id),
-            CaptureTarget::Picker | CaptureTarget::TestPattern { .. } => (SourceKind::Window, None),
+            _ => (SourceKind::Window, None),
         };
         let mut capturer = new_capturer(capturer_kind, cursor)?;
         let source: Option<CaptureSource> = if picker {
@@ -669,14 +675,23 @@ impl Worker {
         }
     }
 
-    fn run_pattern(&mut self, width: u32, height: u32) {
+    fn run_pattern(&mut self, target: &CaptureTarget, width: u32, height: u32) {
         let (width, height) = fit_within(width, height, self.config.max_size);
-        let mut pattern = TestPattern::new(width, height);
+        let mut next_frame: Box<dyn FnMut() -> I420Buffer> = match target {
+            CaptureTarget::MovingWindow { .. } => {
+                let mut moving = MovingWindow::new(width, height, self.config.fps);
+                Box::new(move || moving.next_frame())
+            }
+            _ => {
+                let mut pattern = TestPattern::new(width, height);
+                Box::new(move || pattern.next_frame())
+            }
+        };
         let interval = Duration::from_secs_f64(1.0 / self.config.fps as f64);
         let mut next = Instant::now();
         while !self.stop.load(Ordering::Acquire) {
             let started = Instant::now();
-            let buffer = pattern.next_frame();
+            let buffer = next_frame();
             self.counters
                 .convert_us
                 .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
