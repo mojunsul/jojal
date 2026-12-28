@@ -596,6 +596,8 @@ fn a_friend_who_started_over_can_talk_again() {
 
 #[test]
 fn limits_on_what_can_be_written_and_received() {
+    // 두 앱의 판이 달라도 같아야 한다. 받는 쪽이 더 짧으면 그 말은 영영 가지 않는다.
+    assert_eq!(MAX_TEXT_BYTES, 4096);
     let b = Bench::new();
     let (_s, mut talk) = b.open();
     for bad in ["", "  \n ", &"가".repeat(MAX_TEXT_BYTES / 3 + 1)] {
