@@ -31,6 +31,8 @@ server=jojal.mojunsul.com
 python3 "$(dirname "$0")/../server-is-blocked.py" "$server"
 open -n "$app" --args --home "$home"
 wait_log "$home/logs/jojal.log" "창을 띄움"
+# 앱 묶음으로 켜면 알림을 Jojal 이름으로 띄울 수 있게 macOS에 묻는다. 여기서 앱이 꺼지지 않아야 한다.
+wait_log "$home/logs/jojal.log" "시스템 알림: 허용할지"
 # 설정 없이 정해진 서버로 접속한다. 여기서는 막아 두었으므로 붙지 못했다는 줄이 나온다.
 tried="로비 접속 끊김 (wss://$server)"
 wait_log "$home/logs/jojal.log" "$tried"
