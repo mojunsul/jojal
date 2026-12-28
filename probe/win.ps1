@@ -25,7 +25,14 @@ $t = New-Object Windows.UI.Notifications.ToastNotification $x
 $n = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id)
 "setting: $($n.Setting)"
 $n.Show($t)
-Start-Sleep 2; Shot 1; Start-Sleep 2; Shot 2
+Start-Sleep 2
+Add-Type -Name K -Namespace W -MemberDefinition '[DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr e);'
+$z=[UIntPtr]::Zero; [W.K]::keybd_event(0x5B,0,0,$z); [W.K]::keybd_event(0x4E,0,0,$z); [W.K]::keybd_event(0x4E,0,2,$z); [W.K]::keybd_event(0x5B,0,2,$z)
+Start-Sleep 4; Shot 1
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+$root=[System.Windows.Automation.AutomationElement]::RootElement
+foreach ($w in $root.FindAll('Children',[System.Windows.Automation.Condition]::TrueCondition)) { "WIN $($w.Current.Name) | $($w.Current.ClassName)"
+  if ($w.Current.Name -match 'otification') { foreach ($e in $w.FindAll('Descendants',[System.Windows.Automation.Condition]::TrueCondition)) { "  $($e.Current.ControlType.ProgrammaticName) | $($e.Current.Name) | $($e.Current.AutomationId)" } } }
 "history: $([Windows.UI.Notifications.ToastNotificationManager]::History.GetHistory($id).Count)"
 Get-ItemProperty 'HKCU:\AppEvents\Schemes\Apps\.Default\Notification.Looping.Call\.Current' | Out-String
 Get-ChildItem C:\Windows\Media\Ring* | Select-Object Name | Out-String

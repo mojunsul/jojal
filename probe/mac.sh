@@ -6,6 +6,14 @@ cp crates/app/assets/jojal.icns "$A/Contents/Resources/"
 swiftc -o "$A/Contents/MacOS/Jojal" probe/main.swift
 codesign --force --sign - "$A"
 touch out/log.txt
+launchctl list | grep -i notif
+launchctl print-disabled gui/$(id -u) | grep -i notif
+launchctl enable gui/$(id -u)/com.apple.notificationcenterui.agent
+launchctl enable gui/$(id -u)/com.apple.notificationcenterui
+launchctl load -w /System/Library/LaunchAgents/com.apple.notificationcenterui.plist
+launchctl kickstart gui/$(id -u)/com.apple.notificationcenterui.agent
+sleep 3
+launchctl list | grep -i notif
 open -n "$A" --args "$PWD/out/log.txt"
 sleep 4; screencapture -x out/1.png; cat out/log.txt
 osascript -e 'tell application "System Events" to get name of every process'
