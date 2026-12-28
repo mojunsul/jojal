@@ -113,6 +113,11 @@ impl Side {
         self.events().iter().map(|e| format!("{e:?}")).collect()
     }
 
+    /// 프레임 제한을 새로 시작하게 한 연결.
+    fn resets(&mut self) -> Vec<PublicKey> {
+        self.e.adaptation_resets.lock().unwrap().clone()
+    }
+
     /// 보내려 한 제어 메시지.
     fn control(&mut self) -> Vec<(PublicKey, ControlMessage)> {
         std::mem::take(&mut *self.e.control_log.lock().unwrap())
@@ -1942,4 +1947,246 @@ async fn a_friend_who_joins_mid_share_gets_the_sound() {
     negotiate(&mut a, &mut b, ("가", "나")).await;
     let kb = b.e.me;
     assert!(share_audio_on(&mut a, &kb));
+}
+
+// ── 신호가 약하면 해상도를 낮추기 (#167) ──
+
+/// 대역폭 때문에 fps가 떨어진 연결 숫자
+fn weak_link() -> CallStats {
+    use crate::quality::VideoSendStats;
+    CallStats {
+        video_send: Some(VideoSendStats {
+            width: 1920,
+            height: 1080,
+            fps: 8.0,
+            bitrate_bps: 2e6,
+            bitrate_known: true,
+            limited_by: "대역폭".into(),
+            ..VideoSendStats::default()
+        }),
+        // 720p(6Mbps × 4/9 = 2.67Mbps)는 감당하고 1080p는 못 한다
+        available_outgoing_bps: Some(3e6),
+        ..CallStats::default()
+    }
+}
+
+/// 여유가 넉넉한 연결 숫자
+fn roomy_link() -> CallStats {
+    let mut s = weak_link();
+    let v = s.video_send.as_mut().unwrap();
+    v.fps = 60.0;
+    v.limited_by.clear();
+    s.available_outgoing_bps = Some(20e6);
+    s
+}
+
+/// 공유를 시작한 두 사람 (`가`가 1080p 화면을 `나`에게 보낸다).
+async fn sharing_pair() -> (Side, Side, PublicKey) {
+    let (mut a, b) = pair_with(config(), config()).await;
+    let kb = b.e.me;
+    a.e.share_fps = 60;
+    a.e.on_share_changed(true, None);
+    a.e.on_capture_event(CaptureEvent::Started {
+        width: 1920,
+        height: 1080,
+    });
+    a.events();
+    a.control();
+    (a, b, kb)
+}
+
+/// 2초마다 같은 숫자를 `secs`초 동안 넣는다.
+fn feed(a: &mut Side, peer: PublicKey, t0: Instant, from: u64, secs: u64, stats: &CallStats) {
+    for t in from..from + secs {
+        a.e.on_share_link(peer, stats, None, t0 + Duration::from_secs(t));
+    }
+}
+
+fn lowered(height: Option<u32>) -> ControlMessage {
+    ControlMessage::ShareLowered { height }
+}
+
+#[tokio::test]
+async fn a_weak_link_lowers_the_picture_and_says_so_on_both_sides() {
+    let (mut a, _b, kb) = sharing_pair().await;
+    let t0 = Instant::now();
+    feed(&mut a, kb, t0, 0, 2, &weak_link());
+    assert_eq!(
+        a.encoding(&kb).scale_resolution_down_by,
+        Some(1.0),
+        "아직 4초가 안 됨"
+    );
+    assert!(a.control().is_empty());
+    feed(&mut a, kb, t0, 2, 1, &weak_link());
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.5));
+    // libwebrtc가 그동안 깎아 둔 프레임 제한을 새로 시작하게 한다 (망이 풀려도 묶여 있는 일이 있다)
+    assert_eq!(a.resets(), [kb]);
+    assert_eq!(a.control(), [(kb, lowered(Some(720)))]);
+    assert_eq!(
+        a.log(),
+        [r#"ShareLowered { name: "나", height: Some(720) }"#]
+    );
+    // 여유가 돌아오면 3초 뒤 원래대로, 안내는 그 4초 뒤에 사라진다
+    feed(&mut a, kb, t0, 3, 3, &roomy_link());
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.5));
+    feed(&mut a, kb, t0, 6, 1, &roomy_link());
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.0));
+    assert!(a.control().is_empty(), "안내는 아직");
+    feed(&mut a, kb, t0, 7, 4, &roomy_link());
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.0));
+    assert_eq!(a.control(), [(kb, lowered(None))]);
+    assert_eq!(a.log(), [r#"ShareLowered { name: "나", height: None }"#]);
+}
+
+#[tokio::test]
+async fn a_turn_link_starts_its_steps_below_720() {
+    let (mut a, _b, kb) = sharing_pair().await;
+    a.s(&kb).relayed = true;
+    a.e.apply_video_params(&kb);
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.5));
+    // TURN 상한(1.5Mbps)도 감당하지 못하는 여유
+    let mut weak = weak_link();
+    weak.available_outgoing_bps = Some(1e6);
+    feed(&mut a, kb, Instant::now(), 0, 6, &weak);
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(2.0));
+    assert_eq!(a.control(), [(kb, lowered(Some(540)))]);
+}
+
+#[tokio::test]
+async fn nothing_is_lowered_when_not_sharing_or_asked_to_keep_sharpness() {
+    let (mut a, _b, kb) = sharing_pair().await;
+    a.e.on_share_changed(false, None);
+    a.control();
+    a.events();
+    feed(&mut a, kb, Instant::now(), 0, 10, &weak_link());
+    assert!(a.control().is_empty() && a.events().is_empty());
+
+    let mut c = config();
+    c.share.quality = ShareQuality::Sharp;
+    let (mut a, b) = pair_with(c, config()).await;
+    let kb = b.e.me;
+    a.e.on_share_changed(true, None);
+    a.e.on_capture_event(CaptureEvent::Started {
+        width: 1920,
+        height: 1080,
+    });
+    a.control();
+    feed(&mut a, kb, Instant::now(), 0, 10, &weak_link());
+    assert!(a.control().is_empty());
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.0));
+}
+
+#[tokio::test]
+async fn a_new_share_starts_at_full_size_again() {
+    let (mut a, _b, kb) = sharing_pair().await;
+    feed(&mut a, kb, Instant::now(), 0, 6, &weak_link());
+    a.control();
+    a.events();
+    a.e.on_share_changed(false, None);
+    a.e.on_share_changed(true, None);
+    a.e.on_capture_event(CaptureEvent::Started {
+        width: 1920,
+        height: 1080,
+    });
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.0));
+}
+
+#[tokio::test]
+async fn the_viewer_hears_when_the_picture_is_lowered() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    let other = s.connected("다");
+    // 공유하지 않는 사람이 보낸 것은 버린다
+    s.hear(other, lowered(Some(720))).await;
+    assert!(s.events().is_empty());
+    s.hear(a, control_share(true)).await;
+    s.events();
+    s.hear(a, lowered(Some(720))).await;
+    assert_eq!(
+        s.log(),
+        [r#"RemoteShareLowered { name: "가", height: Some(720) }"#]
+    );
+    s.hear(a, lowered(None)).await;
+    assert_eq!(
+        s.log(),
+        [r#"RemoteShareLowered { name: "가", height: None }"#]
+    );
+}
+
+#[test]
+fn old_apps_skip_the_new_message() {
+    // 새 메시지는 새 종류 이름으로 나간다
+    assert_eq!(
+        String::from_utf8(lowered(Some(720)).encode()).unwrap(),
+        r#"{"type":"share_lowered","height":720}"#
+    );
+    // 옛 앱처럼 모르는 종류를 받으면 버린다 (통화는 그대로)
+    assert_eq!(
+        ControlMessage::decode(br#"{"type":"share_future","height":720}"#),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_resized_share_drops_the_old_notice() {
+    let (mut a, _b, kb) = sharing_pair().await;
+    feed(&mut a, kb, Instant::now(), 0, 6, &weak_link());
+    a.control();
+    a.events();
+    a.e.on_capture_event(CaptureEvent::Resized {
+        width: 2560,
+        height: 1440,
+    });
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.0));
+    assert_eq!(a.control(), [(kb, lowered(None))]);
+    assert_eq!(
+        a.log(),
+        [
+            r#"ShareLowered { name: "나", height: None }"#,
+            "ShareResized { width: 2560, height: 1440 }"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_picture_comes_back_when_the_upload_recovers() {
+    let (mut a, _b, kb) = sharing_pair().await;
+    let t0 = Instant::now();
+    feed(&mut a, kb, t0, 0, 6, &weak_link());
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.5));
+    a.control();
+    // 망이 풀려 여유는 넉넉한데 libwebrtc는 아직 "대역폭 때문에" 2fps로 묶여 있다
+    let mut stuck = weak_link();
+    stuck.video_send.as_mut().unwrap().fps = 2.0;
+    stuck.available_outgoing_bps = Some(20e6);
+    feed(&mut a, kb, t0, 6, 30, &stuck);
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.0));
+    let resets = a.resets();
+    assert!(
+        resets.len() >= 2 && resets.iter().all(|k| *k == kb),
+        "올릴 때도 새로 시작"
+    );
+    // 화질 설정은 원래대로 돌아와 있다
+    let sender = a.s(&kb).video_sender.clone().unwrap();
+    assert_eq!(
+        format!("{:?}", sender.parameters().degradation_preference()),
+        format!("{:?}", Some(ShareQuality::Balanced.degradation()))
+    );
+    assert_eq!(a.control(), [(kb, lowered(None))]);
+}
+
+#[tokio::test]
+async fn a_stuck_frame_limit_is_restarted_without_changing_size() {
+    let (mut a, _b, kb) = sharing_pair().await;
+    // 여유는 넉넉한데 libwebrtc가 "대역폭 때문"이라며 20fps에 묶어 둔다
+    let mut stuck = weak_link();
+    stuck.video_send.as_mut().unwrap().fps = 20.0;
+    stuck.available_outgoing_bps = Some(20e6);
+    feed(&mut a, kb, Instant::now(), 0, 12, &stuck);
+    assert_eq!(a.resets(), [kb]);
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.0));
+    assert!(
+        a.control().is_empty() && a.events().is_empty(),
+        "안내는 없음"
+    );
 }

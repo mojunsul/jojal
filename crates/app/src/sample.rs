@@ -45,6 +45,10 @@ pub enum Sample {
     WatchAll,
     /// 공유할 화면 고르기
     Pick,
+    /// 친구 신호가 약해서 낮춰 받는 화면 보기
+    WatchWeak,
+    /// 내 신호가 약해서 낮춰 보내며 공유
+    ShareWeak,
     /// 전화가 옴 (작은 창은 4초 뒤에 뜬다)
     Ring,
 }
@@ -52,9 +56,12 @@ pub enum Sample {
 impl Sample {
     fn members(self) -> &'static [&'static str] {
         match self {
-            Self::Call | Self::Watch | Self::WatchAll | Self::Pick => {
-                &["지우", "harin", "민재", "도윤"]
-            }
+            Self::Call
+            | Self::Watch
+            | Self::WatchAll
+            | Self::Pick
+            | Self::WatchWeak
+            | Self::ShareWeak => &["지우", "harin", "민재", "도윤"],
             Self::CallOne => &["지우"],
             Self::CallSeven => &["지우", "harin", "민재", "도윤", "yuna", "서준"],
             _ => &[],
@@ -226,11 +233,19 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
             w.set_share_audio(false);
             w.set_share_picker_open(true);
         }
-        if matches!(sample, Sample::Watch | Sample::WatchAll) {
+        if matches!(sample, Sample::Watch | Sample::WatchAll | Sample::WatchWeak) {
             call::set_peer_sharing(w, "지우", true);
             w.set_remote_frame(screen_picture()?);
             w.set_share_stats("1280×720 60fps".into());
             w.set_remote_sharing(true);
+        }
+        if sample == Sample::WatchWeak {
+            w.set_recv_weak("지우 님 신호가 약해서 화질이 낮아졌어요".into());
+        }
+        if sample == Sample::ShareWeak {
+            w.set_sharing(true);
+            w.set_share_stats("1280×720 60fps".into());
+            w.set_send_weak("신호가 약해서 화질을 낮췄어요".into());
         }
         if sample == Sample::WatchAll {
             w.set_sharing(true);

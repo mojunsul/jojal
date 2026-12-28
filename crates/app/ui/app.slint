@@ -183,6 +183,12 @@ export component AppWindow inherits Window {
     in property <image> remote-frame;
     in property <string> share-stats;
     in-out property <bool> show-share-stats: true;
+    // 신호가 약해서 화질을 낮췄다는 안내 (숫자 보기를 꺼도 아래 막대 왼쪽에 보인다)
+    in property <string> send-weak;
+    in property <string> recv-weak;
+    out property <string> weak-text: root.send-weak != "" ? root.send-weak : root.recv-weak;
+    // 친구마다 낮춘 세로 픽셀 ("이름\t픽셀" 줄들). 앱이 안내 글을 만들 때만 쓴다.
+    in-out property <string> lowered-to;
 
     callback open-logs();
     callback open-test-person();
@@ -411,6 +417,7 @@ export component AppWindow inherits Window {
                 muted: root.muted;
                 sharing: root.sharing;
                 sharing-text: root.sharing-text;
+                weak: root.weak-text;
                 in-call: root.call-phase == "in-call";
                 share-starting: root.share-starting;
                 toggle-mute => {

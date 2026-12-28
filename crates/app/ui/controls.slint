@@ -62,6 +62,8 @@ export component CallControls inherits Rectangle {
     in property <bool> sharing;
     // 내 화면을 공유하는 동안 늘 보이는 말
     in property <string> sharing-text;
+    // 신호가 약해서 화질을 낮췄다는 말. 있으면 잠깐 보여 줄 말과 암호화 표시 대신 보인다.
+    in property <string> weak;
     in property <bool> in-call;
     in property <bool> share-starting;
     callback toggle-mute();
@@ -100,7 +102,25 @@ export component CallControls inherits Rectangle {
                 overflow: elide;
             }
         }
-        if root.note != "" || (root.secure && !root.sharing): HorizontalLayout {
+        if root.weak != "": HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    source: @image-url("icons/signal-weak.svg");
+                    tint: Theme.weak;
+                    width: 12px;
+                }
+            }
+            Text {
+                text: root.weak;
+                color: Theme.ink;
+                font-size: Theme.small;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+        }
+        if root.weak == "" && (root.note != "" || (root.secure && !root.sharing)): HorizontalLayout {
             spacing: 6px;
             if root.note == "": VerticalLayout {
                 alignment: center;
