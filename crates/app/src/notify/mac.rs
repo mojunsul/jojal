@@ -5,6 +5,7 @@
 
 #![allow(unsafe_code)]
 
+use std::process::Command;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -29,7 +30,7 @@ struct Ivars {
 }
 
 define_class!(
-    // 앱이 앞에 있을 때 알림을 어떻게 보일지 정하고, 알림을 누르면 알림을 받는 객체.
+    // 앱이 앞에 있을 때 알림을 어떻게 보일지 정하고, 알림을 눌렀는지 듣는 객체.
     #[unsafe(super(NSObject))]
     #[name = "JojalNotificationDelegate"]
     #[ivars = Ivars]
@@ -38,7 +39,8 @@ define_class!(
     unsafe impl NSObjectProtocol for Delegate {}
 
     unsafe impl UNUserNotificationCenterDelegate for Delegate {
-        // 앱이 앞에 있을 때만 불린다. 뒤에 있으면 macOS가 알아서 배너로 띄운다.
+        // 앱이 앞에 있을 때만 불리고, 그대로 두면 macOS가 배너를 띄우지 않는다. 여기까지 왔으면
+        // 앱은 앞에 있어도 창은 최소화돼 있어 앱 안 알림이 안 보이므로 배너를 띄운다.
         #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
         fn will_present(
             &self,
@@ -46,7 +48,7 @@ define_class!(
             _notification: &UNNotification,
             done: &DynBlock<dyn Fn(Present)>,
         ) {
-            done.call((presentation(super::style()),));
+            done.call((Present::Banner | Present::List | Present::Sound,));
         }
 
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
@@ -69,14 +71,6 @@ impl Delegate {
         });
         // SAFETY: NSObject의 init은 언제나 불러도 된다.
         unsafe { msg_send![super(this), init] }
-    }
-}
-
-/// 앱이 앞에 있어도 창이 최소화돼 있으면 앱 안 알림이 안 보이므로 배너까지 띄운다.
-fn presentation(style: Style) -> Present {
-    match style {
-        Style::Banner => Present::Banner | Present::List | Present::Sound,
-        Style::SoundOnly => Present::Sound,
     }
 }
 
@@ -111,8 +105,26 @@ pub fn prepare(on_click: impl Fn() + Send + Sync + 'static) {
     );
 }
 
-/// 배너로 띄울지 소리만 낼지는 macOS가 [`Delegate`]에 묻는다.
-pub fn send(title: &str, body: &str, _style: Style) -> Result<(), String> {
+pub fn send(title: &str, body: &str, style: Style) -> Result<(), String> {
+    match style {
+        Style::Banner => send_banner(title, body),
+        Style::SoundOnly => play_sound(),
+    }
+}
+
+fn play_sound() -> Result<(), String> {
+    let status = Command::new("/usr/bin/afplay")
+        .arg("/System/Library/Sounds/Ping.aiff")
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("소리를 내지 못함 ({status})"))
+    }
+}
+
+fn send_banner(title: &str, body: &str) -> Result<(), String> {
     let center = center().ok_or("앱 묶음(Jojal.app) 없이 켬")?;
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
         &NSUUID::new().UUIDString(),
@@ -155,13 +167,6 @@ mod tests {
         assert!(send("제목", "내용", Style::Banner)
             .unwrap_err()
             .contains("앱 묶음"));
-    }
-
-    #[test]
-    fn sound_only_when_the_window_is_in_front() {
-        assert_eq!(presentation(Style::SoundOnly), Present::Sound);
-        let banner = presentation(Style::Banner);
-        assert!(banner.contains(Present::Banner | Present::List | Present::Sound));
     }
 
     #[test]
