@@ -228,7 +228,7 @@ fn sharing_my_screen_and_theirs() {
             },
         );
         assert!(w.get_sharing());
-        assert!(w.get_sharing_text().contains("1920x1080"));
+        assert!(w.get_sharing_text() == "내 화면을 공유하고 있어요");
         show(
             &w,
             CallEvent::ShareResized {
@@ -236,7 +236,7 @@ fn sharing_my_screen_and_theirs() {
                 height: 720,
             },
         );
-        assert!(w.get_sharing_text().contains("1280x720"));
+        assert!(w.get_sharing());
 
         w.set_share_stats("숫자".into());
         w.set_remote_sharing(true);

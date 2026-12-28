@@ -60,6 +60,8 @@ export component CallControls inherits Rectangle {
     in property <bool> secure;
     in property <bool> muted;
     in property <bool> sharing;
+    // 내 화면을 공유하는 동안 늘 보이는 말
+    in property <string> sharing-text;
     in property <bool> in-call;
     in property <bool> share-starting;
     callback toggle-mute();
@@ -74,27 +76,49 @@ export component CallControls inherits Rectangle {
         height: 1px;
         background: Theme.hair;
     }
-    HorizontalLayout {
+    VerticalLayout {
         x: 16px;
         width: middle.x - 24px;
-        spacing: 6px;
-        alignment: start;
-        if root.note == "" && root.secure: VerticalLayout {
-            alignment: center;
-            Icon {
-                source: @image-url("icons/lock.svg");
-                tint: Theme.sub;
-                width: 12px;
+        alignment: center;
+        spacing: 3px;
+        if root.sharing: HorizontalLayout {
+            spacing: 6px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.stop;
+                }
+            }
+            Text {
+                text: root.sharing-text;
+                color: Theme.ink;
+                font-size: Theme.small;
+                horizontal-stretch: 1;
+                overflow: elide;
             }
         }
-        Text {
-            max-width: parent.width - 20px;
-            text: root.note != "" ? root.note : root.secure ? "암호화된 통화" : "";
-            color: Theme.sub;
-            font-size: Theme.small;
-            vertical-alignment: center;
-            wrap: word-wrap;
-            overflow: elide;
+        if root.note != "" || (root.secure && !root.sharing): HorizontalLayout {
+            spacing: 6px;
+            if root.note == "": VerticalLayout {
+                alignment: center;
+                Icon {
+                    source: @image-url("icons/lock.svg");
+                    tint: Theme.sub;
+                    width: 12px;
+                }
+            }
+            Text {
+                text: root.note != "" ? root.note : "암호화된 통화";
+                color: Theme.sub;
+                font-size: Theme.small;
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+                max-height: 30px;
+                overflow: elide;
+            }
         }
     }
     middle := HorizontalLayout {

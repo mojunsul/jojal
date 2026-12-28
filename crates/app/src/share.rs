@@ -19,7 +19,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::call::UiCommand;
 use crate::gpu_video::{self, Picture, Place};
-use crate::AppWindow;
+use crate::{AppWindow, ShareSource};
 
 thread_local! {
     /// 콤보 박스 번호 → 공유 대상 (UI 스레드 전용)
@@ -63,7 +63,7 @@ pub fn wire(
 }
 
 fn wire_buttons(window: &AppWindow, commands: &UnboundedSender<UiCommand>) {
-    // 무대의 친구 칸 단추도 여기서 잇는다 (화면 공유와 같은 무대에 있다).
+    // 전깃줄에 앉은 사람의 메뉴도 여기서 잇는다.
     let tx = commands.clone();
     window.on_kick_peer(move |name| {
         let _ = tx.send(UiCommand::Kick(name.to_string()));
@@ -144,7 +144,7 @@ fn initial_targets(picker: bool) -> Vec<(String, CaptureTarget)> {
     v
 }
 
-/// "컴퓨터 소리도 보내기"를 켠 채로 시작할지.
+/// "컴퓨터 소리도 공유"를 켠 채로 시작할지.
 ///
 /// 창 하나를 공유해도 컴퓨터 전체 소리가 가므로(알림음, 다른 앱의 음악), 창이면 끈 채로 시작한다.
 /// 화면 전체와 시험 영상(시험음)은 켠 채로 시작한다. 고른 뒤에 직접 바꿀 수 있다.
@@ -164,9 +164,17 @@ fn pick_source(window: &AppWindow, index: i32) {
     }
 }
 
+/// 고르는 창의 한 줄. 창과 화면은 그림으로 구별하므로 이름에서 "창:"은 뺀다.
+fn source_row(label: &str, target: &CaptureTarget) -> ShareSource {
+    ShareSource {
+        name: label.strip_prefix("창: ").unwrap_or(label).into(),
+        screen: !matches!(target, CaptureTarget::Window(_) | CaptureTarget::Picker),
+    }
+}
+
 fn set_targets(window: &AppWindow, targets: Vec<(String, CaptureTarget)>) {
-    let labels: Vec<SharedString> = targets.iter().map(|(l, _)| l.as_str().into()).collect();
-    window.set_share_sources(ModelRc::new(VecModel::from(labels)));
+    let sources: Vec<ShareSource> = targets.iter().map(|(l, t)| source_row(l, t)).collect();
+    window.set_share_sources(ModelRc::new(VecModel::from(sources)));
     TARGETS.with(|t| *t.borrow_mut() = targets.into_iter().map(|(_, t)| t).collect());
     pick_source(window, 0);
 }
@@ -306,6 +314,9 @@ pub async fn show_remote(name: String, mut video: RemoteVideo, slot: Arc<RemoteS
         slot.submit(Picture::new(frame.buffer, slot.gpu.load(Ordering::Acquire)));
     }
 }
+
+#[cfg(test)]
+mod view;
 
 #[cfg(test)]
 mod tests {

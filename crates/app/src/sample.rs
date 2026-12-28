@@ -11,11 +11,11 @@ use anyhow::{ensure, Context, Result};
 use jojal_core::lobby::{FriendStatus, LobbyState, Person, SentStatus};
 use jojal_core::protocol::Tag;
 use jojal_core::{Handle, Identity, PublicKey};
-use slint::{ComponentHandle, Global, Model, ModelRc, VecModel};
+use slint::{ComponentHandle, Global, Image, Model, ModelRc, VecModel};
 
 use crate::call;
 use crate::friends::{self, CallView};
-use crate::{AppWindow, ChatLine, Theme};
+use crate::{AppWindow, ChatLine, ShareSource, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Sample {
@@ -39,12 +39,20 @@ pub enum Sample {
     CallOne,
     /// 일곱 명과 통화 중 (한 명은 화면 공유, 한 명은 전화 거는 중), 채팅을 접음
     CallSeven,
+    /// 친구 화면 보기
+    Watch,
+    /// 친구 화면을 보며 채팅과 목록을 펴고 내 화면도 공유
+    WatchAll,
+    /// 공유할 화면 고르기
+    Pick,
 }
 
 impl Sample {
     fn members(self) -> &'static [&'static str] {
         match self {
-            Self::Call => &["지우", "harin", "민재", "도윤"],
+            Self::Call | Self::Watch | Self::WatchAll | Self::Pick => {
+                &["지우", "harin", "민재", "도윤"]
+            }
             Self::CallOne => &["지우"],
             Self::CallSeven => &["지우", "harin", "민재", "도윤", "yuna", "서준"],
             _ => &[],
@@ -116,6 +124,22 @@ fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     Rc::new(VecModel::from(items)).into()
 }
 
+/// 친구가 공유한 편집기처럼 보이는 그림.
+fn screen_picture() -> Result<Image> {
+    let mut lines = String::new();
+    for i in 0..26 {
+        let (x, width) = (300 + i * 7 % 4 * 40, 180 + i * 53 % 420);
+        let y = 70 + i * 24;
+        lines += &format!(
+            r##"<rect x="{x}" y="{y}" width="{width}" height="9" rx="3" fill="#8A8F8C"/>"##
+        );
+    }
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720"><rect width="1280" height="720" fill="#FBFAF6"/><rect width="240" height="720" fill="#EFEEEA"/>{lines}</svg>"##
+    );
+    Image::load_from_svg_data(svg.as_bytes()).context("견본 그림을 만들지 못했어요")
+}
+
 /// 창을 견본으로 채운다.
 pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
     let members = sample.members();
@@ -153,7 +177,7 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
     same_birds_as_the_design(w);
     if !members.is_empty() {
         w.set_call_phase("in-call".into());
-        w.set_chat_open(sample == Sample::Call);
+        w.set_chat_open(matches!(sample, Sample::Call | Sample::Pick));
         for (i, name) in members.iter().enumerate() {
             let on = i != 3;
             call::upsert_peer(w, name, if on { "" } else { "연결 중" }, on);
@@ -166,6 +190,40 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
         call::show_ringing(w, &ringing);
         w.set_all_secure(true);
         w.set_chat_ready(true);
+        if sample == Sample::Pick {
+            let row = |name: &str, screen| ShareSource {
+                name: name.into(),
+                screen,
+            };
+            w.set_share_sources(model(vec![
+                row("화면 전체", true),
+                row("Main.java - algo-study", false),
+                row("최단경로 정리 - Chrome", false),
+                row("메모", false),
+            ]));
+            w.set_share_fps_options(model(vec!["30fps".into(), "60fps".into()]));
+            w.set_share_fps_index(1);
+            w.set_share_source_index(1);
+            w.set_share_audio(false);
+            w.set_share_picker_open(true);
+        }
+        if matches!(sample, Sample::Watch | Sample::WatchAll) {
+            call::set_peer_sharing(w, "지우", true);
+            w.set_remote_frame(screen_picture()?);
+            w.set_share_stats("1280×720 60fps".into());
+            w.set_remote_sharing(true);
+        }
+        if sample == Sample::WatchAll {
+            w.set_sharing(true);
+            // 화면을 보기 시작하면 접히므로 접힌 뒤에 편다.
+            let weak = w.as_weak();
+            slint::Timer::single_shot(Duration::from_millis(100), move || {
+                if let Some(w) = weak.upgrade() {
+                    w.set_chat_open(true);
+                    w.set_list_open(true);
+                }
+            });
+        }
         for (who, text) in [
             ("동균", "지금 화면에 15번째 줄?"),
             ("지우", "ㅇㅇ 거기"),
