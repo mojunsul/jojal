@@ -27,6 +27,9 @@ component FocusRing inherits Rectangle {
 
 export component Btn inherits Rectangle {
     in property <string> text;
+    // 화면을 읽어 주는 기능이 읽을 이름
+    in property <string> label: root.text;
+    out property <bool> has-focus: focus.has-focus;
     in property <BtnKind> kind: BtnKind.plain;
     in property <bool> enabled: true;
     in property <length> font-size: Theme.button;
@@ -35,12 +38,12 @@ export component Btn inherits Rectangle {
     callback clicked();
 
     accessible-role: button;
-    accessible-label: root.text;
+    accessible-label: root.label;
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
 
     height: 24px;
-    min-width: label.preferred-width + root.pad * 2;
+    min-width: name.preferred-width + root.pad * 2;
     preferred-width: self.min-width;
     horizontal-stretch: 0;
     vertical-stretch: 0;
@@ -55,7 +58,7 @@ export component Btn inherits Rectangle {
         background: root.kind == BtnKind.plain && !Theme.dark ? #000000 : #ffffff;
         opacity: !root.enabled ? 0 : area.pressed ? 0.14 : area.has-hover ? 0.07 : 0;
     }
-    label := Text {
+    name := Text {
         text: root.text;
         color: root.kind == BtnKind.plain ? Theme.ink : Theme.on-color;
         font-size: root.font-size;
@@ -365,6 +368,52 @@ export component Picker inherits Rectangle {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+// 창 안에 띄우는 작은 창. 바깥을 누르거나 Esc를 누르면 닫힌다.
+export component Sheet inherits Rectangle {
+    in property <length> at-x: (root.width - root.panel-width) / 2;
+    in property <length> at-y: (root.height - panel.height) / 2;
+    in property <length> panel-width: 264px;
+    in property <length> pad: 14px;
+    // 뒤를 어둡게 가릴지
+    in property <bool> dim;
+    out property <length> panel-height: panel.height;
+    callback dismissed();
+    forward-focus: keys;
+    background: root.dim ? Theme.shade : transparent;
+    // 안의 입력 칸이 키보드를 바로 받으면 false로 한다. Esc는 그래도 여기서 받는다.
+    in property <bool> takes-focus: true;
+    init => { if root.takes-focus { keys.focus(); } }
+    TouchArea { clicked => { root.dismissed(); } }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.dismissed();
+                return accept;
+            }
+            reject
+        }
+        panel := Rectangle {
+            x: root.at-x;
+            y: root.at-y;
+            width: root.panel-width;
+            height: min(body.preferred-height, root.height - 24px);
+            background: Theme.pop;
+            border-radius: 9px;
+            border-width: 1px;
+            border-color: Theme.edge;
+            drop-shadow-blur: 24px;
+            drop-shadow-offset-y: 8px;
+            drop-shadow-color: #0000003d;
+            // 안을 눌렀을 때 닫히지 않게 막는다.
+            TouchArea { }
+            body := VerticalLayout {
+                padding: root.pad;
+                @children
             }
         }
     }

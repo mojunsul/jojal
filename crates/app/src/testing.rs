@@ -17,7 +17,7 @@ use jojal_core::profile::{Profile, Social};
 use jojal_core::{Handle, Identity, PublicKey};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{EventLoopProxy, Platform, WindowAdapter};
-use slint::{ModelRc, VecModel};
+use slint::{ComponentHandle, ModelRc, VecModel};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::{AppWindow, ChatLine};
@@ -33,6 +33,13 @@ type Job = Box<dyn FnOnce() + Send>;
 
 static QUEUE: Mutex<VecDeque<Job>> = Mutex::new(VecDeque::new());
 
+/// 마지막으로 복사한 글.
+static CLIPBOARD: Mutex<String> = Mutex::new(String::new());
+
+pub fn clipboard() -> String {
+    CLIPBOARD.lock().unwrap().clone()
+}
+
 struct Headless;
 
 impl Platform for Headless {
@@ -42,6 +49,10 @@ impl Platform for Headless {
 
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
         Some(Box::new(Proxy))
+    }
+
+    fn set_clipboard_text(&self, text: &str, _: slint::platform::Clipboard) {
+        *CLIPBOARD.lock().unwrap() = text.to_owned();
     }
 }
 
@@ -90,6 +101,8 @@ pub fn on_ui(test: impl FnOnce() + Send + 'static) {
 /// 이벤트 루프에 밀린 일을 모두 한다.
 pub fn pump() {
     loop {
+        // 타이머를 돌리고, 속성이 바뀌면 할 일(changed)을 한다.
+        slint::platform::update_timers_and_animations();
         let Some(job) = QUEUE.lock().unwrap().pop_front() else {
             return;
         };
@@ -114,6 +127,8 @@ pub fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
 pub fn window() -> AppWindow {
     let w = AppWindow::new().unwrap();
     crate::birds::wire(&w);
+    // 시험용 창은 처음 크기를 스스로 정하지 않는다.
+    w.window().set_size(slint::LogicalSize::new(292.0, 656.0));
     w.set_chat(ModelRc::new(VecModel::<ChatLine>::default()));
     w
 }
