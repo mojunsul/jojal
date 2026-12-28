@@ -1,0 +1,49 @@
+# 임시: Mac 앱이 영상을 그리다 꺼지는 문제(#163)의 원인 찾기. 이 가지에서만 돈다.
+name: probe
+on:
+  push:
+    branches: ["probe/mac-video-crash"]
+permissions:
+  contents: read
+concurrency:
+  group: probe-mac-video-crash
+  cancel-in-progress: true
+jobs:
+  gl:
+    name: OpenGL만 (Jojal 없이)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: PART=gl-only bash .github/probe/run.sh
+        timeout-minutes: 12
+  # 이름을 check로 둬야 main이 저장한 빌드 캐시를 읽는다.
+  check:
+    name: ${{ matrix.part }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: app, os: macos-latest }
+          - { part: app-check, os: macos-latest }
+          - { part: linux-asan, os: ubuntu-latest }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: clang 21과 화면 라이브러리 (Linux만)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libglib2.0-dev libx11-dev libxext-dev \
+            libxkbcommon-dev libxkbcommon-x11-0 libfontconfig1-dev libegl1 libgl1-mesa-dri xvfb
+          wget -q https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 21
+          echo "CC=clang-21" >> "$GITHUB_ENV"
+          echo "CXX=clang++-21" >> "$GITHUB_ENV"
+      - run: PART=${{ matrix.part }} bash .github/probe/run.sh
+        timeout-minutes: 30
