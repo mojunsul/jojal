@@ -1,0 +1,26 @@
+name: probe-notify
+on:
+  push:
+    branches: [probe/notify]
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash probe/mac.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: mac, path: out }
+  win:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: probe/win.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: win, path: out }
