@@ -476,6 +476,8 @@ async fn run(
                     LobbyEvent::Introduced(p) => {
                         notify::show(&window, "같은 통화에 있는 사람", format!("{} 님과 친구가 되면 서로 들려요", p.handle));
                     }
+                    // 화면은 다음 PR에서 붙인다. 그때까지 받은 말은 파일에 안 읽은 채로 남는다.
+                    LobbyEvent::Chat(_) => {}
                     LobbyEvent::Notice(text) => say(&window, text),
                 }
             }

@@ -422,6 +422,7 @@ fn status(name: &str, key: PublicKey, online: bool) -> FriendStatus {
         key,
         tag: Tag::of(&key),
         online,
+        chat: true,
     }
 }
 
