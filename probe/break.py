@@ -1,12 +1,12 @@
 # 일부러 깨 보기: 하나씩 깨고 시험이 잡는지 본 뒤 되돌린다.
 import subprocess, sys
 A='crates/app/src/notify.rs'; M='crates/app/src/notify/mac.rs'; W='crates/app/src/notify/windows.rs'
-common=[(A,'FOCUSED.store(*focused','FOCUSED.store(false'),(A,'FOCUSED.store(*focused','FOCUSED.store(true'),
- (A,'(title.into(), body.into(), style())','(title.into(), body.into(), Style::Banner)'),
- (A,'(title.into(), body.into(), style())','(title.into(), body.into(), Style::SoundOnly)'),
+C='crates/app/src/call.rs'
+common=[(A,"""    if focused {
+        Style::SoundOnly""","""    if !focused {
+        Style::SoundOnly"""),(A,'.unwrap_or(false)','.unwrap_or(true)'),(A,'deliver(&title, &body, style)','deliver(&title, &title, style)'),
  (A,'"io.github.mojunsul.jojal"','"io.github.mojunsul.jojal2"')]
-mac=[(M,'NSBundle::mainBundle().bundleIdentifier()?;',''),(M,'Style::SoundOnly => Present::Sound','Style::SoundOnly => Present::Sound | Present::Banner'),
- (M,'Present::Banner | Present::List | Present::Sound,','Present::List | Present::Sound,'),(M,'content.setTitle(&NSString::from_str(title))','content.setTitle(&NSString::from_str(body))'),
+mac=[(M,'NSBundle::mainBundle().bundleIdentifier()?;',''),(M,'content.setTitle(&NSString::from_str(title))','content.setTitle(&NSString::from_str(body))'),
  (M,'content.setBody(&NSString::from_str(body));',''),(M,'content.setSound(Some(&UNNotificationSound::defaultSound()));','')]
 win=[(W,'"DisplayName", "Jojal"','"DisplayName", "PowerShell"'),(W,'set_value(&key, "IconUri", &icon.to_string_lossy())','Ok(())'),
  (W,'if fs::read(icon).ok().as_deref() != Some(ICON)','if !icon.exists()'),(W,'fs::write(icon, ICON)?;',''),(W,'size_of_val(value.as_slice()) as u32','value.len() as u32')]
