@@ -14,6 +14,7 @@ use jojal_core::lobby::{
 };
 use jojal_core::media_key::MediaEncryption;
 use jojal_core::profile::Profile;
+use jojal_core::quality::CallStats;
 use jojal_core::Identity;
 use slint::{Model, VecModel, Weak};
 use tokio::sync::mpsc;
@@ -501,7 +502,9 @@ async fn run(
                 if !mine && !remote_sharing {
                     continue;
                 }
+                // 자세한 숫자는 로그에만 남기고, 화면에는 해상도와 fps만 작게 보여 준다.
                 let mut lines = Vec::new();
+                let mut sends = Vec::new();
                 if mine {
                     // 찍은 fps를 보낸 fps와 나눠 본다 (화면 쪽이 느린지 인코더 쪽이 느린지).
                     if let Some(now) = handle.share_counters() {
@@ -514,19 +517,22 @@ async fn run(
                     for p in &peers {
                         if let Some(l) = p.stats.send_line() {
                             lines.push(format!("보내기 → {} {l}", p.name));
+                            sends.push((p.name.clone(), p.stats.clone()));
                         }
                     }
                 }
+                let mut recv = None;
                 if let Some(sharer) = remote.sharer() {
                     let stats = peers.iter().find(|p| p.name == sharer);
                     if let Some(l) = stats.and_then(|p| p.stats.recv_line()) {
                         lines.push(format!("받기 ← {sharer} {l}"));
+                        recv = stats.map(|p| p.stats.clone());
                     }
                 }
                 for l in &lines {
                     log::info!("{l}");
                 }
-                let text = lines.join("\n");
+                let text = overlay_text(&sends, recv.as_ref());
                 ui(&window, move |w| w.set_share_stats(text.into()));
             }
             ev = event => {
@@ -696,6 +702,32 @@ async fn start(
 }
 
 /// 통화 이벤트를 로그에 남길 글. 채팅 내용은 남기지 않는다.
+/// 화면 위에 작게 보여 줄 공유 숫자: 해상도와 fps만. 자세한 것은 로그에만 남긴다.
+fn overlay_text(sends: &[(String, CallStats)], recv: Option<&CallStats>) -> String {
+    let size = |w: u32, h: u32, fps: f64| format!("{w}×{h} {fps:.0}fps");
+    let shown: Vec<(&str, String)> = sends
+        .iter()
+        .filter_map(|(name, st)| {
+            let v = st.video_send.as_ref().filter(|v| v.width > 0)?;
+            Some((name.as_str(), size(v.width, v.height, v.fps)))
+        })
+        .collect();
+    let mut lines: Vec<String> = match shown.as_slice() {
+        [(_, one)] => vec![format!("보내기 {one}")],
+        many => many
+            .iter()
+            .map(|(name, s)| format!("보내기 → {name} {s}"))
+            .collect(),
+    };
+    if let Some(r) = recv
+        .and_then(|st| st.video_recv.as_ref())
+        .filter(|r| r.width > 0)
+    {
+        lines.push(format!("받기 {}", size(r.width, r.height, r.fps)));
+    }
+    lines.join("\n")
+}
+
 fn log_line(ev: &CallEvent) -> String {
     match ev {
         CallEvent::Chat { name, .. } => format!("채팅 받음: {name}"),
