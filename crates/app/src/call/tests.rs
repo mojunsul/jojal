@@ -730,9 +730,12 @@ fn screens_are_shared_both_ways() {
         friend.wait("친구가 앎", |ev| {
             matches!(ev, CallEvent::RemoteShare { sharing: true, .. })
         });
+        // 화면 위에는 해상도와 fps만 작게 (자세한 것은 로그에만)
         r.wait("보내기 숫자", |w| {
-            w.get_share_stats().contains("보내기 → 나래")
+            let s = w.get_share_stats();
+            s.starts_with("640×360 ") && s.ends_with("fps") && !s.contains('\n')
         });
+        assert!(!r.w.get_share_stats().contains("Mbps"));
         r.send(UiCommand::StopShare);
         r.wait("공유 멈춤", |w| {
             !w.get_sharing() && w.get_share_stats().is_empty()
@@ -744,8 +747,10 @@ fn screens_are_shared_both_ways() {
         });
         assert_eq!(r.w.get_remote_sharer(), "나래");
         r.wait("받기 숫자", |w| {
-            w.get_share_stats().contains("받기 ← 나래")
+            let s = w.get_share_stats();
+            s.starts_with("640×360 ") && s.ends_with("fps") && !s.contains('\n')
         });
+        assert!(!r.w.get_share_stats().contains("Mbps"));
         friend.handle.stop_share();
         r.wait("친구 공유 멈춤", |w| {
             !w.get_remote_sharing() && w.get_remote_sharer().is_empty()
@@ -1223,4 +1228,71 @@ fn closing_the_app_hangs_up() {
         r.quit();
         friend.wait("나감", |ev| matches!(ev, CallEvent::PeerLeft { .. }));
     });
+}
+
+#[test]
+fn share_numbers_on_screen_are_only_size_and_fps() {
+    use jojal_core::quality::{CallStats, VideoRecvStats, VideoSendStats};
+    let send = |w, h, fps| CallStats {
+        video_send: Some(VideoSendStats {
+            width: w,
+            height: h,
+            fps,
+            bitrate_bps: 2e6,
+            bitrate_known: true,
+            target_bitrate_bps: 3e6,
+            encoder: "VideoToolbox".into(),
+            hardware: true,
+            limited_by: "대역폭".into(),
+            codec: "video/H264".into(),
+        }),
+        available_outgoing_bps: Some(4e6),
+        rtt_ms: Some(20.0),
+        ..CallStats::default()
+    };
+    let recv = CallStats {
+        video_recv: Some(VideoRecvStats {
+            width: 1660,
+            height: 1080,
+            fps: 59.6,
+            bitrate_bps: 1e6,
+            decoder: "D".into(),
+            ..VideoRecvStats::default()
+        }),
+        ..CallStats::default()
+    };
+    // 하나만 보이면 이름 없이 크기와 fps만
+    let one = [("나래".to_owned(), send(1660, 1080, 60.4))];
+    assert_eq!(overlay_text(&one, None), "1660×1080 60fps");
+    assert_eq!(overlay_text(&[], Some(("나래", &recv))), "1660×1080 60fps");
+    // 여러 명에게 같은 크기로 보내면 한 줄
+    let same = [
+        ("나래".to_owned(), send(1660, 1080, 60.0)),
+        ("다온".to_owned(), send(1660, 1080, 59.7)),
+    ];
+    assert_eq!(overlay_text(&same, None), "1660×1080 60fps");
+    // 크기가 다르면 받는 사람 이름을 붙인다
+    let two = [
+        ("나래".to_owned(), send(1660, 1080, 60.0)),
+        ("다온".to_owned(), send(1280, 720, 30.0)),
+    ];
+    assert_eq!(
+        overlay_text(&two, None),
+        "나래에게 1660×1080 60fps\n다온에게 1280×720 30fps"
+    );
+    // 보내면서 받으면 누구 화면인지 붙인다
+    assert_eq!(
+        overlay_text(&one, Some(("나래", &recv))),
+        "내 화면 1660×1080 60fps\n나래 화면 1660×1080 60fps"
+    );
+    // 아직 한 장도 없으면 비운다
+    assert_eq!(
+        overlay_text(&[("나래".to_owned(), CallStats::default())], None),
+        ""
+    );
+    for text in [overlay_text(&two, Some(("나래", &recv)))] {
+        for detail in ["Mbps", "VideoToolbox", "H264", "여유", "왕복", "대역폭"] {
+            assert!(!text.contains(detail), "{text}");
+        }
+    }
 }
