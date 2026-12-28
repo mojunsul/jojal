@@ -15,7 +15,7 @@ use slint::{ComponentHandle, Global, Image, Model, ModelRc, VecModel};
 
 use crate::call;
 use crate::friends::{self, CallView};
-use crate::{AppWindow, ChatLine, NoticeItem, ShareSource, Theme};
+use crate::{AppWindow, ChatLine, NoticeItem, ShareSource, Theme, ThemeMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Sample {
@@ -263,7 +263,7 @@ pub fn run(sample: Sample, dark: bool, snapshot: Option<&Path>, seconds: u64) ->
     crate::prepare(&window);
     window.set_chat(model(Vec::<ChatLine>::new()));
     if dark {
-        Theme::get(&window).set_force_dark(true);
+        Theme::get(&window).set_mode(ThemeMode::Dark);
     }
     window.show().context("창을 띄우지 못했어요")?;
     // 진짜 앱처럼 작은 창으로 뜬 뒤에 통화가 시작되어 넓어지게 한다.

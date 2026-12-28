@@ -7,7 +7,7 @@ use slint::platform::PointerEventButton;
 use slint::{Color, ComponentHandle};
 
 use crate::testing::{find, on_ui, window};
-use crate::Theme;
+use crate::{Theme, ThemeMode};
 
 fn hex(c: Color) -> String {
     format!("#{:02X}{:02X}{:02X}", c.red(), c.green(), c.blue())
@@ -64,7 +64,7 @@ fn colors_are_the_ones_that_were_chosen() {
                 "#BFCAC4", "#C3CDC7", "#7FAE9C", "#14231C", "#2C3B35",
             ]
         );
-        t.set_force_dark(true);
+        t.set_mode(ThemeMode::Dark);
         assert!(t.get_dark());
         assert_eq!(
             table(),
@@ -84,7 +84,11 @@ fn text_is_readable_on_every_background() {
         let w = window();
         let t = w.global::<Theme>();
         for dark in [false, true] {
-            t.set_force_dark(dark);
+            t.set_mode(if dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            });
             let pairs = [
                 ("글자/통화 바탕", t.get_ink(), t.get_win()),
                 ("글자/막대", t.get_ink(), t.get_bar()),

@@ -11,7 +11,7 @@ use slint::winit_030::winit::window::WindowAttributes;
 use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Global, LogicalPosition, LogicalSize, Model, ModelRc, VecModel};
 
-use crate::{birds, AppWindow, CallToast, NoticeItem, Theme};
+use crate::{birds, AppWindow, CallToast, NoticeItem, Theme, ThemeMode};
 
 const WIDTH: f32 = 336.0;
 /// 전화 하나의 높이.
@@ -45,6 +45,15 @@ pub fn without_focus(attributes: WindowAttributes) -> WindowAttributes {
 
 pub fn is_open() -> bool {
     OPEN.with_borrow(Option::is_some)
+}
+
+/// 떠 있는 동안 테마를 바꾸면 함께 바꾼다.
+pub fn set_theme(mode: ThemeMode) {
+    OPEN.with_borrow(|t| {
+        if let Some(toast) = t {
+            Theme::get(toast).set_mode(mode);
+        }
+    });
 }
 
 /// 앱 창을 닫을 때도 부른다. 남아 있으면 앱이 끝나지 않는다.
@@ -93,7 +102,7 @@ fn open(
     let toast = CallToast::new()?;
     birds::wire(&toast);
     toast.set_draws_corners(cfg!(target_os = "macos"));
-    Theme::get(&toast).set_force_dark(Theme::get(w).get_force_dark());
+    Theme::get(&toast).set_mode(Theme::get(w).get_mode());
     toast.set_calls(calls);
     let weak = w.as_weak();
     toast.on_answer(move |id, yes| {
@@ -172,6 +181,11 @@ pub mod tests {
     pub fn ring_once(w: &AppWindow) {
         ring(w, &[call("1", "지우")]);
         assert!(is_open());
+    }
+
+    /// 떠 있는 전화 창을 본다.
+    pub fn with_open<T>(look: impl FnOnce(&CallToast) -> T) -> T {
+        look(&toast())
     }
 
     fn toast() -> CallToast {
