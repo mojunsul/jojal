@@ -42,11 +42,23 @@ def windows_of(pid):
     return found
 
 
+def start(folder, *args):
+    return subprocess.Popen([exe, "--home", folder, *args], creationflags=subprocess.DETACHED_PROCESS)
+
+
+def still_running(p, log):
+    """앱이 저절로 꺼졌으면 종료 코드와 로그를 보여 주고 멈춘다."""
+    if p.poll() is not None:
+        print(log.read_text("utf-8") if log.exists() else "(로그 없음)")
+        raise AssertionError(f"앱이 저절로 꺼짐 (종료 코드 {p.returncode & 0xFFFFFFFF:#010x})")
+
+
 def open_app(folder, title, expect, *args):
-    p = subprocess.Popen([exe, "--home", home, *args], creationflags=subprocess.DETACHED_PROCESS)
+    p = start(home, *args)
     log = folder / "logs/jojal.log"
     for _ in range(30):
         time.sleep(1)
+        still_running(p, log)
         text = log.read_text("utf-8") if log.exists() else ""
         if "창을 띄움" in text and expect in text and windows_of(p.pid):
             break
@@ -67,6 +79,16 @@ opened = [
 ]
 for p in opened:
     p.kill()
+
+# 켤 때 하는 일들이 서로 부딪쳐 꺼지는 일이 없는지, 하나씩 되풀이해 켜 본다 (#164).
+STARTS = 15
+for i in range(STARTS):
+    folder = work / f"again-{i}"
+    p = start(folder)
+    time.sleep(2)
+    still_running(p, folder / "logs/jojal.log")
+    p.kill()
+print(f"{STARTS}번 되풀이해 켜도 꺼지지 않음")
 
 # 터미널에서 켜면 그 터미널에 글이 나와야 한다 (--bench 같은 개발용 옵션).
 # 새 터미널을 만들고, 출력을 돌리지 않은 채로 실행한 뒤 터미널 화면을 읽는다.
