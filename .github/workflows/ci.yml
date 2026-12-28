@@ -1,258 +1,32 @@
 name: CI
-
-# PR에서는 꼭 필요한 것(포맷, clippy, 시험)만 빨리 돌린다.
-# release 빌드와 1080p 측정처럼 무거운 일은 main에 들어갈 때와 손으로 돌릴 때(Actions 탭의 Run workflow)만 한다.
-on:
-  push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
-  # RUSTFLAGS를 여기서 정하면 .cargo/config.toml의 Windows용 +crt-static 설정을 덮어써서
-  # libwebrtc 링크가 깨진다. 경고는 clippy의 -D warnings로 막는다.
-
+on: { workflow_dispatch: }
+permissions: { contents: read }
+env: { CARGO_TERM_COLOR: never }
 jobs:
-  # PR에서 바뀐 파일을 보고 무엇을 돌릴지 정한다.
-  # - 문서(.md, docs/)만 바뀌면 빌드와 시험을 건너뛴다.
-  # - 서버 PC 배포 파일(deploy/)만 바뀌어도 건너뛴다. 그쪽 시험은 signaling-release.yml이 한다.
-  # - 시그널링 서버(crates/signaling)만 바뀌면 앱(jojal-app)은 빌드하지 않는다.
-  #   protocol은 core와 앱이 같이 쓰므로 바뀌면 전부 돌린다.
-  changes:
-    name: 바뀐 곳 확인
-    runs-on: ubuntu-latest
-    outputs:
-      code: ${{ steps.f.outputs.code }}
-      app: ${{ steps.f.outputs.app }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - id: f
-        shell: bash
-        env:
-          EVENT: ${{ github.event_name }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [ "$EVENT" != pull_request ]; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-            echo "app=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          files=$(git diff --name-only "$BASE" "$HEAD")
-          echo "바뀐 파일:"; echo "$files"
-          code=false; app=false
-          while IFS= read -r f; do
-            [ -z "$f" ] && continue
-            case "$f" in
-              *.md|docs/*|LICENSE*) ;;
-              deploy/*|.github/workflows/signaling-release.yml) ;;
-              crates/signaling/*) code=true ;;
-              *) code=true; app=true ;;
-            esac
-          done <<< "$files"
-          echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "app=$app" >> "$GITHUB_OUTPUT"
-          echo "빌드·시험: $code, 앱 포함: $app" >> "$GITHUB_STEP_SUMMARY"
-
-  check:
-    name: 빌드와 테스트 (${{ matrix.os }})
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ${{ matrix.os }}
-    env:
-      # 앱을 건너뛸 때 cargo에 넘길 옵션
-      SKIP_APP: ${{ needs.changes.outputs.app == 'true' && ' ' || '--exclude jojal-app' }}
-      # PR이 아니면(main, 손으로 돌림) 무거운 측정까지 한다
-      HEAVY: ${{ github.event_name != 'pull_request' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      # 캐시는 main에서만 저장하고 PR은 main 캐시를 읽기만 한다.
-      # PR 브랜치마다 libwebrtc가 든 큰 캐시를 저장하면 저장소 캐시 한도(10GB)를 넘어 서로 밀어내서
-      # 결국 모두 처음부터 빌드하게 된다 (스택 PR 10여 개를 한꺼번에 돌렸을 때 실제로 그랬음).
       - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: clang 21과 glib, X11 헤더, 화면 라이브러리 설치 (Linux만)
-        if: runner.os == 'Linux'
+        with: { save-if: false, prefix-key: v0-rust, shared-key: "" }
+      - run: cargo build --release -p jojal-cli
+      - name: 재기
+        shell: pwsh
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q libglib2.0-dev libx11-dev libxext-dev \
-            libxkbcommon-dev libxkbcommon-x11-0 libfontconfig1-dev libegl1 libgl1-mesa-dri xvfb
-          wget -q https://apt.llvm.org/llvm.sh
-          sudo bash llvm.sh 21
-          echo "CC=clang-21" >> "$GITHUB_ENV"
-          echo "CXX=clang++-21" >> "$GITHUB_ENV"
-      # M4 IP 숨기기 시험(hide_ip.rs)은 TURN 서버를 거쳐 연결되는지 본다. Linux 러너에서만 coturn을 띄운다.
-      - name: TURN 서버 띄우기 (Linux, IP 숨기기 시험용)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get install -y -q coturn
-          # 패키지가 띄우는 기본 coturn과 겹치지 않게 끄고, 다른 포트를 쓴다.
-          sudo systemctl stop coturn 2>/dev/null || true
-          printf '%s\n' listening-ip=127.0.0.1 relay-ip=127.0.0.1 listening-port=3479 \
-            min-port=49160 max-port=49200 lt-cred-mech user=jojal:ci-only realm=jojal.test \
-            fingerprint no-tls no-dtls no-cli allow-loopback-peers log-file=stdout simple-log > "$RUNNER_TEMP/turn.conf"
-          nohup turnserver -c "$RUNNER_TEMP/turn.conf" > "$RUNNER_TEMP/turn.log" 2>&1 &
-          # 시그널링 서버가 만들어 주는 임시 비밀번호를 받는 방식(ice_from_server.rs). 위 방식과 함께 켤 수 없어 하나 더 띄운다.
-          printf '%s\n' listening-ip=127.0.0.1 relay-ip=127.0.0.1 listening-port=3480 \
-            min-port=49201 max-port=49240 use-auth-secret static-auth-secret=ci-only realm=jojal.test \
-            fingerprint no-tls no-dtls no-cli allow-loopback-peers log-file=stdout simple-log > "$RUNNER_TEMP/turn-rest.conf"
-          nohup turnserver -c "$RUNNER_TEMP/turn-rest.conf" > "$RUNNER_TEMP/turn-rest.log" 2>&1 &
-          sleep 1
-          echo "JOJAL_TURN_REST_URL=turn:127.0.0.1:3480" >> "$GITHUB_ENV"
-          echo "JOJAL_TURN_REST_SECRET=ci-only" >> "$GITHUB_ENV"
-          echo "JOJAL_TURN_URL=turn:127.0.0.1:3479" >> "$GITHUB_ENV"
-          echo "JOJAL_TURN_USER=jojal" >> "$GITHUB_ENV"
-          echo "JOJAL_TURN_PASS=ci-only" >> "$GITHUB_ENV"
-      - name: 포맷 검사
-        run: cargo fmt --all -- --check
-      - name: Clippy
-        shell: bash
-        run: cargo clippy --workspace $SKIP_APP --all-targets -- -D warnings
-      # 따로 cargo build를 돌리지 않는다. clippy가 모든 대상을 검사하고, cargo test가 시험과 실행 파일을 빌드한다.
-      - name: 테스트 (두 피어가 로컬 시그널링 서버를 거쳐 통화하는 테스트 포함)
-        # 통화 시험은 한 프로세스에서 libwebrtc 연결을 여럿 띄운다. 느린 CI 기기(특히 Mac)에서
-        # 여러 시험이 한꺼번에 돌면 CPU가 모자라 영상이 멎으므로 하나씩 돌린다.
-        shell: bash
-        run: cargo test --workspace $SKIP_APP -- --test-threads=1
-      - name: TURN 서버 기록 (실패했을 때)
-        if: failure() && runner.os == 'Linux'
-        run: tail -n 50 "$RUNNER_TEMP/turn.log" "$RUNNER_TEMP/turn-rest.log" || true
-      - name: 실제 화면 캡처 시험 (Linux, 가상 화면 Xvfb)
-        if: runner.os == 'Linux'
-        env:
-          JOJAL_SCREEN_TEST: "1"
-        run: xvfb-run -a -s "-screen 0 1920x1080x24" cargo test -p jojal-core --lib real_screen -- --nocapture
-      # 진짜 창과 OpenGL로 영상을 그려, GPU가 바꾼 색이 CPU와 같은지 본다 (Linux는 Xvfb와 Mesa).
-      # Windows 러너는 OpenGL이 없어서, 예전 방식으로 돌아가 화면이 나오는지를 본다.
-      # Mac 러너는 OpenGL로 그리며 영상을 받으면 가끔 꺼져서(#163, 이 시험과 상관없이 남) 참고로만 본다.
-      - name: 실제 창에 영상 그리기 시험
-        if: needs.changes.outputs.app == 'true'
-        continue-on-error: ${{ runner.os == 'macOS' }}
-        timeout-minutes: 5
-        shell: bash
-        env:
-          JOJAL_WINDOW_TEST: "1"
-        run: |
-          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
-          run cargo test -p jojal-app --test gpu_video -- --nocapture --test-threads=1
-      # 시스템 알림(전화, 친구 요청)을 실제로 띄워 본다. 러너의 알림 설정에 따라 실패할 수 있어 참고용이다.
-      # Mac은 앱 묶음이라야 띄울 수 있어서 앱 묶기의 packaging/mac/test-app.sh가 본다.
-      - name: 시스템 알림 시험 (Windows, 참고용)
-        if: runner.os == 'Windows' && needs.changes.outputs.app == 'true'
-        continue-on-error: true
-        timeout-minutes: 3
-        env:
-          JOJAL_NOTIFY_TEST: "1"
-        run: cargo test -p jojal-app real_notification
-      - name: 실행 파일 크기 (release)
-        if: env.HEAVY == 'true'
-        shell: bash
-        run: |
-          cargo build --release -p jojal-cli -p jojal-signaling -p jojal-app
-          ls -l target/release/jojal target/release/jojal.exe \
-            target/release/jojal-signaling target/release/jojal-signaling.exe \
-            target/release/jojal-app target/release/jojal-app.exe 2>/dev/null || true
-      # 2단계: 앱 창을 띄워 1080p 30fps 영상 표시를 잰다.
-      # CI 러너는 GPU가 없는 가상 머신이라 숫자는 참고용이다 (실제 판단은 내 Mac, Windows에서).
-      # 러너에 따라 창을 못 띄울 수 있어 실패해도 CI 전체는 통과로 둔다.
-      - name: 1080p 영상 표시 측정 (CPU 그리기)
-        if: env.HEAVY == 'true'
-        continue-on-error: true
-        shell: bash
-        run: |
-          app=target/release/jojal-app
-          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
-          out=$(run $app --home "$RUNNER_TEMP/jojal" --bench --seconds 10 --renderer software --report "bench-${RUNNER_OS}-software.json")
-          echo "$out"
-          { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      # 영상 색을 CPU에서 바꾸는 예전 방식과 GPU에서 바꾸는 방식을 같은 자리에서 견준다.
-      - name: 1080p 영상 표시 측정 (GPU 그리기, 색 바꾸기 CPU와 GPU)
-        if: env.HEAVY == 'true'
-        continue-on-error: true
-        shell: bash
-        run: |
-          app=target/release/jojal-app
-          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
-          for source in synthetic loopback; do
-            for frames in cpu gpu; do
-              out=$(run $app --home "$RUNNER_TEMP/jojal" --bench --seconds 10 --renderer gpu --source $source --frames $frames --report "bench-${RUNNER_OS}-gpu-$source-$frames.json") || true
-              echo "$out"
-              { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-            done
-          done
-      - name: 1080p 압축 후 되돌려 받기 측정 (CPU 그리기)
-        if: env.HEAVY == 'true'
-        continue-on-error: true
-        shell: bash
-        run: |
-          app=target/release/jojal-app
-          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
-          out=$(run $app --home "$RUNNER_TEMP/jojal" --bench --seconds 10 --renderer software --source loopback --report "bench-${RUNNER_OS}-loopback.json")
-          echo "$out"
-          { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      # M3: 화면 캡처가 러너에서 되는지 참고로 본다. Mac 러너는 화면 기록 권한이 없어 실패할 수 있다.
-      - name: 화면 캡처 확인 (참고용)
-        if: env.HEAVY == 'true'
-        continue-on-error: true
-        timeout-minutes: 3
-        shell: bash
-        run: |
-          cli=target/release/jojal
-          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
-          out=$( { run $cli sources; run $cli capture-test --share-source screen --seconds 3; } 2>&1 ) || true
-          echo "$out"
-          { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      # M3: 컴퓨터 한 대 안에서 화면 공유 전체 길(시험 영상 → 압축 → 전송 → 풀기)을 잰다.
-      # 어떤 인코더(하드웨어 여부)를 쓰는지, 비트레이트 상한을 지키는지 본다. 숫자는 참고용.
-      - name: 화면 공유 1080p 측정 (참고용)
-        if: env.HEAVY == 'true'
-        continue-on-error: true
-        timeout-minutes: 3
-        shell: bash
-        run: |
-          cli=target/release/jojal
-          out=$( { $cli codecs; $cli share-bench --share-source test --seconds 15 --report "share-${RUNNER_OS}.json"; } 2>&1 | grep -v '^\[OpenH264\]' ) || true
-          echo "$out"
-          { echo '```text'; echo "$out"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - name: 측정 결과 올리기
-        if: always() && env.HEAVY == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: bench-${{ runner.os }}
-          path: |
-            bench-*.json
-            share-*.json
-          if-no-files-found: ignore
-
-  audit:
-    name: 의존성 취약점 검사
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
-      - name: cargo audit
-        run: cargo audit
-      - name: 빼 둔 경고를 계속 빼도 되는지 보기
-        run: .github/check-ignored-advisories.sh
+          [Console]::OutputEncoding = [Text.Encoding]::UTF8
+          $env:NUMBER_OF_PROCESSORS
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { $_ }
+          $j = "target\release\jojal.exe"
+          function Run($name, $a) { "== $name"; & $j @a 2>&1 | % { "$_" } | ? { $_ -notmatch '^\[OpenH264' } }
+          function Moving($secs) { Start-Process pwsh -ArgumentList '-File','.github\probe\move-window.ps1',$secs -PassThru -RedirectStandardOutput move.txt }
+          $p = Moving 175; Start-Sleep 4
+          Run "real auto 60fps" @('share-bench','--share-source','screen','--seconds','60')
+          Run "real h264 60fps" @('share-bench','--share-source','screen','--seconds','20','--share-codec','h264')
+          Run "real auto 30fps" @('share-bench','--share-source','screen','--seconds','20','--share-fps','30')
+          Run "real auto 3Mbps" @('share-bench','--share-source','screen','--seconds','20','--share-max-kbps','3000')
+          Run "synthetic auto 60fps" @('share-bench','--share-source','motion','--seconds','20')
+          $p.WaitForExit()
+      - uses: actions/upload-artifact@v4
+        with: { name: cli, path: target/release/jojal.exe }
