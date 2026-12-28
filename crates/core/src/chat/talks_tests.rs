@@ -387,6 +387,9 @@ fn news_of_a_link_already_dropped_is_ignored() {
     join(&mut a, &mut b);
     let old = b.plan().id;
     b.link(old, LinkEvent::Closed("끊김".into()));
+    a.wait(ANSWER_TIMEOUT);
+    join(&mut a, &mut b);
+    assert_ne!(b.plan().id, old, "새 연결은 번호가 다르다");
     let say = Frame::Say {
         stream: "s".into(),
         seq: 9,
@@ -414,6 +417,45 @@ fn a_silent_link_is_replaced() {
     carry(&mut a, &mut b);
     let ak = a.key;
     assert_eq!(b.texts(ak), ["들려?"]);
+}
+
+#[test]
+fn a_link_that_goes_silent_halfway_is_replaced_too() {
+    let (mut a, mut b) = pair();
+    a.say(b.key, "하나");
+    a.say(b.key, "둘");
+    join(&mut a, &mut b);
+    let Some(Frame::Say { stream, .. }) = a.sent().pop() else {
+        panic!("말이 안 감");
+    };
+    a.wait(T * 5);
+    let id = a.plan().id;
+    a.frame(id, Frame::Got { stream, seq: 1 });
+    a.wait(ANSWER_TIMEOUT - T);
+    assert!(
+        a.holds_link() && a.dialed() == 1,
+        "답이 온 때부터 다시 센다"
+    );
+    a.wait(T);
+    assert_eq!(a.dialed(), 2, "둘째 말의 답이 끝내 안 왔다");
+}
+
+#[test]
+fn a_message_that_cannot_be_stored_is_not_answered() {
+    let (mut a, mut b) = pair();
+    a.say(b.key, "하나");
+    join(&mut a, &mut b);
+    let bad = Frame::Say {
+        stream: String::new(),
+        seq: 1,
+        at_ms: 1,
+        text: "번호가 틀린 말".into(),
+    };
+    let id = b.plan().id;
+    b.frame(id, bad);
+    assert!(b.sent().is_empty() && !b.holds_link(), "답하지 않고 끊는다");
+    let ak = a.key;
+    assert!(b.texts(ak).is_empty());
 }
 
 #[test]
@@ -500,9 +542,13 @@ fn a_link_that_never_opens_is_tried_less_and_less_often() {
     }
     assert!(gaps.windows(2).all(|w| w[0] <= w[1]), "{gaps:?}");
     assert_eq!((gaps[0], gaps[9]), (RETRY_MIN, RETRY_MAX));
-    // 친구가 껐다 켜면 처음부터 다시 바로 해 본다
     let (n, id) = (a.dialed(), a.plan().id);
     a.link(id, LinkEvent::Closed("안 됨".into()));
+    // 다른 친구의 소식이 와도 쉬는 시간은 그대로다
+    let other = Side::new().key;
+    a.friends(&[(b.key, true), (other, true)]);
+    assert_eq!(a.dialed(), n);
+    // 친구가 껐다 켜면 처음부터 다시 바로 해 본다
     a.friends(&[(b.key, false)]);
     a.friends(&[(b.key, true)]);
     assert_eq!(a.dialed(), n + 1);
@@ -534,6 +580,11 @@ fn a_friend_cannot_make_us_reconnect_all_the_time() {
         room: "이상한 방 이름".into(),
     });
     assert_eq!(a.dialed(), 1);
+    a.put(Input::Knock {
+        from: b.key,
+        room: "chat-new".into(),
+    });
+    assert_eq!(a.dialed(), 2, "뜸하게 두드리면 받아 준다");
 }
 
 // ── 10. 친구만 ──
