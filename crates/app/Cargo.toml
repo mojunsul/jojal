@@ -36,15 +36,23 @@ slint = { version = "1.19", default-features = false, features = [
     "renderer-femtovg",
     "renderer-software",
     # 창 막대를 투명하게 하고 모니터 크기를 읽는다. winit 0.30에 묶인 기능이라 Slint를 올릴 때 확인한다.
+    # 창에 포커스가 있는지 알고, 알림을 눌렀을 때 앞으로 가져온다 (notify.rs).
     "unstable-winit-030",
     # "accessibility",
 ] }
 
+# Mac 알림 (전화, 친구 요청). UserNotifications 말고는 Slint(winit)나 화면 공유 소리가 이미 쓴다.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSObject", "NSString", "NSUUID"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
+
 [target.'cfg(windows)'.dependencies]
-# Windows 알림 (전화, 친구 요청). Mac은 osascript, Linux는 notify-send를 써서 의존성이 없다.
+# Windows 알림 (전화, 친구 요청)
 tauri-winrt-notification = "0.9"
-# 터미널에서 켰을 때 그 터미널에 결과를 출력하는 데만 쓴다.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
+# 터미널에서 켰을 때 그 터미널에 결과를 출력하고, 알림에 쓸 이름과 아이콘을 등록하고, 알림 소리를 낸다.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry"] }
 
 [dev-dependencies]
 # 단추를 이름으로 찾아 누르고 크기와 자리를 본다. slint가 이미 쓰는 것과 같은 판이다.
