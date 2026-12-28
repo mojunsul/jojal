@@ -66,7 +66,7 @@ fn head_svg(bird: i32, off: bool, dark: bool) -> String {
     let [cap, _, back] = feathers(bird);
     let (cap, back, cheek, ink) = match (off, dark) {
         (false, _) => (cap, back, CREAM, INK),
-        (true, false) => ("#AEB6B1", "#DDE3DF", "#F4F6F5", "#7E8782"),
+        (true, false) => ("#B1B1B3", "#DEDEE0", "#F5F5F6", "#838386"),
         (true, true) => ("#5F5F61", "#38383A", "#89898B", "#2B2B2D"),
     };
     let eye = if off {
@@ -81,11 +81,33 @@ fn head_svg(bird: i32, off: bool, dark: bool) -> String {
     )
 }
 
+/// 색을 `by`배 밝게 한다.
+fn brighter(color: &str, by: f32) -> String {
+    let part = |i: usize| {
+        let v = u8::from_str_radix(&color[i..i + 2], 16).unwrap_or(0);
+        (f32::from(v) * by).min(255.0) as u8
+    };
+    format!("#{:02X}{:02X}{:02X}", part(1), part(3), part(5))
+}
+
 /// 줄에 앉은 새. 발끝이 그림의 아래 가장자리에 닿는다.
-fn perch_svg(bird: i32) -> String {
+/// `night`면 숯색 바탕에 묻히지 않게 깃털, 부리, 다리를 밝게 한다.
+fn perch_svg(bird: i32, night: bool) -> String {
     let [cap, wing, _] = feathers(bird);
+    // 내 새는 거의 검정이라 더 밝혀야 보인다.
+    let by = match (night, bird) {
+        (false, _) => 1.0,
+        (true, 0) => 1.9,
+        (true, _) => 1.3,
+    };
+    let (cap, wing) = (brighter(cap, by), brighter(wing, by));
+    let (beak, leg) = if night {
+        ("#D2A878", "#A8978A")
+    } else {
+        (INK, "#4B403A")
+    };
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="122" viewBox="0 0 120 122"><path d="M30 88 5 113 16 120 44 104Z" fill="{wing}"/><path d="M52 106V121M66 106V121" stroke="#4B403A" stroke-width="3" stroke-linecap="round"/><clipPath id="c"><path d="M19 80C17 48 36 18 66 17 90 16 103 34 101 58 99 90 82 111 55 111 35 111 21 100 19 80Z"/></clipPath><g clip-path="url(#c)"><rect width="120" height="122" fill="{CREAM}"/><path d="M120 51H101.5C89 48 75 50 63 57 46 67 37 86 36 106L34 122H0V0H120Z" fill="{cap}"/></g><path d="M27 76C35 64 52 68 60 82 56 98 42 106 29 100 25 92 25 84 27 76Z" fill="{wing}"/><path d="M100 45 116 53 99 61C101.5 56 101.5 50 100 45Z" fill="{INK}"/><circle cx="84" cy="42" r="4.6" fill="{INK}"/><ellipse cx="75" cy="70" rx="8.5" ry="7.5" fill="{INK}"/></svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="122" viewBox="0 0 120 122"><path d="M30 88 5 113 16 120 44 104Z" fill="{wing}"/><path d="M52 106V121M66 106V121" stroke="{leg}" stroke-width="3" stroke-linecap="round"/><clipPath id="c"><path d="M19 80C17 48 36 18 66 17 90 16 103 34 101 58 99 90 82 111 55 111 35 111 21 100 19 80Z"/></clipPath><g clip-path="url(#c)"><rect width="120" height="122" fill="{CREAM}"/><path d="M120 51H101.5C89 48 75 50 63 57 46 67 37 86 36 106L34 122H0V0H120Z" fill="{cap}"/></g><path d="M27 76C35 64 52 68 60 82 56 98 42 106 29 100 25 92 25 84 27 76Z" fill="{wing}"/><path d="M100 45 116 53 99 61C101.5 56 101.5 50 100 45Z" fill="{beak}"/><circle cx="84" cy="42" r="4.6" fill="{INK}"/><ellipse cx="75" cy="70" rx="8.5" ry="7.5" fill="{INK}"/></svg>"##
     )
 }
 
@@ -115,7 +137,7 @@ where
 {
     let birds = Birds::get(window);
     birds.on_head(|bird, off, dark| draw(head_svg(bird, off, dark)));
-    birds.on_perch(|bird| draw(perch_svg(bird)));
+    birds.on_perch(|bird, night| draw(perch_svg(bird, night)));
 }
 
 #[cfg(test)]
@@ -166,7 +188,9 @@ mod tests {
                 ] {
                     assert_eq!(draw(svg).size(), (512, 512).into());
                 }
-                assert_eq!(draw(perch_svg(bird)).size(), (120, 122).into());
+                for night in [false, true] {
+                    assert_eq!(draw(perch_svg(bird, night)).size(), (120, 122).into());
+                }
             }
             DRAWN.with(|d| {
                 let before = d.borrow().len();
@@ -181,6 +205,34 @@ mod tests {
         });
     }
 
+    /// 숯색 바탕에서는 새와 다리가 묻히지 않게 밝게 그린다. 초록 바탕과 밝은 화면에서는 그대로다 (이슈 #192).
+    #[test]
+    fn birds_stand_out_on_charcoal() {
+        let light = |c: &str| {
+            let part = |i: usize| {
+                let v = f64::from(u8::from_str_radix(&c[i..i + 2], 16).unwrap()) / 255.0;
+                if v <= 0.04045 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(0) + 0.7152 * part(2) + 0.0722 * part(4)
+        };
+        let ground = light("1B1B1C") + 0.05;
+        for bird in 0..=10 {
+            let svg = perch_svg(bird, true);
+            // 배와 눈은 새 안에 있으므로 뺀다: 날개(꼬리), 다리, 정수리, 부리
+            let colors: Vec<&str> = svg.split("=\"#").skip(1).map(|c| &c[..6]).collect();
+            for (i, least) in [(0, 1.6), (1, 3.0), (3, 3.0), (5, 3.0)] {
+                let c = (light(colors[i]) + 0.05) / ground;
+                assert!(c >= least, "{bird}번 #{}: {c:.2}", colors[i]);
+            }
+            let plain = perch_svg(bird, false);
+            assert!(plain.contains(FEATHERS[bird as usize][0]) && plain.contains(INK));
+        }
+    }
+
     #[test]
     fn friends_who_are_off_are_gray_with_closed_eyes() {
         for dark in [false, true] {
@@ -190,8 +242,9 @@ mod tests {
             assert!(head_svg(4, false, dark).contains(FEATHERS[4][0]));
         }
         assert_ne!(head_svg(4, true, false), head_svg(4, true, true));
-        // 어두운 화면의 회색 새에는 초록기가 없다 (이슈 #190)
-        for color in head_svg(4, true, true).split("=\"#").skip(1) {
+        // 회색 새에는 초록기가 없다 (이슈 #190, #194)
+        let both = [false, true].map(|dark| head_svg(4, true, dark)).concat();
+        for color in both.split("=\"#").skip(1) {
             let part = |i: usize| i32::from_str_radix(&color[i..i + 2], 16).unwrap();
             let (r, g, b) = (part(0), part(2), part(4));
             let spread = r.max(g).max(b) - r.min(g).min(b);

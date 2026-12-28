@@ -60,8 +60,8 @@ fn colors_are_the_ones_that_were_chosen() {
         assert_eq!(
             table(),
             [
-                "#FFFFFF", "#EDF2EF", "#1B211E", "#5D6762", "#D7DFDA", "#DAE4DE", "#DAE4DE",
-                "#BFCAC4", "#C3CDC7", "#7FAE9C", "#14231C", "#2C3B35",
+                "#FFFFFF", "#F1F1F2", "#1D1D1F", "#626265", "#DCDCDE", "#E3E3E5", "#DCDCDF",
+                "#C6C6C9", "#C8C8CB", "#7FAE9C", "#14231C", "#2C3B35",
             ]
         );
         t.set_mode(ThemeMode::Dark);
@@ -78,33 +78,35 @@ fn colors_are_the_ones_that_were_chosen() {
     });
 }
 
-/// 뜻이 있는 색(통화, 끊기, 켜짐, 전깃줄 자리)이 아니면 초록기가 없어야 한다 (이슈 #190).
+/// 뜻이 있는 색(통화, 끊기, 켜짐, 전깃줄 자리)이 아니면 초록기가 없어야 한다 (이슈 #190, #194).
 #[test]
-fn dark_surfaces_are_charcoal_without_a_tint() {
+fn surfaces_are_gray_without_a_tint() {
     on_ui(|| {
         let w = window();
         let t = w.global::<Theme>();
-        t.set_mode(ThemeMode::Dark);
-        for (what, c) in [
-            ("채팅", t.get_win()),
-            ("목록과 막대", t.get_bar()),
-            ("떠 있는 창", t.get_pop()),
-            ("떠 있는 창 테두리", t.get_edge()),
-            ("뒤를 가리는 색", t.get_shade()),
-            ("공유 화면 둘레", t.get_stage()),
-            ("글자", t.get_ink()),
-            ("보조 글자", t.get_sub()),
-            ("선", t.get_hair()),
-            ("가리킨 줄", t.get_hover()),
-            ("켜진 단추", t.get_on()),
-            ("단추", t.get_ctl()),
-            ("단추 테두리", t.get_ctl_line()),
-            ("입력 칸", t.get_field()),
-            ("입력 칸 테두리", t.get_field_line()),
-        ] {
-            let parts = [c.red(), c.green(), c.blue()];
-            let spread = parts.iter().max().unwrap() - parts.iter().min().unwrap();
-            assert!(spread <= 4, "{what}: {}", hex(c));
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            t.set_mode(mode);
+            for (what, c) in [
+                ("채팅", t.get_win()),
+                ("목록과 막대", t.get_bar()),
+                ("떠 있는 창", t.get_pop()),
+                ("떠 있는 창 테두리", t.get_edge()),
+                ("뒤를 가리는 색", t.get_shade()),
+                ("공유 화면 둘레", t.get_stage()),
+                ("글자", t.get_ink()),
+                ("보조 글자", t.get_sub()),
+                ("선", t.get_hair()),
+                ("가리킨 줄", t.get_hover()),
+                ("켜진 단추", t.get_on()),
+                ("단추", t.get_ctl()),
+                ("단추 테두리", t.get_ctl_line()),
+                ("입력 칸", t.get_field()),
+                ("입력 칸 테두리", t.get_field_line()),
+            ] {
+                let parts = [c.red(), c.green(), c.blue()];
+                let spread = parts.iter().max().unwrap() - parts.iter().min().unwrap();
+                assert!(spread <= 4, "{what} ({mode:?}): {}", hex(c));
+            }
         }
     });
 }

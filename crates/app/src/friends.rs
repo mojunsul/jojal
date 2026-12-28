@@ -237,6 +237,8 @@ pub fn wire(window: &AppWindow, lobby: &LobbyHandle, commands: &UnboundedSender<
 }
 
 #[cfg(test)]
+mod idle;
+#[cfg(test)]
 mod list;
 #[cfg(test)]
 mod tests {
