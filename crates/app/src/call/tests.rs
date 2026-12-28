@@ -851,6 +851,7 @@ fn an_answered_call_ends_when_the_friend_leaves() {
         let r = Rig::new();
         r.tell(LobbyEvent::IncomingCall(r.call("c1", "나래방")));
         r.wait("알림 줄", |w| w.get_notices().row_count() == 1);
+        assert!(toast::is_open(), "작은 창이 뜬다");
         assert!(notify::tests::was_shown(
             "나래 님의 전화",
             "Jojal에서 받을 수 있어요"
@@ -867,6 +868,7 @@ fn an_answered_call_ends_when_the_friend_leaves() {
         r.wait("받음", |w| {
             w.get_call_phase() == "in-call" && w.get_notices().row_count() == 0
         });
+        assert!(!toast::is_open(), "받으면 작은 창도 사라진다");
         r.wait("기다림", |w| {
             w.get_friends().row_data(0).unwrap().action == "ringing"
         });

@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 use crate::friends::{self, CallView};
 use crate::notify;
 use crate::share::{show_remote, RemoteSlot};
+use crate::toast;
 use crate::{AppWindow, ChatLine, PeerItem};
 
 /// UI가 통화 조종 태스크에 보내는 일.
@@ -143,6 +144,7 @@ impl Phone {
         ui(&self.window, move |w| {
             friends::render(w, &state, &view, &incoming);
             show_ringing(w, &view.ringing);
+            toast::sync(w);
         });
     }
 
@@ -403,9 +405,11 @@ async fn run(
                         phone.render();
                     }
                     LobbyEvent::IncomingCall(info) => {
-                        notify::show(&window, format!("{} 님의 전화", info.name), "Jojal에서 받을 수 있어요");
+                        let name = info.name.clone();
                         phone.incoming.push(info);
                         phone.render();
+                        // 작은 창이 떴는지 보고 정하므로 그린 다음에 알린다.
+                        notify::ring(&window, &name);
                     }
                     LobbyEvent::CallMissed { call: id, name } => {
                         if phone.incoming.iter().any(|c| c.call == id) {

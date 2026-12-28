@@ -5,9 +5,9 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use slint::{ComponentHandle, Image};
+use slint::{ComponentHandle, Global, Image};
 
-use crate::{AppWindow, Birds};
+use crate::Birds;
 
 /// 깃털 색: 정수리, 날개, 머리 그림의 바탕. 0번은 나, 1번부터는 친구.
 const FEATHERS: [[&str; 3]; 11] = [
@@ -109,8 +109,11 @@ fn draw(svg: String) -> Image {
 }
 
 /// 창이 새 그림을 쓸 수 있게 잇는다. 창을 만들면 바로 부른다.
-pub fn wire(window: &AppWindow) {
-    let birds = window.global::<Birds>();
+pub fn wire<'a, W: ComponentHandle>(window: &'a W)
+where
+    Birds<'a>: Global<'a, W>,
+{
+    let birds = Birds::get(window);
     birds.on_head(|bird, off, dark| draw(head_svg(bird, off, dark)));
     birds.on_perch(|bird| draw(perch_svg(bird)));
 }

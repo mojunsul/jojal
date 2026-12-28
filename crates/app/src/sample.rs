@@ -15,7 +15,7 @@ use slint::{ComponentHandle, Global, Image, Model, ModelRc, VecModel};
 
 use crate::call;
 use crate::friends::{self, CallView};
-use crate::{AppWindow, ChatLine, ShareSource, Theme};
+use crate::{AppWindow, ChatLine, NoticeItem, ShareSource, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Sample {
@@ -45,6 +45,8 @@ pub enum Sample {
     WatchAll,
     /// 공유할 화면 고르기
     Pick,
+    /// 전화가 옴 (작은 창은 4초 뒤에 뜬다)
+    Ring,
 }
 
 impl Sample {
@@ -175,6 +177,23 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
     w.set_show_sound(sample == Sample::Sound);
     w.set_show_about(sample == Sample::About);
     same_birds_as_the_design(w);
+    if sample == Sample::Ring {
+        w.set_notices(model(vec![NoticeItem {
+            kind: "call".into(),
+            id: "1".into(),
+            name: "지우".into(),
+            bird: 1,
+            detail: "전화 왔어요".into(),
+        }]));
+        w.set_call_notices(1);
+        // 그사이 다른 앱을 앞에 두고, 그 앱의 입력을 빼앗지 않는지 볼 수 있게 조금 뒤에 띄운다.
+        let weak = w.as_weak();
+        slint::Timer::single_shot(Duration::from_secs(4), move || {
+            if let Some(w) = weak.upgrade() {
+                crate::toast::sync(&w);
+            }
+        });
+    }
     if !members.is_empty() {
         w.set_call_phase("in-call".into());
         w.set_chat_open(matches!(sample, Sample::Call | Sample::Pick));
