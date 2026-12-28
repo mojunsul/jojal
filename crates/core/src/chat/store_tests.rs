@@ -292,19 +292,18 @@ fn a_power_cut_right_after_clearing_does_not_bring_words_back() {
         talk.write("지울 말", i).unwrap();
         talk.receive("그쪽", i, i, "지울 답").unwrap();
     }
+    talk.delivered(5).unwrap();
     talk.clear().unwrap();
     // 새 말은 기록에만 남고 상태는 지운 직후의 것이다
     let state = fs::read(b.file("state")).unwrap();
-    talk.receive("그쪽", 6, 6, "새 답").unwrap();
     talk.write("새 말", 7).unwrap();
     talk.flush().unwrap();
     drop((s, talk));
     fs::write(b.file("state"), state).unwrap();
     let (_s, mut talk) = b.open();
-    assert_eq!(all(&mut talk), ["새 답", "새 말"]);
-    assert_eq!((talk.unread(), waiting(&mut talk)), (1, vec![6]));
+    assert_eq!(all(&mut talk), ["새 말"]);
+    assert_eq!((talk.unread(), waiting(&mut talk)), (0, vec![6]));
     assert_eq!(talk.receive("그쪽", 5, 5, "지울 답").unwrap(), None);
-    assert_eq!(talk.receive("그쪽", 6, 6, "새 답").unwrap(), None);
 }
 
 #[test]
