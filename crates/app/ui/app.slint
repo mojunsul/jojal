@@ -279,6 +279,8 @@ export component AppWindow inherits Window {
             TitleBar {
                 HorizontalLayout {
                     padding-left: Chrome.lead + 14px;
+                    // Mac의 창 단추는 막대 가운데보다 4만큼 위에 있다. 이름을 그 높이에 맞춘다.
+                    padding-bottom: Chrome.native-buttons ? 8px : 0px;
                     Text {
                         text: root.person-label == "" ? "Jojal" : "Jojal · " + root.person-label;
                         color: Theme.sub;
