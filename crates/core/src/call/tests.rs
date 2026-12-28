@@ -1736,6 +1736,15 @@ impl Side {
         self.e.threads = threads;
     }
 
+    /// 이 연결에서 쓸 수 있게 협상한 화면 코덱인지.
+    fn negotiated(&mut self, peer: &PublicKey, mime: &str) -> bool {
+        let sender = self.s(peer).video_sender.clone().unwrap();
+        let codecs = sender.parameters().codecs;
+        codecs
+            .iter()
+            .any(|c| c.mime_type.eq_ignore_ascii_case(mime))
+    }
+
     /// 이 친구에게 내 화면을 보내는 코덱 이름.
     fn sends_with(&mut self, k: &PublicKey) -> String {
         let params = self.s(k).video_sender.as_ref().unwrap().parameters();
@@ -1903,12 +1912,15 @@ async fn forwarder_passes_the_picture_on() {
         epoch: 1,
         refused: refused.iter().map(|r| r.to_string()).collect(),
     };
-    f.e.on_forward_started(ks, other);
-    assert_eq!(
-        f.control(),
-        [(ks, ControlMessage::KeyFrame), (ks, ack(&[kv]))]
-    );
-    assert!(!f.s(&kv).forwarding_to);
+    // Mac은 하드웨어 H.265까지 협상하므로 이 경우가 없다 (Windows와 Linux에서 본다).
+    if !f.negotiated(&kv, "video/H265") {
+        f.e.on_forward_started(ks, other);
+        assert_eq!(
+            f.control(),
+            [(ks, ControlMessage::KeyFrame), (ks, ack(&[kv]))]
+        );
+        assert!(!f.s(&kv).forwarding_to);
+    }
     f.e.on_forward_started(ks, same);
     assert_eq!(
         f.control(),
