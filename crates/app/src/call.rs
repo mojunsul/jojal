@@ -787,13 +787,12 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
                 .into(),
             );
         }),
-        CallEvent::ShareStarted { width, height } => ui(window, move |w| {
+        // 크기는 화면 위 숫자가 보여 준다.
+        CallEvent::ShareStarted { .. } => ui(window, move |w| {
             w.set_sharing(true);
-            w.set_sharing_text(format!("내 화면을 공유하고 있어요 ({width}x{height})").into());
+            w.set_sharing_text("내 화면을 공유하고 있어요".into());
         }),
-        CallEvent::ShareResized { width, height } => ui(window, move |w| {
-            w.set_sharing_text(format!("내 화면을 공유하고 있어요 ({width}x{height})").into());
-        }),
+        CallEvent::ShareResized { .. } => {}
         CallEvent::ShareStopped { reason } => ui(window, move |w| {
             w.set_sharing(false);
             // 시작하던 중에 멈춰도(고르기 화면 취소 등) 공유 버튼을 다시 누를 수 있게 한다.

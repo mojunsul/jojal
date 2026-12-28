@@ -4,9 +4,11 @@
 import { Palette } from "std-widgets.slint";
 
 export global Theme {
-    // 친구 화면을 볼 때는 운영체제 설정과 상관없이 어둡게 한다.
+    // 견본을 찍을 때 어두운 화면으로 고정한다.
     in-out property <bool> force-dark;
-    out property <bool> dark: root.force-dark || Palette.color-scheme == ColorScheme.dark;
+    // 친구 화면을 볼 때는 운영체제 설정과 상관없이 어둡게 한다.
+    in-out property <bool> watching;
+    out property <bool> dark: root.force-dark || root.watching || Palette.color-scheme == ColorScheme.dark;
 
     // ── 바탕 ──
     out property <color> win: dark ? #191D1B : #FFFFFF;

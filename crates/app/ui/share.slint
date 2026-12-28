@@ -1,0 +1,212 @@
+// 화면 공유: 무엇을 공유할지 고르는 창, 화면 위 숫자, 위쪽 막대의 작은 새들 (이슈 #177).
+
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Head } from "birds.slint";
+import { Btn, BtnKind, Check, Icon, IconBtn, Picker } from "widgets.slint";
+import { PeerItem, ShareSource } from "data.slint";
+
+// 영상 위에 얹는 숫자 ("1660×1080 60fps")
+export component Numbers inherits Rectangle {
+    in property <string> text;
+    width: words.preferred-width + 16px;
+    height: words.preferred-height + 6px;
+    border-radius: 4px;
+    background: #000000A6;
+    words := Text {
+        text: root.text;
+        color: #FFFFFF;
+        font-size: 12px;
+        horizontal-alignment: center;
+    }
+}
+
+// 친구 화면을 보는 동안 통화하는 사람은 막대에 작은 새로 있다. 공유하는 사람은 테두리가 있다.
+export component Heads inherits HorizontalLayout {
+    in property <[PeerItem]> people;
+    spacing: 8px;
+    alignment: center;
+    for p in root.people: VerticalLayout {
+        alignment: center;
+        Rectangle {
+            width: 24px;
+            height: 24px;
+            accessible-role: list-item;
+            accessible-label: p.name + (p.state-text != "" ? ", " + p.state-text : p.sharing ? ", 화면 공유 중" : "");
+            Head {
+                bird: p.bird;
+                width: 24px;
+                opacity: p.connected ? 1 : 0.34;
+            }
+            if p.sharing: Rectangle {
+                width: 28px;
+                height: 28px;
+                border-radius: 14px;
+                border-width: 2px;
+                border-color: Theme.online;
+            }
+        }
+    }
+}
+
+component SourceRow inherits Rectangle {
+    in property <ShareSource> source;
+    in property <bool> chosen;
+    callback pick();
+    callback start();
+    height: 50px;
+    accessible-role: list-item;
+    accessible-label: root.source.name;
+    accessible-item-selected: root.chosen;
+    accessible-action-default => { root.pick(); }
+    Rectangle {
+        y: 0px;
+        height: 48px;
+        border-radius: 6px;
+        background: root.chosen ? Theme.on : area.has-hover ? Theme.hover.with-alpha(50%) : transparent;
+        area := TouchArea {
+            clicked => { root.pick(); }
+            double-clicked => { root.start(); }
+        }
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    source: root.source.screen ? @image-url("icons/screen.svg") : @image-url("icons/sidebar.svg");
+                    width: 18px;
+                    tint: Theme.sub;
+                }
+            }
+            Text {
+                text: root.source.name;
+                color: Theme.ink;
+                font-weight: root.chosen ? 600 : 400;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+export component SharePicker inherits Rectangle {
+    in property <[ShareSource]> sources;
+    in property <int> chosen;
+    in property <[string]> fps-options;
+    in-out property <int> fps-index;
+    in-out property <bool> audio;
+    callback pick(int);
+    callback refresh();
+    callback cancel();
+    callback start();
+
+    background: Theme.shade;
+    // 뒤에 있는 단추가 눌리지 않게 막고, 바깥을 누르면 닫는다.
+    TouchArea { clicked => { root.cancel(); } }
+    // 위아래 화살표로 고르고 Enter로 시작한다.
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            if e.text == Key.Return {
+                root.start();
+                return accept;
+            }
+            if e.text == Key.DownArrow && root.chosen < root.sources.length - 1 {
+                root.pick(root.chosen + 1);
+                return accept;
+            }
+            if e.text == Key.UpArrow && root.chosen > 0 {
+                root.pick(root.chosen - 1);
+                return accept;
+            }
+            reject
+        }
+    }
+    Rectangle {
+        width: min(560px, root.width - 40px);
+        height: min(body.preferred-height, root.height - 40px);
+        background: Theme.pop;
+        border-radius: 11px;
+        border-width: 1px;
+        border-color: Theme.edge;
+        TouchArea { }
+        body := VerticalLayout {
+            padding: 18px;
+            padding-bottom: 16px;
+            HorizontalLayout {
+                height: 28px;
+                padding-left: 2px;
+                Text {
+                    text: "무엇을 공유할까요?";
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                IconBtn {
+                    icon: @image-url("icons/refresh.svg");
+                    label: "목록 다시 읽기";
+                    tint: Theme.sub;
+                    clicked => { root.refresh(); }
+                }
+            }
+            Rectangle { height: 10px; }
+            ListView {
+                height: min(350px, max(150px, root.sources.length * 50px));
+                for source[i] in root.sources: SourceRow {
+                    source: source;
+                    chosen: i == root.chosen;
+                    pick => { root.pick(i); }
+                    start => {
+                        root.pick(i);
+                        root.start();
+                    }
+                }
+            }
+            Rectangle { height: 12px; }
+            Rectangle {
+                height: 1px;
+                background: Theme.hair;
+            }
+            Rectangle { height: 14px; }
+            HorizontalLayout {
+                height: 28px;
+                spacing: 8px;
+                Picker {
+                    label: "1초에 보낼 장수";
+                    model: root.fps-options;
+                    current-index <=> root.fps-index;
+                    width: 86px;
+                    horizontal-stretch: 0;
+                }
+                Rectangle { width: 0px; }
+                Check {
+                    text: "컴퓨터 소리도 공유";
+                    checked <=> root.audio;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Btn {
+                    text: "취소";
+                    height: 28px;
+                    pad: 14px;
+                    clicked => { root.cancel(); }
+                }
+                Btn {
+                    text: "공유 시작";
+                    height: 28px;
+                    kind: BtnKind.go;
+                    pad: 14px;
+                    clicked => { root.start(); }
+                }
+            }
+        }
+    }
+}

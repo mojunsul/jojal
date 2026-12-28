@@ -11,11 +11,12 @@ import { Theme } from "theme.slint";
 import { Birds, Head } from "birds.slint";
 import { Btn, BtnKind, Field, Check, Picker, IconBtn, Sheet } from "widgets.slint";
 import { Chrome, TitleBar, CaptionButtons } from "chrome.slint";
-import { ChatLine, PeerItem, FriendItem, SentItem, NoticeItem } from "data.slint";
+import { ChatLine, PeerItem, FriendItem, SentItem, NoticeItem, ShareSource } from "data.slint";
 import { FriendPanel } from "friends.slint";
 import { WireView } from "wire.slint";
 import { ChatPanel } from "chat.slint";
 import { CallControls } from "controls.slint";
+import { Heads, Numbers, SharePicker } from "share.slint";
 
 export { Theme, Birds, Chrome, ChatLine, PeerItem, FriendItem, SentItem, NoticeItem }
 
@@ -23,6 +24,16 @@ component SectionTitle inherits Text {
     color: Theme.sub;
     font-size: Theme.small;
     font-weight: 600;
+}
+
+// 단추 위의 빨간 점: 볼 것이 있다
+component Dot inherits Rectangle {
+    x: 18px;
+    y: 3px;
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: Theme.stop;
 }
 
 export component AppWindow inherits Window {
@@ -51,6 +62,22 @@ export component AppWindow inherits Window {
         note-timer.running = false;
         note-timer.running = root.note-shown;
     }
+    // 친구 화면을 보는 동안에는 목록과 채팅을 접고 어둡게 한다. 끝나면 전처럼 돌아온다.
+    in-out property <bool> list-open: true;
+    out property <bool> list-shown: root.list-open || !root.remote-sharing;
+    private property <bool> chat-was-open;
+    changed remote-sharing => {
+        Theme.watching = root.remote-sharing;
+        if root.remote-sharing {
+            root.chat-was-open = root.chat-open;
+            root.chat-open = false;
+            root.list-open = false;
+        } else {
+            root.chat-open = root.chat-was-open;
+            root.list-open = true;
+        }
+    }
+    changed chat-open => { if root.chat-open { root.chat-unread = false; } }
     note-timer := Timer {
         interval: 6s;
         running: false;
@@ -133,7 +160,7 @@ export component AppWindow inherits Window {
 
     // ── 화면 공유 ──
     // 고를 수 있는 공유 대상 (창, 화면, Mac 고르기 화면, 시험 영상)
-    in property <[string]> share-sources: ["창 하나"];
+    in property <[ShareSource]> share-sources;
     in-out property <int> share-source-index;
     in property <[string]> share-fps-options: ["30fps", "60fps"];
     in-out property <int> share-fps-index;
@@ -195,7 +222,7 @@ export component AppWindow inherits Window {
 
     HorizontalLayout {
         // ── 왼쪽: 친구 목록 ──
-        VerticalLayout {
+        if root.list-shown: VerticalLayout {
             min-width: root.list-width;
             max-width: root.expanded ? root.list-width : 100000px;
             TitleBar {
@@ -248,7 +275,7 @@ export component AppWindow inherits Window {
                 block-request(id) => { root.block-request(id); }
             }
         }
-        if root.expanded: Rectangle {
+        if root.expanded && root.list-shown: Rectangle {
             width: 1px;
             background: Theme.hair;
         }
@@ -259,8 +286,18 @@ export component AppWindow inherits Window {
             TitleBar {
                 background: Theme.bar;
                 HorizontalLayout {
-                    padding-left: 16px;
+                    padding-left: !root.list-shown ? Chrome.lead + 8px : root.remote-sharing ? 8px : 16px;
                     spacing: 8px;
+                    if root.remote-sharing: VerticalLayout {
+                        alignment: center;
+                        IconBtn {
+                            icon: @image-url("icons/sidebar.svg");
+                            label: root.notices.length > 0 && !root.list-open ? "친구 목록, 답할 것 있음" : "친구 목록";
+                            on: root.list-open;
+                            clicked => { root.list-open = !root.list-open; }
+                            if root.notices.length > 0 && !root.list-open: Dot { }
+                        }
+                    }
                     Text {
                         text: root.call-title;
                         color: Theme.ink;
@@ -268,6 +305,10 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                         overflow: elide;
+                    }
+                    if root.remote-sharing: Heads {
+                        people: root.peers;
+                        horizontal-stretch: 0;
                     }
                     HorizontalLayout {
                         padding-top: 6px;
@@ -279,18 +320,8 @@ export component AppWindow inherits Window {
                             icon: @image-url("icons/chat.svg");
                             label: root.chat-unread ? "채팅, 새 말 있음" : "채팅";
                             on: root.chat-open;
-                            clicked => {
-                                root.chat-open = !root.chat-open;
-                                root.chat-unread = false;
-                            }
-                            if root.chat-unread: Rectangle {
-                                x: parent.width - 10px;
-                                y: 3px;
-                                width: 8px;
-                                height: 8px;
-                                border-radius: 4px;
-                                background: Theme.stop;
-                            }
+                            clicked => { root.chat-open = !root.chat-open; }
+                            if root.chat-unread: Dot { }
                         }
                         IconBtn {
                             icon: @image-url("icons/info.svg");
@@ -326,7 +357,7 @@ export component AppWindow inherits Window {
                     x: 0px;
                     width: body.width - body.side;
                     height: parent.height;
-                    background: #0E0F0F;
+                    background: #0D0E0E;
                     clip: true;
                     if root.video-on && !root.remote-sharing: Image {
                         width: parent.width;
@@ -341,52 +372,10 @@ export component AppWindow inherits Window {
                         source: root.remote-frame;
                         image-fit: contain;
                     }
-                    if root.remote-sharing && root.remote-sharer != "": Rectangle {
+                    if root.video-on && !root.remote-sharing: Numbers {
                         x: parent.width - self.width - 12px;
-                        y: 12px;
-                        width: sharer-text.preferred-width + 20px;
-                        height: 28px;
-                        background: #000000b0;
-                        border-radius: 14px;
-                        sharer-text := Text {
-                            x: 10px;
-                            text: root.remote-sharer + " 님의 화면";
-                            color: white;
-                            vertical-alignment: center;
-                            height: parent.height;
-                        }
-                    }
-                    if root.remote-sharing && root.show-share-stats && root.share-stats != "": Rectangle {
-                        x: 12px;
-                        y: 12px;
-                        width: share-stats-text.preferred-width + 20px;
-                        height: share-stats-text.preferred-height + 16px;
-                        background: #000000b0;
-                        border-radius: 6px;
-                        share-stats-text := Text {
-                            x: 10px;
-                            y: 8px;
-                            text: root.share-stats;
-                            color: white;
-                            font-size: 12px;
-                            font-family: "monospace";
-                        }
-                    }
-                    if root.video-on && !root.remote-sharing: Rectangle {
-                        x: 12px;
-                        y: 12px;
-                        width: stats-text.preferred-width + 20px;
-                        height: stats-text.preferred-height + 16px;
-                        background: #000000b0;
-                        border-radius: 6px;
-                        stats-text := Text {
-                            x: 10px;
-                            y: 8px;
-                            text: root.video-stats;
-                            color: white;
-                            font-size: 12px;
-                            font-family: "monospace";
-                        }
+                        y: 10px;
+                        text: root.video-stats;
                     }
                 }
                 if root.chat-open: ChatPanel {
@@ -399,67 +388,11 @@ export component AppWindow inherits Window {
                     seq: root.chat-seq;
                     send(t) => { root.send-chat(t); }
                 }
-                // 내가 공유 중이면 항상 위에 띄운다.
-                if root.sharing: Rectangle {
-                    x: (parent.width - self.width) / 2;
-                    y: 12px;
-                    width: sharing-row.preferred-width + 28px;
-                    height: 40px;
-                    background: Theme.stop;
-                    border-radius: 20px;
-                    sharing-row := HorizontalLayout {
-                        x: 14px;
-                        width: parent.width - 28px;
-                        spacing: 10px;
-                        alignment: center;
-                        Rectangle {
-                            y: (parent.height - 10px) / 2;
-                            width: 10px;
-                            height: 10px;
-                            border-radius: 5px;
-                            background: white;
-                        }
-                        Text {
-                            text: root.sharing-text;
-                            color: white;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                        }
-                        TouchArea {
-                            width: stop-text.preferred-width + 16px;
-                            mouse-cursor: pointer;
-                            clicked => { root.toggle-share(); }
-                            Rectangle {
-                                y: 8px;
-                                height: 24px;
-                                border-radius: 12px;
-                                background: parent.has-hover ? #ffffff40 : #ffffff26;
-                                stop-text := Text {
-                                    text: "멈추기";
-                                    color: white;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-                            }
-                        }
-                    }
-                }
-                // 내 공유 숫자는 아래쪽에 (상대 화면을 보고 있으면 위쪽 숫자에 함께 나온다)
-                if root.sharing && root.show-share-stats && root.share-stats != "" && !root.remote-sharing: Rectangle {
-                    x: 12px;
-                    y: parent.height - self.height - 12px;
-                    width: my-stats-text.preferred-width + 20px;
-                    height: my-stats-text.preferred-height + 16px;
-                    background: #000000b0;
-                    border-radius: 6px;
-                    my-stats-text := Text {
-                        x: 10px;
-                        y: 8px;
-                        text: root.share-stats;
-                        color: white;
-                        font-size: 12px;
-                        font-family: "monospace";
-                    }
+                // 내가 보내거나 받는 화면의 숫자
+                if (root.sharing || root.remote-sharing) && root.show-share-stats && root.share-stats != "": Numbers {
+                    x: parent.width - body.side - self.width - 12px;
+                    y: 10px;
+                    text: root.share-stats;
                 }
             }
             CallControls {
@@ -467,6 +400,7 @@ export component AppWindow inherits Window {
                 secure: root.all-secure;
                 muted: root.muted;
                 sharing: root.sharing;
+                sharing-text: root.sharing-text;
                 in-call: root.call-phase == "in-call";
                 share-starting: root.share-starting;
                 toggle-mute => {
@@ -480,91 +414,16 @@ export component AppWindow inherits Window {
     }
 
     // 공유할 대상 고르기 (화면 공유 버튼을 누르면 뜬다)
-    if root.share-picker-open: Rectangle {
-        background: Theme.shade;
-        // 뒤에 있는 단추가 눌리지 않게 막고, 바깥을 누르면 닫는다.
-        TouchArea { clicked => { root.cancel-share-picker(); } }
-        Rectangle {
-            width: min(560px, root.width - 40px);
-            height: min(picker-body.preferred-height, root.height - 40px);
-            background: Theme.bar;
-            border-radius: 12px;
-            border-width: 1px;
-            border-color: Theme.hair;
-            TouchArea { }
-            picker-body := VerticalLayout {
-                padding: 20px;
-                spacing: 12px;
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "무엇을 공유할까요?";
-                        font-size: 18px;
-                        font-weight: 700;
-                        color: Theme.ink;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                    Btn {
-                        text: "↻ 다시 읽기";
-                        clicked => { root.refresh-share-sources(); }
-                    }
-                }
-                ListView {
-                    height: min(360px, max(120px, root.share-sources.length * 44px));
-                    for source[i] in root.share-sources: Rectangle {
-                        height: 44px;
-                        background: i == root.share-source-index ? Theme.on : (pick-area.has-hover ? Theme.hover : transparent);
-                        border-radius: 8px;
-                        pick-area := TouchArea {
-                            clicked => { root.pick-share-source(i); }
-                            double-clicked => {
-                                root.pick-share-source(i);
-                                root.start-share();
-                            }
-                        }
-                        HorizontalLayout {
-                            padding-left: 14px;
-                            padding-right: 14px;
-                            Text {
-                                text: source;
-                                color: Theme.ink;
-                                vertical-alignment: center;
-                                overflow: elide;
-                            }
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "1초에";
-                        color: Theme.sub;
-                        vertical-alignment: center;
-                    }
-                    Picker {
-                        model: root.share-fps-options;
-                        current-index <=> root.share-fps-index;
-                        width: 96px;
-                        horizontal-stretch: 0;
-                    }
-                    Check {
-                        text: "컴퓨터 소리도 보내기";
-                        checked <=> root.share-audio;
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                    Btn {
-                        text: "취소";
-                        clicked => { root.cancel-share-picker(); }
-                    }
-                    Btn {
-                        text: "공유 시작";
-                        kind: BtnKind.go;
-                        clicked => { root.start-share(); }
-                    }
-                }
-            }
-        }
+    if root.share-picker-open: SharePicker {
+        sources: root.share-sources;
+        chosen: root.share-source-index;
+        fps-options: root.share-fps-options;
+        fps-index <=> root.share-fps-index;
+        audio <=> root.share-audio;
+        pick(i) => { root.pick-share-source(i); }
+        refresh => { root.refresh-share-sources(); }
+        cancel => { root.cancel-share-picker(); }
+        start => { root.start-share(); }
     }
 
     // ── 친구 추가 ──

@@ -11,6 +11,10 @@ use crate::{AppWindow, Chrome};
 /// 처음 통화할 때의 창 폭.
 const CALL_WIDTH: f32 = 974.0;
 
+/// 평소 창의 크기 (`app.slint`의 처음 크기와 같다).
+const LIST_WIDTH: f32 = 292.0;
+const HEIGHT: f32 = 656.0;
+
 /// 창이나 모니터의 가로 자리 (모니터 배율을 나눈 값).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Span {
@@ -96,7 +100,11 @@ fn fit(w: &AppWindow, widths: &mut Widths, expanded: bool) {
     }
     let scale = window.scale_factor();
     let position = window.position().to_logical(scale);
-    let size = window.size().to_logical(scale);
+    let mut size = window.size().to_logical(scale);
+    // 아직 화면에 나오지 않은 창은 크기가 0이다. 처음 뜰 크기로 센다.
+    if size.width < 1.0 || size.height < 1.0 {
+        size = LogicalSize::new(LIST_WIDTH, HEIGHT);
+    }
     let now = Span {
         x: position.x,
         width: size.width,
@@ -137,6 +145,18 @@ mod tests {
         x: 0.0,
         width: 1440.0,
     });
+
+    #[test]
+    fn a_window_not_shown_yet_opens_at_full_height() {
+        on_ui(|| {
+            let w = AppWindow::new().unwrap();
+            assert_eq!(w.window().size().height, 0);
+            fit(&w, &mut Widths::default(), true);
+            let size = w.window().size().to_logical(w.window().scale_factor());
+            assert_eq!((size.width, size.height), (CALL_WIDTH, HEIGHT));
+            assert_eq!(w.get_list_width(), LIST_WIDTH);
+        });
+    }
 
     #[test]
     fn a_call_widens_to_the_right_and_comes_back() {

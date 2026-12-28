@@ -352,7 +352,7 @@ fn run(args: Args, home: &Home) -> Result<i32> {
                     move |err| {
                         let _ = weak.upgrade_in_event_loop(move |w| {
                             w.set_video_on(false);
-                            w.set_status_text(format!("영상 시험 실패: {err}").into());
+                            w.set_status_text(format!("속도를 재지 못했어요: {err}").into());
                         });
                     },
                 ));
@@ -658,8 +658,12 @@ fn run_bench(
         Source::Synthetic => 0,
         Source::Loopback => 1,
     });
-    window.show().context("창을 띄우지 못했어요")?;
     window.invoke_set_video(true);
+    // 잴 때마다, 화면을 바꾼 뒤에도 같은 크기로 잰다.
+    window
+        .window()
+        .set_size(slint::LogicalSize::new(1280.0, 780.0));
+    window.show().context("창을 띄우지 못했어요")?;
 
     /// 잰 숫자, GPU에서 색을 바꿨는지, 색 차이
     type Measured = (stats::Summary, bool, Option<u8>);
@@ -720,7 +724,7 @@ fn run_bench(
     if let Some(path) = &args.report {
         let json = serde_json::to_string_pretty(&report)?;
         std::fs::write(path, json)
-            .with_context(|| format!("결과 저장 실패: {}", path.display()))?;
+            .with_context(|| format!("결과를 저장하지 못했어요: {}", path.display()))?;
         println!("결과를 {}에 저장했어요", path.display());
     }
     Ok(0)

@@ -87,7 +87,7 @@ impl Source {
     pub fn label(self) -> &'static str {
         match self {
             Source::Synthetic => "시험 영상",
-            Source::Loopback => "압축 후 되돌려 받기",
+            Source::Loopback => "압축했다가 풀어서 그리기",
         }
     }
 
@@ -230,7 +230,7 @@ async fn run_loopback(config: VideoConfig, slot: Arc<FrameSlot>) -> anyhow::Resu
         );
         id += 1;
     }
-    anyhow::bail!("되돌려 받기 영상이 끊김")
+    anyhow::bail!("시험 영상이 끊겼어요")
 }
 
 #[cfg(test)]
@@ -256,7 +256,7 @@ mod tests {
         assert_eq!(Source::from_index(1), Source::Loopback);
         assert_eq!(Source::from_index(-1), Source::Synthetic);
         assert_ne!(Source::Synthetic.label(), Source::Loopback.label());
-        assert!(Source::Loopback.label().contains("되돌려 받기"));
+        assert!(Source::Loopback.label().contains("압축했다가"));
     }
 
     #[test]

@@ -1,5 +1,12 @@
 // 화면이 Rust에서 받는 것들.
 
+// 공유할 수 있는 창이나 화면
+export struct ShareSource {
+    name: string,
+    // 창 하나가 아니라 화면 전체인지
+    screen: bool,
+}
+
 export struct ChatLine {
     who: string,
     bird: int,
