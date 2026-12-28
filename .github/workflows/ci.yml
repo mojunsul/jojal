@@ -21,16 +21,16 @@ jobs:
           $j = "target\release\jojal.exe"
           function Run($name, $a) { "== $name"; & $j @a 2>&1 | % { "$_" } | ? { $_ -notmatch '^\[OpenH264' } }
           function Moving($secs) { Start-Process pwsh -ArgumentList '-File','.github\probe\move-window.ps1',$secs -PassThru -RedirectStandardOutput move.txt }
-          foreach ($k in 1,2) { foreach ($c in 'auto','h264') {
-            $p = Moving 26; Start-Sleep 4
-            Run "real moving window $c" @('share-bench','--share-source','screen','--seconds','16','--share-codec',$c)
-            $p.WaitForExit(); Get-Content move.txt
-          } }
-          $p = Moving 26; Start-Sleep 4
-          Run "real moving window auto 30fps" @('share-bench','--share-source','screen','--seconds','16','--share-fps','30')
+          $env:RUST_LOG = 'warn,libwebrtc=debug'
+          function Runl($name, $a) { "== $name"; & $j @a 2>&1 | % { "$_" } | ? { $_ -match '^\[(찍기|보내기)|보낸 fps|CPU:|Number of frames|adapt|overuse|Adapt' -and $_ -notmatch '^\[OpenH264' } }
+          $p = Moving 74; Start-Sleep 4
+          Runl "real auto log" @('share-bench','--share-source','screen','--seconds','66')
           $p.WaitForExit()
-          Run "still auto" @('share-bench','--share-source','screen','--seconds','12')
-          Run "still h264" @('share-bench','--share-source','screen','--seconds','12','--share-codec','h264')
-          Run "motion auto" @('share-bench','--share-source','motion','--seconds','16')
-          Run "motion auto 3Mbps" @('share-bench','--share-source','motion','--seconds','16','--share-max-kbps','3000')
-          Run "group 3" @('group-bench','--share-source','motion','--peers','3','--seconds','16','--every','8')
+          $env:RUST_LOG = ''
+          $p = Moving 60; Start-Sleep 4
+          Run "real auto 20Mbps cap" @('share-bench','--share-source','screen','--seconds','14','--share-max-kbps','20000')
+          Run "real auto 720p" @('share-bench','--share-source','screen','--seconds','14','--share-max','1280x720')
+          Run "synthetic while a real window moves" @('share-bench','--share-source','motion','--seconds','14')
+          $p.WaitForExit()
+      - uses: actions/upload-artifact@v4
+        with: { name: cli, path: target/release/jojal.exe }
