@@ -5,47 +5,19 @@ on:
 permissions:
   contents: read
 jobs:
-  core:
-    name: Core ${{ matrix.v.n }}
-    strategy:
-      fail-fast: false
-      matrix:
-        v: [{n: before, ref: bdf02edbc756ee8d2bd3ddc97c2461cac1df1f32}, {n: after, ref: b7886dcb8e79ed0a0e18870c4164d7f1bb792c19}]
+  mutate:
+    name: Broken on purpose
     runs-on: windows-latest
     timeout-minutes: 40
     env: {CARGO_PROFILE_DEV_DEBUG: "0", PYTHONUTF8: "1"}
     defaults: {run: {shell: bash}}
     steps:
       - uses: actions/checkout@v4
-        with: {ref: "${{ matrix.v.ref }}"}
+        with: {ref: b7886dcb8e79ed0a0e18870c4164d7f1bb792c19}
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --locked -p jojal-core --test source_list --no-run
-      - run: for i in 1 2 3 4 5 6; do cargo test --locked -p jojal-core --test source_list 2>&1 | grep -E "죽음|^test |finished" | cut -c1-300; done
-  app:
-    name: App ${{ matrix.v.n }}
-    strategy:
-      fail-fast: false
-      matrix:
-        v: [{n: before, ref: bdf02edbc756ee8d2bd3ddc97c2461cac1df1f32}, {n: after, ref: b7886dcb8e79ed0a0e18870c4164d7f1bb792c19}]
-    runs-on: windows-latest
-    timeout-minutes: 40
-    env:
-      PYTHONUTF8: "1"
-      CARGO_PROFILE_RELEASE_LTO: "off"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
-    defaults: {run: {shell: bash}}
-    steps:
-      - uses: actions/checkout@v4
-        with: {path: probe}
-      - uses: actions/checkout@v4
-        with: {ref: "${{ matrix.v.ref }}", path: src}
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cd src && cargo build --release --locked -p jojal-app
       - run: |
-          cd src; mkdir -p z/Jojal; cp target/release/jojal-app.exe z/Jojal/Jojal.exe
-          (cd z && 7z a -tzip ../app.zip Jojal >/dev/null)
-          printf '127.0.0.1 jojal.mojunsul.com\n::1 jojal.mojunsul.com\n' >> /c/Windows/System32/drivers/etc/hosts
-          ipconfig //flushdns
-          python3 packaging/server-is-blocked.py jojal.mojunsul.com
-      - run: cd src && (python3 packaging/windows/test-app.py app.zip 2>&1 | tail -12; echo "TESTAPP exit ${PIPESTATUS[0]}")
-      - run: cd src && for m in one spread together; do SECS=80 python3 ../probe/.github/start.py app.zip $m; done
+          f=vendor/webrtc-sys/src/desktop_capturer.cpp
+          t() { git diff --stat; cargo test --locked -p jojal-core --test source_list 2>&1 | grep -E "죽음|^test |finished|error" | cut -c1-200 | sed "s/^/$1: /"; git checkout -q $f; touch $f; }
+          sed -i 's/^  KeepComApartmentAlive();//' $f; t "no call" || true
+          sed -i 's/return CoIncrementMTAUsage(&cookie);/HRESULT r = CoIncrementMTAUsage(\&cookie); CoDecrementMTAUsage(cookie); return r;/' $f; t "released at once" || true
+          t "restored"
