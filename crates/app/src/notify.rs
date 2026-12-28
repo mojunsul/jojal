@@ -117,7 +117,8 @@ pub mod tests {
     fn shown_as_a_banner_unless_the_window_has_focus() {
         on_ui(|| {
             // 시험 창은 화면에 없으므로 포커스도 없다
-            show(&window().as_weak(), "제목", String::from("내용"));
+            let w = window();
+            show(&w.as_weak(), "제목", String::from("내용"));
             assert!(was_shown("제목", "내용"));
             let shown = SHOWN.lock().unwrap();
             let (_, _, how) = shown.iter().find(|(t, ..)| t == "제목").unwrap();
