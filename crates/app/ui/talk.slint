@@ -20,6 +20,8 @@ export component TalkPanel inherits Rectangle {
     // 못 보낸 말이 왜 기다리는지 (평소에는 빈 글)
     in property <string> hint;
     in-out property <bool> asking;
+    // 쓰던 글. 친구마다 따로 두었다가 다시 열면 돌려준다.
+    in-out property <string> draft;
     // 통화 중에는 채팅 자리에 뜨므로 이름과 닫기가 여기 있다
     in property <bool> titled;
     // 아래에 있지 않을 때 새 말이 왔는지
@@ -217,6 +219,7 @@ export component TalkPanel inherits Rectangle {
             input := Field {
                 height: 32px;
                 label: "메시지";
+                text <=> root.draft;
                 placeholder-text: root.friend + " 님에게 메시지 보내기";
                 accepted(text) => {
                     if root.send(text) { self.text = ""; }

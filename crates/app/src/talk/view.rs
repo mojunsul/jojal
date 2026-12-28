@@ -353,6 +353,28 @@ fn a_call_between_two_uses_their_talk_as_its_chat() {
 }
 
 #[test]
+fn a_talk_that_opens_by_itself_does_not_take_the_keyboard() {
+    on_ui(|| {
+        let mut b = Bench::new();
+        let typed = |b: &Bench| {
+            let text = slint::SharedString::from("a");
+            b.w.window().dispatch_event(SlintEvent::KeyPressed { text });
+            pump();
+            let field = find(&b.w, "메시지");
+            field.accessible_value().unwrap().to_string()
+        };
+        b.open("나래");
+        assert_eq!(typed(&b), "a", "눌러서 열면 바로 쓸 수 있다");
+        b.w.set_call_phase("in-call".into());
+        settle(&b.w);
+        in_call_with(&b.w, Some(b.gaon));
+        b.wait("가온과의 대화", |w| w.get_talking() == "가온");
+        assert_eq!(typed(&b), "");
+        b.w.set_call_phase("idle".into());
+    });
+}
+
+#[test]
 fn being_told_again_who_is_on_the_call_changes_nothing() {
     on_ui(|| {
         let mut b = Bench::with_past(1, 0);
@@ -464,6 +486,35 @@ fn nothing_typed_is_lost_when_the_history_cannot_be_opened() {
         let kept = find(&b.w, "메시지").accessible_value().unwrap();
         assert_eq!(kept, "사라지면 안 되는 말");
         assert!(!shows(&b.w, "아직 나눈 말이 없어요"));
+    });
+}
+
+#[test]
+fn half_written_words_stay_with_the_friend_they_are_for() {
+    on_ui(|| {
+        let mut b = Bench::new();
+        let field = |b: &Bench| {
+            let field = find(&b.w, "메시지");
+            field.accessible_value().unwrap().to_string()
+        };
+        b.open("가온");
+        find(&b.w, "메시지").set_accessible_value("가온에게 쓰던 글");
+        // 화면이 다시 그려지기 전에 바로 옮겨 가도 섞이지 않는다
+        find(&b.w, "나래 대화").invoke_accessible_default_action();
+        assert_eq!(field(&b), "");
+        b.wait("열림", |w| !w.get_talk_more());
+        b.open("가온");
+        assert_eq!(field(&b), "가온에게 쓰던 글");
+        find(&b.w, "친구들 보기").invoke_accessible_default_action();
+        pump();
+        b.open("가온");
+        assert_eq!(field(&b), "가온에게 쓰던 글");
+        press(&b.w, Key::Return);
+        b.wait("보냄", |w| w.get_talk().row_count() == 1);
+        assert_eq!(field(&b), "");
+        b.open("나래");
+        b.open("가온");
+        assert_eq!(field(&b), "", "보낸 글은 돌아오지 않는다");
     });
 }
 
