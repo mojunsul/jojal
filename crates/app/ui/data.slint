@@ -1,0 +1,46 @@
+// 화면이 Rust에서 받는 것들.
+
+export struct ChatLine {
+    who: string,
+    text: string,
+    mine: bool,
+}
+
+// 통화 중인 친구 한 명 (그룹 통화 칸)
+export struct PeerItem {
+    name: string,
+    // 새 번호 (색을 정한다)
+    bird: int,
+    state-text: string,
+    connected: bool,
+    sharing: bool,
+    // 친구 소리·영상을 종단 간 암호화로 풀고 있음
+    secure: bool,
+}
+
+export struct FriendItem {
+    name: string,
+    // 새 번호 (색을 정한다)
+    bird: int,
+    // "#7K3M9-QXT4B"
+    tag: string,
+    // 옆에 보일 단추: "call"(통화) "invite"(지금 통화로 초대) "ringing"(전화 거는 중)
+    // "in-call"(통화 중) "offline"(앱이 꺼져 있음)
+    action: string,
+}
+
+// 보낸 친구 요청
+export struct SentItem {
+    handle: string,
+    text: string,
+}
+
+// 답을 기다리는 알림: 걸려 온 전화, 소개, 친구 요청
+export struct NoticeItem {
+    // "call" "introduction" "request"
+    kind: string,
+    id: string,
+    name: string,
+    bird: int,
+    detail: string,
+}

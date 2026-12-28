@@ -8,18 +8,30 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
-use jojal_core::lobby::{FriendStatus, LobbyState, Person};
+use jojal_core::lobby::{FriendStatus, LobbyState, Person, SentStatus};
 use jojal_core::protocol::Tag;
 use jojal_core::{Handle, Identity, PublicKey};
 use slint::{ComponentHandle, Global, Model, ModelRc, VecModel};
 
 use crate::friends::{self, CallView};
-use crate::{birds, AppWindow, ChatLine, PeerItem, Theme};
+use crate::{AppWindow, ChatLine, PeerItem, Theme};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Sample {
     /// 평소: 친구 목록과 친구 요청
     Home,
+    /// 닉네임을 정하기 전
+    Nickname,
+    /// 친구가 아직 없음
+    First,
+    /// 친구 추가
+    Add,
+    /// 설정
+    Settings,
+    /// 마이크와 스피커
+    Sound,
+    /// 정보
+    About,
     /// 네 명과 통화 중
     Call,
 }
@@ -91,19 +103,34 @@ fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
 /// 창을 견본으로 채운다.
 pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
     let call = match sample {
-        Sample::Home => CallView::default(),
         Sample::Call => CallView {
             in_call: true,
             members: ["지우", "harin", "민재", "도윤"].map(String::from).into(),
             ringing: vec![],
         },
+        _ => CallView::default(),
     };
     let requests: &[&str] = if sample == Sample::Home {
         &["나은"]
     } else {
         &[]
     };
-    friends::render(w, &lobby(requests)?, &call, &[]);
+    let mut state = lobby(requests)?;
+    if matches!(sample, Sample::Nickname | Sample::First) {
+        state.friends.clear();
+        state.nickname_chosen = sample == Sample::First;
+    }
+    if sample == Sample::Add {
+        state.sent = vec![SentStatus {
+            handle: Handle::of(&key()?, "태오")?,
+            delivered: true,
+        }];
+    }
+    friends::render(w, &state, &call, &[]);
+    w.set_show_add(sample == Sample::Add);
+    w.set_show_settings(sample == Sample::Settings);
+    w.set_show_sound(sample == Sample::Sound);
+    w.set_show_about(sample == Sample::About);
     same_birds_as_the_design(w);
     if sample == Sample::Call {
         w.set_call_phase("in-call".into());
@@ -139,12 +166,18 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
 /// 견본 창을 띄운다. `snapshot`이 있으면 그림으로 저장하고 닫고, 없으면 `seconds`초 동안 열어 둔다.
 pub fn run(sample: Sample, dark: bool, snapshot: Option<&Path>, seconds: u64) -> Result<i32> {
     let window = AppWindow::new().context("창을 만들지 못했어요")?;
-    birds::wire(&window);
+    crate::prepare(&window);
     if dark {
         Theme::get(&window).set_force_dark(true);
     }
-    fill(&window, sample)?;
     window.show().context("창을 띄우지 못했어요")?;
+    // 진짜 앱처럼 작은 창으로 뜬 뒤에 통화가 시작되어 넓어지게 한다.
+    let weak = window.as_weak();
+    slint::Timer::single_shot(Duration::from_millis(200), move || {
+        if let Some(Err(e)) = weak.upgrade().map(|w| fill(&w, sample)) {
+            eprintln!("견본을 채우지 못했어요: {e:#}");
+        }
+    });
     let wait = Duration::from_secs(if snapshot.is_some() { 1 } else { seconds });
     slint::Timer::single_shot(wait, || {
         let _ = slint::quit_event_loop();
@@ -210,7 +243,9 @@ mod tests {
             for sample in Sample::value_variants() {
                 let w = window();
                 fill(&w, *sample).unwrap();
-                assert_eq!(w.get_friends().row_count(), FRIENDS.len(), "{sample:?}");
+                let first = matches!(sample, Sample::Nickname | Sample::First);
+                let friends = if first { 0 } else { FRIENDS.len() };
+                assert_eq!(w.get_friends().row_count(), friends, "{sample:?}");
             }
         });
     }

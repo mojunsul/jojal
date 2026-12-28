@@ -1,10 +1,10 @@
-//! 왼쪽 친구 칸과 알림 줄: 닉네임, 친구 추가, 친구 목록, 받은 요청과 전화.
+//! 왼쪽 친구 목록과 그 위의 알림: 닉네임, 친구 추가, 친구 목록, 받은 요청과 전화.
 //!
 //! 실제 일은 `jojal_core::lobby`가 한다. 여기서는 단추를 로비에 잇고, 로비 상태를 화면 모양으로 바꾼다.
 
 use std::rc::Rc;
 
-use jojal_core::lobby::{IncomingCall, LobbyHandle, LobbyState};
+use jojal_core::lobby::{IncomingCall, LobbyHandle, LobbyState, Person};
 use jojal_core::PublicKey;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
@@ -54,6 +54,7 @@ fn action(online: bool, name: &str, call: &CallView) -> &'static str {
 /// 로비 상태와 통화 상황을 화면에 반영한다 (UI 스레드에서 부른다).
 pub fn render(w: &AppWindow, state: &LobbyState, call: &CallView, incoming: &[IncomingCall]) {
     w.set_my_handle(state.me.to_string().into());
+    w.set_my_tag(format!("#{}", state.me.tag).into());
     if !state.nickname_chosen {
         w.set_nickname_chosen(false);
     } else if !w.get_nickname_chosen() || w.get_my_nickname() != state.me.nickname.as_str() {
@@ -64,15 +65,22 @@ pub fn render(w: &AppWindow, state: &LobbyState, call: &CallView, incoming: &[In
         w.set_nickname_edit(state.me.nickname.as_str().into());
     }
 
-    // 새 색은 친구로 추가한 순서로 정한다. 그다음 켜져 있는 친구를 위로 올린다.
-    let tags: Vec<String> = state.friends.iter().map(|f| f.tag.to_string()).collect();
-    let mut friends: Vec<_> = state.friends.iter().zip(birds::assign(&tags)).collect();
-    friends.sort_by_key(|(f, _)| !f.online);
-    let friends: Vec<FriendItem> = friends
-        .into_iter()
+    // 새 색은 친구로 추가한 순서로 정하고, 아직 친구가 아닌 사람은 그다음에 정한다.
+    // 그래야 요청이 왔다고 친구의 색이 바뀌지 않는다.
+    let others = state.introductions.iter().chain(&state.requests);
+    let mut tags: Vec<String> = state.friends.iter().map(|f| f.tag.to_string()).collect();
+    tags.extend(others.map(|p| p.handle.tag.to_string()));
+    let birds = birds::assign(&tags);
+    let (friend_birds, other_birds) = birds.split_at(state.friends.len());
+
+    // 켜져 있는 친구를 위로. 이름 순서는 그대로 둔다.
+    let mut friends: Vec<FriendItem> = state
+        .friends
+        .iter()
+        .zip(friend_birds)
         .map(|(f, bird)| FriendItem {
             name: f.name.as_str().into(),
-            bird,
+            bird: *bird,
             // 이름에 이미 태그가 붙어 있으면 두 번 보여 주지 않는다.
             tag: if f.name.contains('#') {
                 SharedString::default()
@@ -82,6 +90,9 @@ pub fn render(w: &AppWindow, state: &LobbyState, call: &CallView, incoming: &[In
             action: action(f.online, &f.name, call).into(),
         })
         .collect();
+    friends.sort_by_key(|f| f.action == "offline");
+    let online = friends.iter().filter(|f| f.action != "offline").count();
+    w.set_online_count(online as i32);
     w.set_friends(model(friends));
 
     w.set_sent(model(
@@ -91,9 +102,9 @@ pub fn render(w: &AppWindow, state: &LobbyState, call: &CallView, incoming: &[In
             .map(|s| SentItem {
                 handle: s.handle.to_string().into(),
                 text: if s.delivered {
-                    "수락 기다리는 중"
+                    format!("{} 님에게 요청을 보냈어요", s.handle.nickname)
                 } else {
-                    "상대 앱이 켜지면 전달돼요"
+                    format!("{} 님이 앱을 켜면 요청이 가요", s.handle.nickname)
                 }
                 .into(),
             })
@@ -105,36 +116,53 @@ pub fn render(w: &AppWindow, state: &LobbyState, call: &CallView, incoming: &[In
         .map(|c| NoticeItem {
             kind: "call".into(),
             id: c.call.as_str().into(),
-            title: format!("{} 님의 전화", c.name).into(),
+            name: c.name.as_str().into(),
+            bird: state
+                .friends
+                .iter()
+                .position(|f| f.key == c.key)
+                .map_or(1, |i| friend_birds[i]),
             detail: match c.others {
-                0 => SharedString::default(),
-                n => format!("이미 {n}명과 통화 중이에요").into(),
+                0 => "전화 왔어요".into(),
+                n => format!("전화 왔어요. {n}명이 통화 중").into(),
             },
         })
         .collect();
-    notices.extend(state.introductions.iter().map(|p| {
-        NoticeItem {
-            kind: "introduction".into(),
-            id: p.key.to_string().into(),
-            title: format!("{} 님과는 아직 친구가 아니에요", p.handle).into(),
-            detail: format!(
-                "{} 님의 친구예요. 서로 친구가 되면 이 통화에서 들려요",
-                p.introduced_by.as_deref().unwrap_or("통화 상대")
-            )
-            .into(),
-        }
-    }));
-    notices.extend(state.requests.iter().map(|p| NoticeItem {
-        kind: "request".into(),
+    let person = |p: &Person, bird: &i32, kind: &str, detail: String| NoticeItem {
+        kind: kind.into(),
         id: p.key.to_string().into(),
-        title: format!("{} 님의 친구 요청", p.handle).into(),
-        detail: "아는 사람인지 확인하고 수락하세요".into(),
-    }));
+        name: p.handle.nickname.as_str().into(),
+        bird: *bird,
+        detail: detail.into(),
+    };
+    let (introduced_birds, request_birds) = other_birds.split_at(state.introductions.len());
+    notices.extend(
+        state
+            .introductions
+            .iter()
+            .zip(introduced_birds)
+            .map(|(p, b)| {
+                let by = p.introduced_by.as_deref().unwrap_or("통화 상대");
+                person(p, b, "introduction", format!("{by} 님의 친구"))
+            }),
+    );
+    // 아는 사람인지 확인할 수 있게 태그를 함께 보여 준다.
+    notices.extend(
+        state
+            .requests
+            .iter()
+            .zip(request_birds)
+            .map(|(p, b)| person(p, b, "request", format!("#{}", p.handle.tag))),
+    );
+    w.set_call_notices(incoming.len() as i32);
+    w.set_introduction_notices(state.introductions.len() as i32);
+    w.set_request_notices(state.requests.len() as i32);
     w.set_notices(model(notices));
 
     w.set_blocked(model(
         state.blocked.iter().map(SharedString::from).collect(),
     ));
+    w.set_server_connected(state.connected);
     w.set_server_status(server_status(state.connected).into());
 }
 
@@ -150,7 +178,7 @@ fn server_status(connected: bool) -> &'static str {
     }
 }
 
-/// 왼쪽 칸, 알림 줄, 설정의 단추를 잇는다. 통화를 시작하는 단추는 `main.rs`가 잇는다.
+/// 친구 목록, 알림, 설정의 단추를 잇는다. 통화를 시작하는 단추는 `main.rs`가 잇는다.
 pub fn wire(window: &AppWindow, lobby: &LobbyHandle, commands: &UnboundedSender<UiCommand>) {
     let weak = window.as_weak();
     let l = lobby.clone();
@@ -209,10 +237,12 @@ pub fn wire(window: &AppWindow, lobby: &LobbyHandle, commands: &UnboundedSender<
 }
 
 #[cfg(test)]
+mod list;
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use jojal_core::lobby::{FriendStatus, Person, SentStatus};
+    use jojal_core::lobby::{FriendStatus, SentStatus};
     use jojal_core::profile::{Friends, Profile};
     use jojal_core::protocol::Tag;
     use jojal_core::{Handle, Identity};
@@ -246,13 +276,22 @@ mod tests {
         assert_eq!(default_nickname(), user_name(|k| std::env::var(k).ok()));
     }
 
-    fn friend(name: &str, online: bool) -> FriendStatus {
+    pub fn friend(name: &str, online: bool) -> FriendStatus {
         let key = key();
         FriendStatus {
             name: name.into(),
             key,
             tag: Tag::of(&key),
             online,
+        }
+    }
+
+    pub fn person(name: &str, by: Option<&str>) -> Person {
+        let key = key();
+        Person {
+            key,
+            handle: Handle::of(&key, name).unwrap(),
+            introduced_by: by.map(Into::into),
         }
     }
 
@@ -318,14 +357,6 @@ mod tests {
         on_ui(|| {
             let w = window();
             let mut s = state(&key());
-            let person = |name: &str, by: Option<&str>| {
-                let key = key();
-                Person {
-                    key,
-                    handle: Handle::of(&key, name).unwrap(),
-                    introduced_by: by.map(Into::into),
-                }
-            };
             s.requests = vec![person("요청", None)];
             s.introductions = vec![person("소개", Some("나래")), person("소개2", None)];
             let call = |id: &str, others| IncomingCall {
@@ -347,13 +378,22 @@ mod tests {
                 kinds,
                 ["call", "call", "introduction", "introduction", "request"]
             );
-            assert_eq!((n[0].id.as_str(), n[0].detail.as_str()), ("c1", ""));
-            assert_eq!(n[0].title, "가온 님의 전화");
-            assert!(n[1].detail.contains("3명과 통화 중"));
+            assert_eq!((n[0].id.as_str(), n[0].name.as_str()), ("c1", "가온"));
+            assert_eq!(n[0].detail, "전화 왔어요");
+            assert!(n[1].detail.contains("3명이 통화 중"));
             assert_eq!(n[2].id, s.introductions[0].key.to_string().as_str());
-            assert!(n[2].detail.starts_with("나래 님의 친구예요"));
-            assert!(n[3].detail.starts_with("통화 상대 님의 친구예요"));
+            assert_eq!(n[2].detail, "나래 님의 친구");
+            assert_eq!(n[3].detail, "통화 상대 님의 친구");
             assert_eq!(n[4].id, s.requests[0].key.to_string().as_str());
+            assert_eq!(n[4].name, "요청");
+            let tag = format!("#{}", s.requests[0].handle.tag);
+            assert_eq!(n[4].detail, tag.as_str(), "아는 사람인지 태그로 확인");
+            let counts = (
+                w.get_call_notices(),
+                w.get_introduction_notices(),
+                w.get_request_notices(),
+            );
+            assert_eq!(counts, (2, 2, 1));
         });
     }
 
@@ -371,7 +411,10 @@ mod tests {
             s.connected = false;
             render(&w, &s, &CallView::default(), &[]);
             let texts: Vec<_> = w.get_sent().iter().map(|x| x.text.to_string()).collect();
-            assert_eq!(texts, ["수락 기다리는 중", "상대 앱이 켜지면 전달돼요"]);
+            assert_eq!(
+                texts,
+                ["가 님에게 요청을 보냈어요", "나 님이 앱을 켜면 요청이 가요"]
+            );
             assert_eq!(
                 w.get_sent().row_data(0).unwrap().handle,
                 s.sent[0].handle.to_string().as_str()
@@ -386,7 +429,11 @@ mod tests {
 
     #[test]
     fn no_server_settings_on_the_screen() {
-        let screen = include_str!("../ui/app.slint");
+        let screen = [
+            include_str!("../ui/app.slint"),
+            include_str!("../ui/friends.slint"),
+        ]
+        .concat();
         for gone in [
             "서버 주소",
             "같은 집에서",

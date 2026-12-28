@@ -117,11 +117,13 @@ fn buttons_can_be_pressed_with_the_mouse_and_named_by_a_reader() {
         let count = hung_up.clone();
         w.on_hang_up(move || count.set(count.get() + 1));
 
+        w.set_call_phase("starting".into());
+        w.window().set_size(slint::LogicalSize::new(974.0, 656.0));
         let stop = find(&w, "끊기");
         assert_eq!(
             stop.accessible_enabled(),
             Some(false),
-            "통화 전에는 못 누름"
+            "준비하는 동안에는 못 누름"
         );
         stop.mock_single_click(PointerEventButton::Left);
         stop.invoke_accessible_default_action();
@@ -202,7 +204,8 @@ fn fields_boxes_and_lists_work_with_the_keyboard() {
         w.on_add_friend(move |t| log.borrow_mut().push(t.to_string()));
 
         // 입력 칸: 치고 엔터
-        find(&w, "친구의 닉네임#태그").mock_single_click(PointerEventButton::Left);
+        w.set_show_add(true);
+        find(&w, "친구 태그").mock_single_click(PointerEventButton::Left);
         for c in "나래#7K3M9".chars() {
             press(c.to_string().into());
         }
@@ -210,7 +213,9 @@ fn fields_boxes_and_lists_work_with_the_keyboard() {
         assert_eq!(*sent.borrow(), ["나래#7K3M9"]);
 
         // 체크 칸: 눌러서 켜고 끔
-        let tone = find(&w, "마이크 대신 시험음 보내기");
+        w.set_show_add(false);
+        w.set_show_sound(true);
+        let tone = find(&w, "마이크 대신 시험 소리 쓰기");
         assert_eq!(tone.accessible_checked(), Some(false));
         tone.mock_single_click(PointerEventButton::Left);
         assert!(w.get_tone_mode());

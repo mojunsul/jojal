@@ -21,6 +21,7 @@
 mod birds;
 mod call;
 mod desktop;
+mod frame;
 mod friends;
 mod gpu_video;
 #[cfg(test)]
@@ -239,7 +240,7 @@ fn run(args: Args, home: &Home) -> Result<i32> {
     let identity = Arc::new(identity);
 
     let window = AppWindow::new().context("창을 만들지 못했어요")?;
-    birds::wire(&window);
+    prepare(&window);
     window.set_chat(ModelRc::new(VecModel::<ChatLine>::default()));
 
     if home.person > 1 {
@@ -427,12 +428,22 @@ thread_local! {
     static DEVICES: RefCell<AudioDevices> = RefCell::default();
 }
 
+/// 창을 만들면 바로 잇는 것들: 새 그림, 창 단추, 창 폭.
+fn prepare(window: &AppWindow) {
+    window
+        .global::<Chrome>()
+        .set_native_buttons(cfg!(target_os = "macos"));
+    birds::wire(window);
+    frame::wire(window);
+}
+
 /// 그리기 방식을 고른다. GPU가 안 되면 CPU 그리기로 바꾼다.
 fn select_renderer(wanted: Renderer) -> Result<Renderer> {
     let try_select = |r: Renderer| {
         slint::BackendSelector::new()
             .backend_name("winit".into())
             .renderer_name(r.slint_name().into())
+            .with_winit_window_attributes_hook(window_frame)
             .select()
     };
     match try_select(wanted) {
@@ -447,10 +458,42 @@ fn select_renderer(wanted: Renderer) -> Result<Renderer> {
     }
 }
 
+/// Mac: 운영체제의 창 막대를 투명하게 해서 친구 목록이 창 맨 위까지 올라오게 한다.
+#[cfg(target_os = "macos")]
+fn window_frame(
+    attributes: slint::winit_030::winit::window::WindowAttributes,
+) -> slint::winit_030::winit::window::WindowAttributes {
+    use slint::winit_030::winit::platform::macos::WindowAttributesExtMacOS;
+    attributes
+        .with_titlebar_transparent(true)
+        .with_title_hidden(true)
+        .with_fullsize_content_view(true)
+}
+
+/// Windows: 창 막대는 앱이 그리고, 그림자와 둥근 모서리는 운영체제의 것을 쓴다.
+#[cfg(target_os = "windows")]
+fn window_frame(
+    attributes: slint::winit_030::winit::window::WindowAttributes,
+) -> slint::winit_030::winit::window::WindowAttributes {
+    use slint::winit_030::winit::platform::windows::{
+        CornerPreference, WindowAttributesExtWindows,
+    };
+    attributes
+        .with_undecorated_shadow(true)
+        .with_corner_preference(CornerPreference::Round)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn window_frame(
+    attributes: slint::winit_030::winit::window::WindowAttributes,
+) -> slint::winit_030::winit::window::WindowAttributes {
+    attributes
+}
+
 /// 장치 목록을 보여 주고, 지난번에 고른 장치를 다시 고른다. 없어졌으면 기본 장치.
 fn show_devices(w: &AppWindow, devices: AudioDevices, saved: &AppSettings) {
-    let with_default = |names: &[String]| {
-        let mut v: Vec<SharedString> = vec!["기본 장치".into()];
+    let with_default = |first: &str, names: &[String]| {
+        let mut v: Vec<SharedString> = vec![first.into()];
         v.extend(names.iter().map(|n| SharedString::from(n.as_str())));
         ModelRc::new(VecModel::from(v))
     };
@@ -461,8 +504,8 @@ fn show_devices(w: &AppWindow, devices: AudioDevices, saved: &AppSettings) {
             .map(|i| i as i32 + 1)
             .unwrap_or(0)
     };
-    w.set_microphones(with_default(&devices.microphones));
-    w.set_speakers(with_default(&devices.speakers));
+    w.set_microphones(with_default("기본 마이크", &devices.microphones));
+    w.set_speakers(with_default("기본 스피커", &devices.speakers));
     w.set_mic_index(pick(&devices.microphones, &saved.microphone));
     w.set_speaker_index(pick(&devices.speakers, &saved.speaker));
     DEVICES.with(|d| *d.borrow_mut() = devices);
@@ -523,8 +566,7 @@ fn wire_desktop(window: &AppWindow, home: &Home) {
         window.set_person_label(format!("시험용 {}", home.person).into());
     }
     if home.in_use {
-        let msg =
-            "Jojal이 이미 켜져 있어요. 다른 사람으로 시험하려면 정보 > 시험용으로 하나 더 열기";
+        let msg = "Jojal이 이미 켜져 있어요. 다른 사람으로 시험하려면 설정 > 정보 > 혼자 시험하기";
         log::warn!("같은 폴더를 쓰는 앱이 이미 켜져 있음");
         window.set_status_text(msg.into());
     }
@@ -872,7 +914,7 @@ mod tests {
             };
             show_devices(&w, devices(), &saved);
             let names: Vec<_> = w.get_microphones().iter().collect();
-            assert_eq!(names, ["기본 장치", "마이크 가", "마이크 나"]);
+            assert_eq!(names, ["기본 마이크", "마이크 가", "마이크 나"]);
             assert_eq!(w.get_speakers().row_count(), 3);
             assert_eq!((w.get_mic_index(), w.get_speaker_index()), (2, 0));
             saved.microphone.clear();
