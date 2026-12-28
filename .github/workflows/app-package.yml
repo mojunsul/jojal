@@ -24,6 +24,8 @@ on:
       - "crates/app/build.rs"
       - "crates/app/assets/**"
       - "crates/app/src/desktop.rs"
+      - "crates/app/src/notify.rs"
+      - "crates/app/src/notify/**"
       - ".github/workflows/app-package.yml"
   workflow_dispatch:
 
