@@ -129,7 +129,7 @@ pub fn window() -> AppWindow {
     let w = AppWindow::new().unwrap();
     crate::birds::wire(&w);
     // 시험용 창은 처음 크기를 스스로 정하지 않는다.
-    w.window().set_size(slint::LogicalSize::new(292.0, 656.0));
+    w.window().set_size(slint::LogicalSize::new(974.0, 656.0));
     w.set_chat(ModelRc::new(VecModel::<ChatLine>::default()));
     w
 }

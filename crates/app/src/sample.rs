@@ -281,7 +281,7 @@ pub fn run(sample: Sample, dark: bool, snapshot: Option<&Path>, seconds: u64) ->
         Theme::get(&window).set_mode(ThemeMode::Dark);
     }
     window.show().context("창을 띄우지 못했어요")?;
-    // 진짜 앱처럼 작은 창으로 뜬 뒤에 통화가 시작되어 넓어지게 한다.
+    // 진짜 앱처럼 창이 먼저 뜬 뒤에 친구와 통화를 채운다.
     let weak = window.as_weak();
     slint::Timer::single_shot(Duration::from_millis(200), move || {
         if let Some(Err(e)) = weak.upgrade().map(|w| fill(&w, sample)) {

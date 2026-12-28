@@ -4,7 +4,7 @@
 // Rust 쪽(src/)과 jojal-core가 하고, 여기서는 속성(property)을 받아 그리고
 // 단추가 눌리면 콜백(callback)으로 알리기만 한다.
 //
-// 창은 하나다. 평소에는 친구 목록만 있고, 통화하면 오른쪽으로 넓어진다 (이슈 #175).
+// 창은 하나고, 통화를 시작하거나 끊어도 크기가 그대로다 (이슈 #192). 왼쪽은 친구 목록, 오른쪽은 통화다.
 
 import { ListView, AboutSlint, Palette } from "std-widgets.slint";
 import { Theme, ThemeMode } from "theme.slint";
@@ -14,6 +14,7 @@ import { Chrome, TitleBar, CaptionButtons } from "chrome.slint";
 import { ChatLine, PeerItem, FriendItem, SentItem, NoticeItem, ShareSource } from "data.slint";
 import { FriendPanel } from "friends.slint";
 import { WireView } from "wire.slint";
+import { Idle } from "idle.slint";
 import { ChatPanel } from "chat.slint";
 import { CallControls } from "controls.slint";
 import { CallToast } from "toast.slint";
@@ -43,19 +44,16 @@ export component AppWindow inherits Window {
     // Mac은 운영체제의 창 테두리를 쓰고(막대만 투명), 다른 곳은 앱이 그린다.
     no-frame: !Chrome.native-buttons;
     resize-border-width: 5px;
-    preferred-width: root.list-width;
+    preferred-width: 974px;
     preferred-height: 656px;
-    min-width: root.expanded ? 760px : root.list-width;
+    min-width: 760px;
     min-height: 420px;
     background: Theme.bar;
     default-font-size: Theme.body;
 
     out property <length> list-width: 292px;
-    // 오른쪽 칸이 열려 있는지: 통화 중이거나 영상 시험 중
-    out property <bool> expanded: root.call-phase != "idle" || root.video-on;
-    // 창 폭을 맞춘다 (src/frame.rs)
-    callback fit-window(bool);
-    changed expanded => { root.fit-window(root.expanded); }
+    // 오른쪽 칸을 쓰는 중인지: 통화 중이거나 영상 시험 중
+    out property <bool> busy: root.call-phase != "idle" || root.video-on;
     // 설정에서 테마를 골랐다 (src/theme.rs)
     callback theme-picked(ThemeMode);
     // 정해 둔 밝기가 바뀌었다. 운영체제가 그리는 창 단추도 맞춘다.
@@ -240,7 +238,7 @@ export component AppWindow inherits Window {
         // ── 왼쪽: 친구 목록 ──
         if root.list-shown: VerticalLayout {
             min-width: root.list-width;
-            max-width: root.expanded ? root.list-width : 100000px;
+            max-width: root.list-width;
             TitleBar {
                 HorizontalLayout {
                     padding-left: Chrome.lead + 14px;
@@ -254,7 +252,6 @@ export component AppWindow inherits Window {
                         horizontal-stretch: 1;
                         overflow: elide;
                     }
-                    if !Chrome.native-buttons && !root.expanded: CaptionButtons { maximized: root.maximized; }
                 }
             }
             FriendPanel {
@@ -275,7 +272,7 @@ export component AppWindow inherits Window {
                 adding: root.show-add;
                 microphone: root.tone-mode ? "시험 소리" : root.microphones[root.mic-index];
                 note: !root.server-connected ? root.server-status
-                    : root.note-shown && !root.expanded ? root.status-text : "";
+                    : root.note-shown && !root.busy ? root.status-text : "";
                 copy-my-tag => { root.copy-text(root.my-handle); }
                 copy-tag(t) => { root.copy-text(t); }
                 open-add => { root.show-add = true; }
@@ -291,13 +288,13 @@ export component AppWindow inherits Window {
                 block-request(id) => { root.block-request(id); }
             }
         }
-        if root.expanded && root.list-shown: Rectangle {
+        if root.list-shown: Rectangle {
             width: 1px;
             background: Theme.hair;
         }
 
         // ── 오른쪽: 통화 ──
-        if root.expanded: VerticalLayout {
+        VerticalLayout {
             horizontal-stretch: 1;
             TitleBar {
                 background: Theme.bar;
@@ -315,7 +312,7 @@ export component AppWindow inherits Window {
                         }
                     }
                     Text {
-                        text: root.call-title;
+                        text: root.busy ? root.call-title : "";
                         color: Theme.ink;
                         font-weight: 600;
                         vertical-alignment: center;
@@ -332,7 +329,7 @@ export component AppWindow inherits Window {
                         padding-right: 8px;
                         spacing: 2px;
                         horizontal-stretch: 0;
-                        IconBtn {
+                        if root.busy: IconBtn {
                             icon: @image-url("icons/chat.svg");
                             label: root.chat-unread ? "채팅, 새 말 있음" : "채팅";
                             on: root.chat-open;
@@ -359,7 +356,15 @@ export component AppWindow inherits Window {
                 vertical-stretch: 1;
                 background: Theme.win;
                 clip: true;
-                if !body.watching: WireView {
+                if !root.busy: Idle {
+                    friends: root.friends;
+                    online: root.online-count;
+                    can-call: root.server-connected;
+                    note: !root.nickname-chosen || !root.server-connected ? "" :
+                        root.friends.length == 0 ? "친구를 추가하면 여기에 앉아요" : "켜져 있는 친구가 없어요";
+                    call(n) => { root.call-friend(n); }
+                }
+                if root.busy && !body.watching: WireView {
                     y: 0px;
                     width: parent.width;
                     height: root.chat-open ? 236px : parent.height;
@@ -394,7 +399,7 @@ export component AppWindow inherits Window {
                         text: root.video-stats;
                     }
                 }
-                if root.chat-open: ChatPanel {
+                if root.busy && root.chat-open: ChatPanel {
                     x: parent.width - self.width;
                     y: body.watching ? 0px : 236px;
                     width: body.watching ? body.side : parent.width;
@@ -411,7 +416,7 @@ export component AppWindow inherits Window {
                     text: root.share-stats;
                 }
             }
-            CallControls {
+            if root.busy: CallControls {
                 note: root.note-shown ? root.status-text : "";
                 secure: root.all-secure;
                 muted: root.muted;
