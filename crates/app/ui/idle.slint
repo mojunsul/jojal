@@ -1,0 +1,99 @@
+// 통화하지 않을 때의 오른쪽 칸: 켜져 있는 친구가 전깃줄에 앉아 있고, 가리키면 전화를 걸 수 있다 (이슈 #192).
+
+import { Theme } from "theme.slint";
+import { Birds } from "birds.slint";
+import { Btn, BtnKind } from "widgets.slint";
+import { Wire } from "wire.slint";
+import { FriendItem } from "data.slint";
+
+component Bird inherits Rectangle {
+    in property <int> bird;
+    in property <string> name;
+    in property <length> size;
+    // 발이 닿을 높이
+    in property <length> wire-y;
+    in property <length> name-y;
+    in property <bool> can-call;
+    callback call();
+
+    over := TouchArea {
+        Image {
+            source: Birds.perch(root.bird, Theme.dark);
+            width: root.size;
+            height: root.size * 1.02;
+            x: (parent.width - self.width) / 2 - root.size * 0.02;
+            y: root.wire-y - self.height + 1px;
+        }
+        Text {
+            x: 4px;
+            y: root.name-y;
+            width: parent.width - 8px;
+            horizontal-alignment: center;
+            text: root.name;
+            color: Theme.ink;
+            font-weight: 600;
+            overflow: elide;
+            // 이름은 자리(list-item)가 읽어 준다
+            accessible-role: none;
+        }
+        // 키보드로는 왼쪽 목록에서 건다. 여기까지 멈추면 같은 단추를 두 번씩 지나게 된다.
+        if over.has-hover: Btn {
+            x: (parent.width - self.width) / 2;
+            y: root.name-y + 24px;
+            width: self.preferred-width;
+            text: "통화";
+            label: root.name + " 통화";
+            kind: BtnKind.go;
+            enabled: root.can-call;
+            clicked => { root.call(); }
+        }
+    }
+}
+
+export component Idle inherits Wire {
+    // 켜져 있는 친구가 앞에 온다.
+    in property <[FriendItem]> friends;
+    in property <int> online;
+    in property <bool> can-call;
+    // 앉은 새가 없을 때 할 말
+    in property <string> note;
+    callback call(string);
+
+    // 많으면 새가 너무 작아지므로 여덟까지만 앉는다. 나머지는 왼쪽 목록에 있다.
+    count: clamp(root.online, 1, 8);
+    ink: Theme.dark ? #7A7A7D : #8E8E92;
+    background: Theme.win;
+    accessible-role: list;
+    accessible-label: "켜져 있는 친구";
+
+    for i in min(root.online, root.count): Bird {
+        property <FriendItem> friend: root.friends[i];
+        x: i * root.seat;
+        width: root.seat;
+        height: root.height;
+        accessible-role: list-item;
+        accessible-label: self.friend.name;
+        bird: self.friend.bird;
+        name: self.friend.name;
+        size: root.size;
+        wire-y: root.wire-at(i);
+        name-y: root.drop + 186px;
+        can-call: root.can-call && self.friend.action == "call";
+        call => { root.call(self.friend.name); }
+    }
+    // 아무도 없으면 내 새가 기다린다.
+    if root.online == 0: Image {
+        source: Birds.perch(0, Theme.dark);
+        width: root.size;
+        height: root.size * 1.02;
+        x: (parent.width - self.width) / 2 - root.size * 0.02;
+        y: root.wire-at(0) - self.height + 1px;
+    }
+    if root.online == 0 && root.note != "": Text {
+        y: root.drop + 192px;
+        width: parent.width;
+        horizontal-alignment: center;
+        text: root.note;
+        color: Theme.sub;
+    }
+}

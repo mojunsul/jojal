@@ -5,8 +5,8 @@ import { Theme } from "theme.slint";
 export global Birds {
     // 새 머리 (번호, 꺼져 있는지, 어두운 화면인지). 0번은 나.
     pure callback head(int, bool, bool) -> image;
-    // 줄에 앉은 새 (번호)
-    pure callback perch(int) -> image;
+    // 줄에 앉은 새 (번호, 숯색 바탕인지)
+    pure callback perch(int, bool) -> image;
 }
 
 export component Head inherits Image {

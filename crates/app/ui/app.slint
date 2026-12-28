@@ -14,6 +14,7 @@ import { Chrome, TitleBar, CaptionButtons } from "chrome.slint";
 import { ChatLine, PeerItem, FriendItem, SentItem, NoticeItem, ShareSource } from "data.slint";
 import { FriendPanel } from "friends.slint";
 import { WireView } from "wire.slint";
+import { Idle } from "idle.slint";
 import { ChatPanel } from "chat.slint";
 import { CallControls } from "controls.slint";
 import { CallToast } from "toast.slint";
@@ -355,6 +356,14 @@ export component AppWindow inherits Window {
                 vertical-stretch: 1;
                 background: Theme.win;
                 clip: true;
+                if !root.busy: Idle {
+                    friends: root.friends;
+                    online: root.online-count;
+                    can-call: root.server-connected;
+                    note: !root.nickname-chosen || !root.server-connected ? "" :
+                        root.friends.length == 0 ? "친구를 추가하면 여기에 앉아요" : "켜져 있는 친구가 없어요";
+                    call(n) => { root.call-friend(n); }
+                }
                 if root.busy && !body.watching: WireView {
                     y: 0px;
                     width: parent.width;
