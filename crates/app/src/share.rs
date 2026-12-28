@@ -54,7 +54,7 @@ pub fn wire(
     let fps: Vec<SharedString> = fps_labels().into_iter().map(Into::into).collect();
     window.set_share_fps_options(ModelRc::new(VecModel::from(fps)));
     window.set_share_fps_index(default_fps_index());
-    if !has_system_picker() {
+    if !has_system_picker() && !crate::probe_skip("windows") {
         refresh(window.as_weak(), rt);
     }
     let weak = window.as_weak();

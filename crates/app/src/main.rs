@@ -172,6 +172,10 @@ fn main() {
     }
 }
 
+pub(crate) fn probe_skip(what: &str) -> bool {
+    std::env::var("JOJAL_PROBE_SKIP").is_ok_and(|v| v.split(',').any(|x| x == what))
+}
+
 fn open_home(args: &Args) -> Result<Home> {
     let base = match &args.home {
         Some(dir) => dir.clone(),
@@ -239,7 +243,7 @@ fn run(args: Args, home: &Home) -> Result<i32> {
     window.set_renderer_name(renderer_label.into());
 
     // 오디오 장치 목록은 백그라운드에서 읽는다 (장치를 여는 데 시간이 걸릴 수 있음).
-    if !args.bench {
+    if !args.bench && !probe_skip("audio") {
         let weak = window.as_weak();
         let saved = saved.clone();
         rt.spawn_blocking(move || {

@@ -5,16 +5,16 @@ mode = sys.argv[2]
 work = Path(tempfile.mkdtemp()); zipfile.ZipFile(sys.argv[1]).extractall(work)
 exe = work / "Jojal/Jojal.exe"
 extra = {"software": ["--renderer", "software"], "bench": ["--bench", "--seconds", "5"], "benchloop": ["--bench", "--seconds", "5", "--source", "loopback"]}.get(mode, [])
-k = 1 if mode == "one" else 3
+k = 1 if mode.startswith("one") else 3
 codes, when, tails, n, rnd = collections.Counter(), [], collections.Counter(), 0, 0
-end = time.time() + 170
+end = time.time() + float(os.environ.get('SECS', '170'))
 while time.time() < end:
     rnd += 1; apps = []
     for i in range(k):
         home = work / f"h{rnd}-{i}"
         apps.append([home, time.time(), subprocess.Popen([exe, "--home", home, *extra], creationflags=subprocess.DETACHED_PROCESS, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), None])
         if mode == "spread": time.sleep(1.5)
-    stop = time.time() + (6 if mode == "one" else 9)
+    stop = time.time() + (2.5 if mode.startswith("one") else 9)
     while time.time() < stop and any(a[3] is None for a in apps):
         for a in apps:
             if a[3] is None and a[2].poll() is not None: a[3] = time.time() - a[1]

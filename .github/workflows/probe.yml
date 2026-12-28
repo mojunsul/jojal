@@ -1,0 +1,54 @@
+name: probe windows start
+on:
+  push:
+    branches: [probe/win-start]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Windows ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      PYTHONUTF8: "1"
+      CARGO_PROFILE_RELEASE_STRIP: "none"
+      CARGO_PROFILE_RELEASE_DEBUG: "line-tables-only"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked -p jojal-app
+      - run: |
+          mkdir -p z/Jojal; cp target/release/jojal-app.exe z/Jojal/Jojal.exe
+          cp target/release/jojal_app.pdb z/Jojal/
+          (cd z && 7z a -tzip ../app.zip Jojal >/dev/null)
+          printf '127.0.0.1 jojal.mojunsul.com\n::1 jojal.mojunsul.com\n' >> /c/Windows/System32/drivers/etc/hosts
+          ipconfig //flushdns
+          python3 packaging/server-is-blocked.py jojal.mojunsul.com
+      - run: |
+          export SECS=50
+          for skip in none audio windows audio,windows none; do JOJAL_PROBE_SKIP=$skip python3 .github/start.py app.zip one | sed "s/^SUMMARY/SUMMARY skip=$skip/"; done
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force D:\dumps | Out-Null
+          $k='HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item -Path $k -Force | Out-Null
+          New-ItemProperty -Path $k -Name DumpFolder -Value 'D:\dumps' -PropertyType ExpandString -Force | Out-Null
+          New-ItemProperty -Path $k -Name DumpType -Value 1 -PropertyType DWord -Force | Out-Null
+          New-ItemProperty -Path $k -Name DumpCount -Value 10 -PropertyType DWord -Force | Out-Null
+          Remove-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting' -Name Disabled -ErrorAction SilentlyContinue
+      - run: SECS=20 python3 .github/start.py app.zip one; sleep 15; ls -la /d/dumps
+      - run: |
+          cdb="/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe"
+          for d in $(ls /d/dumps/*.dmp | head -6); do
+            echo "=== $d"
+            "$cdb" -z "$(cygpath -w $d)" -y "$(cygpath -w $PWD/z/Jojal)" -lines -c ".exr -1; .ecxr; kn 40; .echo THREADS; ~*k 14; q" 2>&1 | cut -c1-190 | grep -v "^ModLoad\|^\*\*\*" | head -260
+          done
