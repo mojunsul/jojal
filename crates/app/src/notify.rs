@@ -13,11 +13,8 @@ mod os;
 #[path = "notify/windows.rs"]
 mod os;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use slint::winit_030::winit::event::WindowEvent;
-use slint::winit_030::{EventResult, WinitWindowAccessor};
-use slint::ComponentHandle;
+use slint::winit_030::WinitWindowAccessor;
+use slint::{ComponentHandle, Weak};
 
 use crate::AppWindow;
 
@@ -25,25 +22,12 @@ use crate::AppWindow;
 #[cfg(any(windows, test))]
 const APP_ID: &str = "io.github.mojunsul.jojal";
 
-/// 앱 창에 포커스가 있는지
-static FOCUSED: AtomicBool = AtomicBool::new(false);
-
-/// 앱을 켤 때 한 번 부른다. 알림을 띄울 준비를 하고(Mac은 허용할지 묻고), 창이 앞에 있는지 지켜본다.
+/// 앱을 켤 때 한 번 부른다. 알림을 띄울 준비를 한다 (Mac은 처음 한 번 허용할지 묻는다).
 pub fn prepare(window: &AppWindow) {
-    window.window().on_winit_window_event(|_, event| {
-        watch_focus(event);
-        EventResult::Propagate
-    });
     let weak = window.as_weak();
     os::prepare(move || {
         let _ = weak.upgrade_in_event_loop(|w| bring_to_front(&w));
     });
-}
-
-fn watch_focus(event: &WindowEvent) {
-    if let WindowEvent::Focused(focused) = event {
-        FOCUSED.store(*focused, Ordering::Relaxed);
-    }
 }
 
 /// 알림을 눌렀을 때: 최소화돼 있으면 펴고 앞으로 가져온다.
@@ -62,21 +46,33 @@ enum Style {
     SoundOnly,
 }
 
-fn style() -> Style {
-    if FOCUSED.load(Ordering::Relaxed) {
+fn style(focused: bool) -> Style {
+    if focused {
         Style::SoundOnly
     } else {
         Style::Banner
     }
 }
 
+/// 창에 포커스가 있는지. 포커스가 바뀌는 이벤트를 모아 두지 않고 그때그때 묻는다:
+/// Windows에서는 창이 처음 뜰 때의 이벤트가 앱까지 오지 않는다.
+fn is_focused(window: &AppWindow) -> bool {
+    window
+        .window()
+        .with_winit_window(|w| w.has_focus())
+        .unwrap_or(false)
+}
+
 /// 알림을 띄운다. 오래 걸릴 수 있어 따로 도는 스레드에서 한다. 바로 돌아온다.
-pub fn show(title: impl Into<String>, body: impl Into<String>) {
-    let (title, body, style) = (title.into(), body.into(), style());
-    std::thread::spawn(move || {
-        if let Err(e) = deliver(&title, &body, style) {
-            log::warn!("알림을 띄우지 못함: {e}");
-        }
+pub fn show(window: &Weak<AppWindow>, title: impl Into<String>, body: impl Into<String>) {
+    let (title, body) = (title.into(), body.into());
+    let _ = window.upgrade_in_event_loop(move |w| {
+        let style = style(is_focused(&w));
+        std::thread::spawn(move || {
+            if let Err(e) = deliver(&title, &body, style) {
+                log::warn!("알림을 띄우지 못함: {e}");
+            }
+        });
     });
 }
 
@@ -92,6 +88,7 @@ pub mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::testing::{on_ui, pump, window};
 
     static SHOWN: Mutex<Vec<(String, String, Style)>> = Mutex::new(Vec::new());
 
@@ -103,37 +100,32 @@ pub mod tests {
         Ok(())
     }
 
-    fn style_of(title: &str, body: &str) -> Option<Style> {
+    /// 이 알림을 띄웠는지. 화면 스레드에서 부른다. 다른 스레드에서 띄우므로 잠깐 기다려 본다.
+    pub fn was_shown(title: &str, body: &str) -> bool {
         for _ in 0..2000 {
+            pump();
             let shown = SHOWN.lock().unwrap();
-            if let Some(found) = shown.iter().find(|(t, b, _)| t == title && b == body) {
-                return Some(found.2);
+            if shown.iter().any(|(t, b, _)| t == title && b == body) {
+                return true;
             }
             drop(shown);
             std::thread::sleep(Duration::from_millis(5));
         }
-        None
-    }
-
-    /// 이 알림을 띄웠는지. 다른 스레드에서 띄우므로 잠깐 기다려 본다.
-    pub fn was_shown(title: &str, body: &str) -> bool {
-        style_of(title, body).is_some()
+        false
     }
 
     #[test]
-    fn only_a_sound_while_looking_at_the_app() {
-        show("켠 직후", String::from("내용"));
-        assert_eq!(style_of("켠 직후", "내용"), Some(Style::Banner));
-
-        watch_focus(&WindowEvent::Focused(true));
-        // 포커스와 상관없는 일은 바꾸지 않는다
-        watch_focus(&WindowEvent::RedrawRequested);
-        show("보는 중", "");
-        watch_focus(&WindowEvent::Focused(false));
-        show("뒤에 있음", "");
-
-        assert_eq!(style_of("보는 중", ""), Some(Style::SoundOnly));
-        assert_eq!(style_of("뒤에 있음", ""), Some(Style::Banner));
+    fn shown_as_a_banner_unless_the_window_has_focus() {
+        on_ui(|| {
+            // 시험 창은 화면에 없으므로 포커스도 없다
+            show(&window().as_weak(), "제목", String::from("내용"));
+            assert!(was_shown("제목", "내용"));
+            let shown = SHOWN.lock().unwrap();
+            let (_, _, how) = shown.iter().find(|(t, ..)| t == "제목").unwrap();
+            assert_eq!(*how, Style::Banner);
+        });
+        assert_eq!(style(true), Style::SoundOnly);
+        assert_eq!(style(false), Style::Banner);
     }
 
     #[test]
