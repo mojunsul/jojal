@@ -335,6 +335,8 @@ export component AppWindow inherits Window {
     in-out property <bool> share-audio: true;
     callback start-share();
     callback cancel-share-picker();
+    // 공유할 대상을 고름 (번호). 소리 기본값도 대상에 맞춘다.
+    callback pick-share-source(int);
     // 친구 칸의 단추 (이름으로)
     callback kick-peer(string);
     callback block-peer(string);
@@ -944,9 +946,9 @@ export component AppWindow inherits Window {
                         background: i == root.share-source-index ? #2f4170 : (pick-area.has-hover ? Palette.panel-2 : transparent);
                         border-radius: 8px;
                         pick-area := TouchArea {
-                            clicked => { root.share-source-index = i; }
+                            clicked => { root.pick-share-source(i); }
                             double-clicked => {
-                                root.share-source-index = i;
+                                root.pick-share-source(i);
                                 root.start-share();
                             }
                         }

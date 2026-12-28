@@ -1915,6 +1915,8 @@ impl Engine {
     fn on_capture_event(&mut self, ev: CaptureEvent) {
         match ev {
             CaptureEvent::Started { width, height } => {
+                // 소리는 첫 화면과 함께 시작한다 (맥 고르기 화면에서 고르는 동안에는 보내지 않음)
+                self.share.start_audio();
                 self.share_size = Some((width, height));
                 // 비트레이트 상한이 화면 크기를 따르고, TURN 쪽은 크기도 줄이므로 모두 다시 맞춘다.
                 self.apply_video_params_all();
