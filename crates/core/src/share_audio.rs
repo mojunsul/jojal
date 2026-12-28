@@ -40,7 +40,9 @@ impl ShareAudioFeed {
     /// 공유 대상에 맞는 소리. 시험 영상이면 실제 소리 장치 없이도 소리 길을 시험할 수 있게 시험음을 쓴다.
     pub(crate) fn for_target(target: &CaptureTarget) -> Self {
         match target {
-            CaptureTarget::TestPattern { .. } => ShareAudioFeed::TestTone,
+            CaptureTarget::TestPattern { .. } | CaptureTarget::MovingWindow { .. } => {
+                ShareAudioFeed::TestTone
+            }
             _ => ShareAudioFeed::System,
         }
     }

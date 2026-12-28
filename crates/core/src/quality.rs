@@ -9,7 +9,7 @@
 //! - 통계: [`CallStats`]로 실제 해상도, fps, 비트레이트, 쓰는 인코더, 화질을 낮춘 까닭을 본다.
 
 use libwebrtc::peer_connection_factory::PeerConnectionFactory;
-use libwebrtc::rtp_parameters::{DegradationPreference, RtpCodecCapability};
+use libwebrtc::rtp_parameters::{DegradationPreference, RtpCodecCapability, RtpCodecParameters};
 use libwebrtc::rtp_sender::VideoEncoderBackend;
 use libwebrtc::stats::{QualityLimitationReason, RtcStats};
 use libwebrtc::video_codec::VideoCodec;
@@ -438,6 +438,42 @@ pub(crate) fn sdp_video_codecs(sdp: &str) -> Vec<String> {
     out
 }
 
+/// 화면을 VP9로 보낼 때 보는 사람 한 명에게 잡는 CPU 스레드 수. 친구마다 따로 압축한다.
+pub(crate) const VP9_THREADS_PER_VIEWER: usize = 3;
+
+/// 내 화면을 보낼 코덱의 페이로드 번호. `None`이면 협상한 첫 코덱으로 보낸다.
+///
+/// 하드웨어 H.264 인코더가 없으면 협상한 첫 코덱(H.264)은 OpenH264가 압축한다. 화면용 OpenH264는
+/// 화질을 일정 아래로 낮추지 않고, 비트레이트에 안 들어가는 장을 건너뛴다. 창을 끌면 60fps가 10fps
+/// 아래로 떨어진다. VP9는 같은 비트레이트에서 60fps를 지키므로 그때는 VP9로 보낸다 (#199).
+///
+/// - `negotiated`: 이 연결에서 협상한 코덱. 상대가 VP9를 못 받으면 들어 있지 않다.
+/// - `viewers`: 내 화면을 보는 사람 수, `threads`: 이 컴퓨터의 CPU 스레드 수. VP9는 크게 움직일 때
+///   CPU를 두 배쯤 더 쓰고 친구마다 따로 압축하므로, 모자라면 H.264로 보낸다.
+pub(crate) fn sending_codec(
+    mine: ShareCodec,
+    info: &EncoderInfo,
+    negotiated: &[RtpCodecParameters],
+    viewers: usize,
+    threads: usize,
+) -> Option<u8> {
+    let has = |list: &[String], name: &str| list.iter().any(|c| c == name);
+    if mine != ShareCodec::Auto || has(&info.hardware, "H264") || !has(&info.software, "VP9") {
+        return None;
+    }
+    if threads < viewers.max(1) * VP9_THREADS_PER_VIEWER {
+        return None;
+    }
+    negotiated
+        .iter()
+        .find(|c| {
+            // 프로파일 0이 8비트 4:2:0이다. 적혀 있지 않으면 0이다.
+            let profile = c.parameters.iter().find(|(k, _)| k == "profile-id");
+            c.mime_type.eq_ignore_ascii_case("video/VP9") && profile.is_none_or(|(_, v)| v == "0")
+        })
+        .map(|c| c.payload_type)
+}
+
 /// 받을 수 있는 영상 코덱 목록.
 pub(crate) fn receiver_video_codecs(factory: &PeerConnectionFactory) -> Vec<RtpCodecCapability> {
     factory
@@ -465,6 +501,10 @@ pub struct VideoSendStats {
     pub limited_by: String,
     /// 코덱 (예: "video/H264")
     pub codec: String,
+    /// 지난번에 읽은 뒤로 한 장을 압축하는 데 걸린 평균 시간 (밀리초). 압축한 장이 없으면 `None`.
+    pub encode_ms: Option<f64>,
+    /// 지난번에 읽은 뒤로 압축한 장의 평균 양자화 값 (H.264는 0~51, 클수록 흐리다)
+    pub qp: Option<f64>,
 }
 
 /// 받는 화면 공유 영상.
@@ -549,6 +589,9 @@ impl CallStats {
             s.encoder,
             if s.hardware { "(하드웨어)" } else { "" }
         );
+        if let (Some(ms), Some(qp)) = (s.encode_ms, s.qp) {
+            line.push_str(&format!(", 압축 {ms:.1}ms QP {qp:.0}"));
+        }
         if !s.limited_by.is_empty() {
             line.push_str(&format!(", {} 때문에 낮춤", s.limited_by));
         }
@@ -605,6 +648,8 @@ fn short_codec(mime: &str) -> &str {
 pub(crate) struct StatsHistory {
     /// 보내는 영상 스트림(통계 id)별 지난 값
     sent: std::collections::HashMap<String, RateSample>,
+    /// 보내는 영상 스트림별로 지금까지 압축한 장 수, 걸린 시간 합(초), 양자화 값 합
+    encoded: std::collections::HashMap<String, (u32, f64, u64)>,
     recv: Option<(i64, u64)>,
 }
 
@@ -629,6 +674,19 @@ fn sample_rate(prev: &mut Option<RateSample>, ts_us: i64, bytes: u64) -> Option<
     };
     *prev = Some(RateSample { ts_us, bytes, bps });
     bps
+}
+
+/// 지난 값과 견줘 한 장에 걸린 압축 시간(밀리초)과 평균 양자화 값. 새로 압축한 장이 없으면 `None`.
+fn per_frame(before: (u32, f64, u64), now: (u32, f64, u64)) -> (Option<f64>, Option<f64>) {
+    let frames = now.0.saturating_sub(before.0);
+    if frames == 0 || now.1 < before.1 || now.2 < before.2 {
+        return (None, None);
+    }
+    let frames = frames as f64;
+    (
+        Some((now.1 - before.1) * 1000.0 / frames),
+        Some((now.2 - before.2) as f64 / frames),
+    )
 }
 
 fn rate(prev: &mut Option<(i64, u64)>, ts_us: i64, bytes: u64) -> f64 {
@@ -674,7 +732,16 @@ pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallS
         if let Some(p) = prev {
             history.sent.insert(o.rtc.id.clone(), p);
         }
+        let now = (
+            o.outbound.frames_encoded,
+            o.outbound.total_encode_time,
+            o.outbound.qp_sum,
+        );
+        let before = history.encoded.insert(o.rtc.id.clone(), now);
+        let (encode_ms, qp) = per_frame(before.unwrap_or_default(), now);
         out.video_send = Some(VideoSendStats {
+            encode_ms,
+            qp,
             width: o.outbound.frame_width,
             height: o.outbound.frame_height,
             fps: o.outbound.frames_per_second,
@@ -815,6 +882,114 @@ mod tests {
             software: software.iter().map(|s| s.to_string()).collect(),
             backends: vec![],
         }
+    }
+
+    /// 협상한 코덱 목록: 이름, 페이로드 번호, VP9 프로파일.
+    fn negotiated(list: &[(&str, u8, &str)]) -> Vec<RtpCodecParameters> {
+        list.iter()
+            .map(|(name, pt, profile)| {
+                let mut c = RtpCodecParameters::default();
+                c.payload_type = *pt;
+                c.mime_type = format!("video/{name}");
+                if !profile.is_empty() {
+                    c.parameters.push(("profile-id".into(), (*profile).into()));
+                }
+                c
+            })
+            .collect()
+    }
+
+    #[test]
+    fn software_h264_is_replaced_by_vp9() {
+        let soft = info(&["VP8", "VP9", "H264"]);
+        let mac = EncoderInfo {
+            hardware: vec!["H264".into()],
+            ..soft.clone()
+        };
+        let all = negotiated(&[("H264", 102, ""), ("VP8", 96, ""), ("VP9", 98, "0")]);
+        let pick = |mine, info: &EncoderInfo, codecs: &[RtpCodecParameters]| {
+            sending_codec(mine, info, codecs, 1, 12)
+        };
+        assert_eq!(pick(ShareCodec::Auto, &soft, &all), Some(98));
+        // 하드웨어 H.264가 있으면 그대로
+        assert_eq!(pick(ShareCodec::Auto, &mac, &all), None);
+        // 직접 고른 코덱은 바꾸지 않는다
+        for mine in [ShareCodec::H264, ShareCodec::Vp8, ShareCodec::Av1] {
+            assert_eq!(pick(mine, &soft, &all), None, "{mine:?}");
+        }
+        // 이 컴퓨터가 VP9를 만들지 못하거나 상대가 받지 못하면 그대로
+        assert_eq!(pick(ShareCodec::Auto, &info(&["VP8", "H264"]), &all), None);
+        let no_vp9 = negotiated(&[("H264", 102, ""), ("VP8", 96, "")]);
+        assert_eq!(pick(ShareCodec::Auto, &soft, &no_vp9), None);
+        assert_eq!(pick(ShareCodec::Auto, &soft, &[]), None);
+    }
+
+    #[test]
+    fn only_the_8_bit_vp9_profile_is_used() {
+        let soft = info(&["VP8", "VP9", "H264"]);
+        let pick =
+            |codecs: &[RtpCodecParameters]| sending_codec(ShareCodec::Auto, &soft, codecs, 1, 12);
+        let ten_bit_first = negotiated(&[("H264", 102, ""), ("VP9", 100, "2"), ("VP9", 98, "0")]);
+        assert_eq!(pick(&ten_bit_first), Some(98));
+        assert_eq!(pick(&negotiated(&[("VP9", 100, "2")])), None);
+        // 프로파일이 적혀 있지 않으면 0이다
+        assert_eq!(pick(&negotiated(&[("VP9", 98, "")])), Some(98));
+    }
+
+    #[test]
+    fn vp9_needs_enough_cpu_for_every_viewer() {
+        let soft = info(&["VP8", "VP9", "H264"]);
+        let codecs = negotiated(&[("H264", 102, ""), ("VP9", 98, "0")]);
+        let vp9 = |viewers, threads| {
+            sending_codec(ShareCodec::Auto, &soft, &codecs, viewers, threads).is_some()
+        };
+        for (threads, most) in [(4, 1), (8, 2), (12, 4), (16, 5), (24, 8)] {
+            for viewers in 1..=8 {
+                assert_eq!(
+                    vp9(viewers, threads),
+                    viewers <= most,
+                    "{threads}스레드, {viewers}명"
+                );
+            }
+        }
+        // 아직 아무도 없을 때는 한 명으로 본다
+        assert!(vp9(0, 4) && !vp9(0, 2));
+    }
+
+    #[test]
+    fn encode_time_and_qp_are_averages_since_the_last_reading() {
+        for (before, now, ms, qp) in [
+            ((0, 0.0, 0), (10, 0.05, 300), 5.0, 30.0),
+            ((10, 0.05, 300), (14, 0.15, 460), 25.0, 40.0),
+        ] {
+            let (got_ms, got_qp) = per_frame(before, now);
+            assert!((got_ms.unwrap() - ms).abs() < 1e-9, "{got_ms:?}");
+            assert_eq!(got_qp, Some(qp));
+        }
+        // 새로 압축한 장이 없거나 숫자가 처음부터 다시 시작하면 모른다
+        for before in [(14, 0.15, 460), (20, 0.0, 0), (3, 0.2, 0), (3, 0.0, 900)] {
+            assert_eq!(per_frame(before, (14, 0.15, 460)), (None, None));
+        }
+    }
+
+    #[test]
+    fn send_line_tells_encode_time_and_qp_when_known() {
+        let line = |encode_ms, qp| {
+            CallStats {
+                video_send: Some(VideoSendStats {
+                    width: 1920,
+                    height: 1080,
+                    encode_ms,
+                    qp,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .send_line()
+            .unwrap()
+        };
+        assert!(line(Some(13.75), Some(98.4)).contains(", 압축 13.8ms QP 98"));
+        assert!(!line(None, None).contains("압축"));
     }
 
     #[test]
@@ -1332,6 +1507,8 @@ mod tests {
                 limited_by: "대역폭".into(),
                 codec: "video/H264".into(),
                 bitrate_known: true,
+                encode_ms: None,
+                qp: None,
             })
         );
         assert_eq!(
