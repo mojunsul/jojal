@@ -284,6 +284,7 @@ fn run(args: Args, home: &Home) -> Result<i32> {
         wire_call(&window, &commands, &profile);
         share::wire(&window, &commands, rt.handle());
         friends::wire(&window, &lobby, &commands);
+        notify::prepare(&window);
         Some((commands, task))
     };
     wire_desktop(&window, home);
