@@ -1,0 +1,139 @@
+// 통화 화면 아래 막대: 왼쪽에 한마디, 가운데에 음소거, 화면 공유, 끊기.
+
+import { Theme } from "theme.slint";
+import { Btn, BtnKind, Icon, FocusRing } from "widgets.slint";
+
+component BarBtn inherits Rectangle {
+    in property <image> icon;
+    in property <string> text;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: 76px;
+    height: 50px;
+    border-radius: 8px;
+    background: root.on ? Theme.ink : area.has-hover && root.enabled ? Theme.hover : transparent;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    VerticalLayout {
+        alignment: center;
+        spacing: 5px;
+        HorizontalLayout {
+            alignment: center;
+            Icon {
+                source: root.icon;
+                width: 18px;
+                tint: root.on ? Theme.win : Theme.ink;
+            }
+        }
+        Text {
+            text: root.text;
+            color: root.on ? Theme.win : Theme.ink;
+            font-size: Theme.small;
+            horizontal-alignment: center;
+        }
+    }
+    if focus.has-focus: FocusRing { radius: 8px; }
+    focus := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        area := TouchArea {
+            enabled: root.enabled;
+            clicked => { root.clicked(); }
+        }
+    }
+}
+
+export component CallControls inherits Rectangle {
+    // 잠깐 보여 줄 말. 없으면 암호화 표시가 보인다.
+    in property <string> note;
+    in property <bool> secure;
+    in property <bool> muted;
+    in property <bool> sharing;
+    in property <bool> in-call;
+    in property <bool> share-starting;
+    callback toggle-mute();
+    callback toggle-share();
+    callback hang-up();
+
+    height: 67px;
+    vertical-stretch: 0;
+    background: Theme.bar;
+    Rectangle {
+        y: 0px;
+        height: 1px;
+        background: Theme.hair;
+    }
+    HorizontalLayout {
+        x: 16px;
+        width: middle.x - 24px;
+        spacing: 6px;
+        alignment: start;
+        if root.note == "" && root.secure: VerticalLayout {
+            alignment: center;
+            Icon {
+                source: @image-url("icons/lock.svg");
+                tint: Theme.sub;
+                width: 12px;
+            }
+        }
+        Text {
+            max-width: parent.width - 20px;
+            text: root.note != "" ? root.note : root.secure ? "암호화된 통화" : "";
+            color: Theme.sub;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+    }
+    middle := HorizontalLayout {
+        x: (parent.width - self.width) / 2;
+        width: self.preferred-width;
+        spacing: 4px;
+        VerticalLayout {
+            alignment: center;
+            BarBtn {
+                icon: root.muted ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg");
+                text: root.muted ? "음소거 해제" : "음소거";
+                on: root.muted;
+                clicked => { root.toggle-mute(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            BarBtn {
+                icon: @image-url("icons/screen.svg");
+                text: root.sharing ? "공유 멈추기" : "화면 공유";
+                on: root.sharing;
+                enabled: root.in-call && !root.share-starting;
+                clicked => { root.toggle-share(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            padding-left: 6px;
+            Btn {
+                text: "끊기";
+                kind: BtnKind.stop;
+                height: 36px;
+                pad: 20px;
+                border-radius: 8px;
+                font-size: Theme.body;
+                font-weight: 600;
+                enabled: root.in-call;
+                clicked => { root.hang-up(); }
+            }
+        }
+    }
+}

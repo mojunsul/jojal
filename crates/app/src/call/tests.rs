@@ -45,11 +45,9 @@ fn joining_and_waiting() {
         assert_eq!(show(&w, CallEvent::Joined { others_in_room: 0 }), "");
         assert_eq!(
             show(&w, CallEvent::Joined { others_in_room: 2 }),
-            "방에 2명이 먼저 와 있어요"
+            "이미 2명이 통화하고 있어요"
         );
-        w.set_idle_text("부르는 중".into());
         assert_eq!(show(&w, CallEvent::WaitingForFriend), "");
-        assert_eq!(w.get_idle_text(), "부르는 중");
         assert!(show(&w, CallEvent::StrangerIgnored { key: key() }).contains("친구가 아닌 사람"));
         assert_eq!(show(&w, CallEvent::Warning("조심".into())), "조심");
         assert!(show(&w, CallEvent::ServerLost).contains("이어진 통화는 계속되지만"));
@@ -61,14 +59,17 @@ fn friends_come_and_go() {
     on_ui(|| {
         let w = window();
         let text = show(&w, CallEvent::Connecting { name: name("가") });
-        assert_eq!(text, "가 님과 연결하는 중...");
-        assert_eq!(peers(&w)[0].state_text, "연결하는 중");
+        assert_eq!(text, "가 님과 연결하고 있어요");
+        assert_eq!(peers(&w)[0].state_text, "연결 중");
+        assert_eq!(w.get_call_title(), "가 님과 연결 중");
         assert!(!w.get_peer_connected() && !peers(&w)[0].connected);
 
-        assert_eq!(show(&w, connected("가")), "가 님과 통화 중");
-        assert_eq!(peers(&w)[0].state_text, "직접 연결됨 (120ms)");
+        assert_eq!(show(&w, connected("가")), "가 님과 이어졌어요");
+        assert_eq!(w.get_call_title(), "가 님과 통화 중");
+        assert_eq!(peers(&w)[0].state_text, "");
         assert!(w.get_peer_connected() && peers(&w)[0].connected);
-        assert_eq!(show(&w, connected("나")), "2명과 통화 중");
+        assert_eq!(show(&w, connected("나")), "나 님과 이어졌어요");
+        assert_eq!(w.get_call_title(), "2명과 통화 중");
         assert_eq!(names(&w), ["가", "나"]);
 
         show(&w, CallEvent::ChatReady { name: name("가") });
@@ -78,10 +79,9 @@ fn friends_come_and_go() {
             "가 님이 나갔어요"
         );
         assert_eq!(names(&w), ["나"]);
-        assert_ne!(w.get_idle_text(), "친구가 모두 나갔어요");
+        assert_eq!(w.get_call_title(), "나 님과 통화 중");
         assert!(w.get_chat_ready(), "남은 친구와 채팅은 계속됨");
         show(&w, CallEvent::PeerLeft { name: name("나") });
-        assert_eq!(w.get_idle_text(), "친구가 모두 나갔어요");
         assert!(!w.get_chat_ready() && !w.get_peer_connected());
     });
 }
@@ -109,9 +109,9 @@ fn a_lost_friend_keeps_the_tile() {
         );
         assert_eq!(text, "가 님과 연결이 끊겼어요: 끊김");
         let p = &peers(&w)[0];
-        assert_eq!(p.state_text, "연결 끊김");
+        assert_eq!(p.state_text, "다시 연결 중");
         assert!(!p.connected && !p.secure && p.sharing);
-        assert_eq!(call_status(&w), "친구를 기다리는 중...");
+        assert_eq!(w.get_call_title(), "가 님과 연결 중");
         // 다시 이어지면 같은 칸을 쓴다. 자물쇠는 새로 확인될 때까지 꺼져 있다.
         show(&w, connected("가"));
         assert_eq!(peers(&w).len(), 1);
@@ -158,7 +158,7 @@ fn host_and_people_sent_out() {
                     me: false
                 }
             ),
-            "방장: 가 님"
+            "가 님이 방장이에요"
         );
         assert!(!w.get_is_host());
         let text = show(
@@ -322,7 +322,7 @@ fn everything_is_cleared_when_the_call_stops() {
             (w.get_remote_sharer(), w.get_share_stats()),
             Default::default()
         );
-        assert_eq!(w.get_idle_text(), "통화 전");
+        assert_eq!(w.get_ringing().row_count(), 0);
     });
 }
 
@@ -672,7 +672,7 @@ fn a_whole_call_from_start_to_hang_up() {
         let r = Rig::new();
         let mut friend = r.talking("방");
         assert_eq!(names(&r.w), ["나래"]);
-        r.wait_text("나래 님과 통화 중");
+        r.wait("제목", |w| w.get_call_title() == "나래 님과 통화 중");
         r.wait("친구 단추", |w| {
             w.get_friends().row_data(0).unwrap().action == "in-call"
         });
@@ -819,7 +819,9 @@ fn calling_a_friend_until_they_do_not_answer() {
         ] {
             r.send(call_friend());
             r.wait("거는 중", |w| {
-                w.get_call_phase() == "in-call" && w.get_idle_text() == "나래 님을 부르는 중..."
+                w.get_call_phase() == "in-call"
+                    && w.get_call_title() == "나래 님에게 전화 거는 중"
+                    && w.get_ringing().iter().any(|p| p.name == "나래")
             });
             r.wait("단추", |w| {
                 w.get_friends().row_data(0).unwrap().action == "ringing"

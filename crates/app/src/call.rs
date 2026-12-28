@@ -107,7 +107,7 @@ struct Phone {
 }
 
 impl Phone {
-    /// 받기로 한 친구와 연결되기를 기다린다. 그동안은 부르는 중으로 보인다.
+    /// 받기로 한 친구와 연결되기를 기다린다. 그동안은 전화 거는 중으로 보인다.
     fn expect(&mut self, name: &str) {
         self.joining.retain(|(n, _)| n != name);
         self.joining
@@ -142,7 +142,8 @@ impl Phone {
         };
         let (view, incoming) = (self.view.clone(), self.incoming.clone());
         ui(&self.window, move |w| {
-            friends::render(w, &state, &view, &incoming)
+            friends::render(w, &state, &view, &incoming);
+            show_ringing(w, &view.ringing);
         });
     }
 
@@ -282,11 +283,7 @@ async fn run(
                             phone.started(room);
                         }
                         phone.ring(&name);
-                        ui(&window, move |w| {
-                            let text: slint::SharedString = format!("{name} 님을 부르는 중...").into();
-                            w.set_status_text(text.clone());
-                            w.set_idle_text(text);
-                        });
+                        say(&window, format!("{name} 님에게 전화 거는 중"));
                     }
                     UiCommand::AnswerCall { call: id, accept, audio, muted } => {
                         let Some(pos) = phone.incoming.iter().position(|c| c.call == id) else { continue };
@@ -393,7 +390,7 @@ async fn run(
                     UiCommand::SendChat(text) => {
                         if let Some((handle, _)) = &call {
                             if handle.send_text(text.clone()).is_ok() {
-                                ui(&window, move |w| push_chat(w, "나", &text, true));
+                                ui(&window, move |w| push_chat(w, &w.get_my_nickname(), &text, true));
                             }
                         }
                     }
@@ -425,7 +422,7 @@ async fn run(
                     }
                     LobbyEvent::Ring { name, result } => {
                         let text = match result {
-                            RingResult::Accepted => format!("{name} 님이 받았어요. 연결하는 중..."),
+                            RingResult::Accepted => format!("{name} 님이 받았어요"),
                             RingResult::Declined => format!("{name} 님이 받지 않았어요"),
                             RingResult::Busy => format!("{name} 님은 다른 통화 중이에요"),
                             RingResult::NoAnswer => format!("{name} 님이 응답하지 않아요"),
@@ -494,6 +491,7 @@ async fn run(
                     for (name, ok) in &secure {
                         set_peer_secure(w, name, *ok);
                     }
+                    refresh_secure(w);
                 });
                 let mine = handle.is_sharing();
                 if !mine {
@@ -753,11 +751,11 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         CallEvent::Joined { others_in_room } => {
             if others_in_room > 0 {
                 ui(window, move |w| {
-                    w.set_status_text(format!("방에 {others_in_room}명이 먼저 와 있어요").into())
+                    w.set_status_text(format!("이미 {others_in_room}명이 통화하고 있어요").into())
                 });
             }
         }
-        // "부르는 중" 안내를 그대로 둔다.
+        // "전화 거는 중" 안내를 그대로 둔다.
         CallEvent::WaitingForFriend => {}
         CallEvent::StrangerIgnored { .. } => ui(window, |w| {
             w.set_status_text(
@@ -765,16 +763,14 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
             )
         }),
         CallEvent::Connecting { name } => ui(window, move |w| {
-            upsert_peer(w, &name, "연결하는 중", false);
-            w.set_status_text(format!("{name} 님과 연결하는 중...").into());
+            upsert_peer(w, &name, "연결 중", false);
+            w.set_status_text(format!("{name} 님과 연결하고 있어요").into());
         }),
-        CallEvent::Connected { name, elapsed } => {
-            let ms = elapsed.as_millis();
-            ui(window, move |w| {
-                upsert_peer(w, &name, &format!("직접 연결됨 ({ms}ms)"), true);
-                w.set_status_text(call_status(w).into());
-            });
-        }
+        // 걸린 시간은 로그에만 남긴다.
+        CallEvent::Connected { name, .. } => ui(window, move |w| {
+            upsert_peer(w, &name, "", true);
+            w.set_status_text(format!("{name} 님과 이어졌어요").into());
+        }),
         CallEvent::ChatReady { .. } => ui(window, |w| w.set_chat_ready(true)),
         CallEvent::Chat { name, text } => ui(window, move |w| push_chat(w, &name, &text, false)),
         CallEvent::RemoteAudio { .. } | CallEvent::RemoteShareAudio { .. } => {}
@@ -816,17 +812,14 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         }),
         CallEvent::PeerLeft { name } => ui(window, move |w| {
             remove_peer(w, &name);
-            if w.get_peers().row_count() == 0 {
-                w.set_idle_text("친구가 모두 나갔어요".into());
-            }
             w.set_status_text(format!("{name} 님이 나갔어요").into());
         }),
         CallEvent::Host { name, me } => ui(window, move |w| {
             w.set_is_host(me);
             if me {
-                w.set_status_text("내가 방장이에요. 친구 칸에서 내보낼 수 있어요".into());
+                w.set_status_text("내가 방장이에요. 이름 옆 메뉴에서 내보낼 수 있어요".into());
             } else {
-                w.set_status_text(format!("방장: {name} 님").into());
+                w.set_status_text(format!("{name} 님이 방장이에요").into());
             }
         }),
         CallEvent::PeerKicked { name, by } => ui(window, move |w| {
@@ -838,7 +831,7 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         }),
         CallEvent::ConnectionLost { name, reason } => ui(window, move |w| {
             // 다시 연결을 시도하므로 칸은 남겨 둔다.
-            upsert_peer(w, &name, "연결 끊김", false);
+            upsert_peer(w, &name, "다시 연결 중", false);
             w.set_status_text(format!("{name} 님과 연결이 끊겼어요: {reason}").into());
         }),
         // 포워더를 거쳐 오는 화면은 공유한 사람 이름의 RemoteVideo로 따로 오므로 여기서 할 일은 없다.
@@ -868,14 +861,14 @@ fn reset_share(w: &AppWindow) {
 fn reset_peer(w: &AppWindow) {
     w.set_is_host(false);
     with_peers(w, |model| model.clear());
-    w.set_idle_text("통화 전".into());
+    w.set_ringing(Default::default());
     w.set_remote_sharer("".into());
     refresh_connected(w);
 }
 
 /// 친구 칸을 이름으로 찾아 고치거나 새로 넣는다.
-fn upsert_peer(w: &AppWindow, name: &str, state: &str, connected: bool) {
-    let bird = bird_of(w, name);
+pub fn upsert_peer(w: &AppWindow, name: &str, state: &str, connected: bool) {
+    let bird = bird_of(w, name).unwrap_or(1);
     with_peers(w, |model| {
         let item = |sharing, secure| PeerItem {
             name: name.into(),
@@ -899,13 +892,29 @@ fn upsert_peer(w: &AppWindow, name: &str, state: &str, connected: bool) {
 }
 
 /// 친구 목록에 있는 그 친구의 새 번호.
-fn bird_of(w: &AppWindow, name: &str) -> i32 {
+fn bird_of(w: &AppWindow, name: &str) -> Option<i32> {
     let friends = w.get_friends();
     let found = friends.iter().find(|f| f.name == name);
-    found.map_or(1, |f| f.bird)
+    found.map(|f| f.bird)
 }
 
-fn set_peer_sharing(w: &AppWindow, name: &str, sharing: bool) {
+/// 전화를 걸어 기다리는 친구들을 줄에 흐리게 앉힌다. 연결이 시작된 친구는 이미 앉아 있으니 뺀다.
+pub fn show_ringing(w: &AppWindow, names: &[String]) {
+    let here: Vec<_> = w.get_peers().iter().map(|p| p.name).collect();
+    let waiting = names.iter().filter(|n| here.iter().all(|h| h != *n));
+    let items: Vec<PeerItem> = waiting
+        .map(|n| PeerItem {
+            name: n.as_str().into(),
+            bird: bird_of(w, n).unwrap_or(1),
+            state_text: "전화 거는 중".into(),
+            ..PeerItem::default()
+        })
+        .collect();
+    w.set_ringing(std::rc::Rc::new(VecModel::from(items)).into());
+    refresh_title(w);
+}
+
+pub fn set_peer_sharing(w: &AppWindow, name: &str, sharing: bool) {
     with_peers(w, |model| {
         if let Some(i) = find_peer(model, name) {
             if let Some(mut p) = model.row_data(i) {
@@ -916,8 +925,8 @@ fn set_peer_sharing(w: &AppWindow, name: &str, sharing: bool) {
     });
 }
 
-/// 친구 소리·영상을 종단 간 암호화로 풀고 있는지 칸에 표시한다.
-fn set_peer_secure(w: &AppWindow, name: &str, secure: bool) {
+/// 친구 소리·영상을 종단 간 암호화로 풀고 있는지 적어 둔다.
+pub fn set_peer_secure(w: &AppWindow, name: &str, secure: bool) {
     with_peers(w, |model| {
         if let Some(i) = find_peer(model, name) {
             if let Some(mut p) = model.row_data(i) {
@@ -954,38 +963,72 @@ fn with_peers(w: &AppWindow, f: impl FnOnce(&VecModel<PeerItem>)) {
     w.set_peers(model.into());
 }
 
-/// 연결된 친구가 한 명이라도 있으면 상태 점을 켜고 채팅을 연다.
+/// 연결된 친구가 한 명이라도 있으면 채팅을 연다. 제목과 암호화 표시도 맞춘다.
 fn refresh_connected(w: &AppWindow) {
     let any = w.get_peers().iter().any(|p| p.connected);
     w.set_peer_connected(any);
+    // 연결이 시작된 친구는 전화 거는 중에서 뺀다.
+    let waiting: Vec<String> = w.get_ringing().iter().map(|p| p.name.into()).collect();
+    show_ringing(w, &waiting);
+    refresh_secure(w);
     if !any {
         w.set_chat_ready(false);
     }
 }
 
-/// "OO 님과 통화 중" 또는 "N명과 통화 중".
-fn call_status(w: &AppWindow) -> String {
-    let names: Vec<String> = w
+/// 자물쇠는 이어진 사람 모두가 암호화로 확인됐을 때만 보인다.
+fn refresh_secure(w: &AppWindow) {
+    let locks: Vec<bool> = w
         .get_peers()
         .iter()
         .filter(|p| p.connected)
-        .map(|p| p.name.to_string())
+        .map(|p| p.secure)
         .collect();
-    match names.as_slice() {
-        [] => "친구를 기다리는 중...".to_owned(),
-        [one] => format!("{one} 님과 통화 중"),
-        _ => format!("{}명과 통화 중", names.len()),
+    w.set_all_secure(!locks.is_empty() && locks.iter().all(|on| *on));
+}
+
+fn refresh_title(w: &AppWindow) {
+    let names =
+        |m: slint::ModelRc<PeerItem>| -> Vec<String> { m.iter().map(|p| p.name.into()).collect() };
+    let title = title(
+        w.get_peer_connected(),
+        &names(w.get_peers()),
+        &names(w.get_ringing()),
+    );
+    w.set_call_title(title.into());
+}
+
+/// 통화 화면 제목: "지우 님과 통화 중", "4명과 통화 중".
+fn title(connected: bool, here: &[String], ringing: &[String]) -> String {
+    match (connected, here, ringing) {
+        (true, [one], _) => format!("{one} 님과 통화 중"),
+        (true, many, _) => format!("{}명과 통화 중", many.len()),
+        (false, [one], []) => format!("{one} 님과 연결 중"),
+        (false, [], [one]) => format!("{one} 님에게 전화 거는 중"),
+        (false, [], []) => "통화를 시작하고 있어요".to_owned(),
+        (false, here, ringing) => format!("{}명과 연결 중", here.len() + ringing.len()),
     }
 }
 
-fn push_chat(w: &AppWindow, who: &str, text: &str, mine: bool) {
+pub fn push_chat(w: &AppWindow, who: &str, text: &str, mine: bool) {
     let chat = w.get_chat();
     if let Some(model) = chat.as_any().downcast_ref::<VecModel<ChatLine>>() {
+        let before = model.iter().last();
+        let same = before.is_some_and(|l| l.mine == mine && l.who == who);
         model.push(ChatLine {
             who: who.into(),
+            bird: if mine {
+                0
+            } else {
+                bird_of(w, who).unwrap_or(1)
+            },
             text: text.into(),
             mine,
+            first: !same,
         });
+        if !w.get_chat_open() && !mine {
+            w.set_chat_unread(true);
+        }
         w.invoke_scroll_chat_to_bottom();
     }
 }
@@ -997,3 +1040,5 @@ fn ui(window: &Weak<AppWindow>, f: impl FnOnce(&AppWindow) + Send + 'static) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod view;

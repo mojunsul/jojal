@@ -2,8 +2,11 @@
 
 export struct ChatLine {
     who: string,
+    bird: int,
     text: string,
     mine: bool,
+    // 앞의 말과 다른 사람의 첫 말인지 (이름과 새 그림을 보인다)
+    first: bool,
 }
 
 // 통화 중인 친구 한 명 (그룹 통화 칸)

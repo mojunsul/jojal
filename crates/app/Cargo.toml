@@ -35,6 +35,8 @@ slint = { version = "1.19", default-features = false, features = [
     "backend-winit",
     "renderer-femtovg",
     "renderer-software",
+    # GPU 없이 그릴 때도 전깃줄(곡선)이 보이게 한다.
+    "software-renderer-path",
     # 창 막대를 투명하게 하고 모니터 크기를 읽는다. winit 0.30에 묶인 기능이라 Slint를 올릴 때 확인한다.
     # 창에 포커스가 있는지 알고, 알림을 눌렀을 때 앞으로 가져온다 (notify.rs).
     "unstable-winit-030",

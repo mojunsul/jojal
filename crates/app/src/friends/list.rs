@@ -1,20 +1,12 @@
 //! 친구 목록 화면 시험: 무엇이 보이고, 누르면 무엇이 되는지 (이슈 #175).
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use i_slint_backend_testing::ElementHandle;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::{LogicalPosition, Model};
 
 use super::tests::{friend, person};
 use super::*;
-use crate::testing::{clipboard, find, find_all, key, on_ui, pump, state, window};
-
-/// 화면에 이 글이 보이는지.
-fn shows(w: &AppWindow, text: &str) -> bool {
-    ElementHandle::find_by_accessible_label(w, text).any(|e| e.computed_opacity() > 0.0)
-}
+use crate::testing::{clipboard, find, find_all, key, log, on_ui, pump, shows, state, window};
 
 /// 친구 넷(둘은 켜짐)이 있는 창.
 fn with_friends() -> (AppWindow, LobbyState) {
@@ -35,12 +27,6 @@ fn with_friends() -> (AppWindow, LobbyState) {
 fn middle(e: &ElementHandle) -> LogicalPosition {
     let (at, size) = (e.absolute_position(), e.size());
     LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0)
-}
-
-fn log<T: 'static>() -> (Rc<RefCell<Vec<T>>>, impl Fn(T)) {
-    let seen = Rc::new(RefCell::new(vec![]));
-    let into = seen.clone();
-    (seen, move |v| into.borrow_mut().push(v))
 }
 
 #[test]

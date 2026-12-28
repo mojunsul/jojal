@@ -1,0 +1,125 @@
+// 통화 중 채팅. 같은 사람이 이어 쓴 말은 이름을 다시 쓰지 않는다.
+
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Head } from "birds.slint";
+import { Field } from "widgets.slint";
+import { ChatLine } from "data.slint";
+
+component Line inherits Rectangle {
+    in property <ChatLine> line;
+    in property <bool> top;
+    height: body.preferred-height;
+    body := HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: !root.line.first ? 2px : root.top ? 0px : 11px;
+        spacing: 9px;
+        VerticalLayout {
+            alignment: start;
+            Rectangle {
+                width: 24px;
+                height: root.line.first ? 24px : 0px;
+                if root.line.first: Head {
+                    bird: root.line.bird;
+                    width: 24px;
+                }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            if root.line.first: Text {
+                height: 16px;
+                text: root.line.who;
+                color: Theme.ink;
+                font-size: Theme.button;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                text: root.line.text;
+                color: Theme.ink;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+export component ChatPanel inherits Rectangle {
+    in property <[ChatLine]> lines;
+    in property <bool> ready;
+    // 새 말이 올 때마다 바뀐다. 그때 맨 아래로 내린다.
+    in property <int> seq;
+    callback send(string);
+    function submit(text: string) {
+        if text != "" {
+            root.send(text);
+            input.text = "";
+        }
+    }
+
+    background: Theme.win;
+    VerticalLayout {
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 60px;
+            // 몇 줄 안 될 때는 아래에 붙인다. 길어지면 보이는 줄만 만드는 ListView로 바꾼다.
+            if root.lines.length <= 40: few := ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.width;
+                content-height: max(self.visible-height, all.preferred-height);
+                property <int> seq: root.seq;
+                changed seq => { self.to-end(); }
+                init => { self.to-end(); }
+                function to-end() { self.content-y = min(0px, self.visible-height - self.content-height); }
+                all := VerticalLayout {
+                    width: few.width;
+                    height: few.content-height;
+                    alignment: end;
+                    padding-top: 12px;
+                    for line[i] in root.lines: Line {
+                        line: line;
+                        top: i == 0;
+                    }
+                }
+            }
+            if root.lines.length > 40: Rectangle {
+                property <int> seq: root.seq;
+                // 새 줄의 높이는 한 번 그린 뒤에야 정해진다. 그래서 잠깐 뒤에 다시 내린다.
+                property <int> again: 3;
+                changed seq => {
+                    long.to-end();
+                    self.again = 3;
+                }
+                timer := Timer {
+                    interval: 30ms;
+                    running: parent.again > 0;
+                    triggered => {
+                        long.to-end();
+                        parent.again -= 1;
+                    }
+                }
+                long := ListView {
+                    function to-end() { self.content-y = min(0px, self.visible-height - self.content-height); }
+                    for line[i] in root.lines: Line {
+                        line: line;
+                        top: i == 0;
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            padding: 16px;
+            padding-top: 12px;
+            padding-bottom: 14px;
+            input := Field {
+                height: 32px;
+                label: "메시지";
+                placeholder-text: root.ready ? "메시지 입력" : "연결되면 채팅할 수 있어요";
+                enabled: root.ready;
+                accepted(text) => { root.submit(text); }
+            }
+        }
+    }
+}
