@@ -364,8 +364,7 @@ fn nothing_overlaps_in_the_smallest_window() {
             w.window().set_size(LogicalSize::new(width, 420.0));
             w.set_list_open(list);
             pump();
-            let spots =
-                ["음소거", "화면 공유", "끊기", BUTTON, "전체 화면"].map(|l| area(&find(&w, l)));
+            let spots = ["음소거", SHARE, "끊기", BUTTON, "전체 화면"].map(|l| area(&find(&w, l)));
             for pair in spots.windows(2) {
                 assert!(
                     pair[0].0 + pair[0].2 + 4.0 <= pair[1].0,
