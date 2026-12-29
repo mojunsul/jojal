@@ -451,6 +451,7 @@ pub fn run(sample: Sample, dark: bool, snapshot: Option<&Path>, seconds: u64) ->
     });
     let wait = Duration::from_secs(match (snapshot, sample) {
         (Some(_), Sample::FullQuiet) => 5,
+        (Some(_), Sample::WatchTaken | Sample::FullTaken) => 3,
         (Some(_), _) => 1,
         (None, _) => seconds,
     });
