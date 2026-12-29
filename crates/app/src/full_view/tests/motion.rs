@@ -200,6 +200,8 @@ fn nothing_is_redrawn_once_it_stands() {
             skip(Duration::from_millis(100));
             assert!(!crate::testing::needs_drawing(&w), "다 올라왔는데 그린다");
         }
+        // 느린 컴퓨터에서는 그리는 동안 3초가 거의 지난다. 마우스를 움직여 다시 센다.
+        move_to(&w, 400.0, 300.0);
         until_sinking(&w);
         assert!(
             crate::testing::needs_drawing(&w),
