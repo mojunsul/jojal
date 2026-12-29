@@ -433,6 +433,28 @@ fn my_own_share_is_always_said() {
     });
 }
 
+/// 6, 7: 공유할 화면을 고르는 동안에는 버튼과 커서가 숨지 않고, 닫으면 Esc가 다시 듣는다.
+#[test]
+fn picking_my_own_screen_works_from_here() {
+    on_ui(|| {
+        let w = in_full();
+        let weak = w.as_weak();
+        w.on_toggle_share(move || weak.unwrap().set_share_picker_open(true));
+        let weak = w.as_weak();
+        w.on_cancel_share_picker(move || weak.unwrap().set_share_picker_open(false));
+        press_button(&w, "화면 공유");
+        assert!(shows(&w, "무엇을 공유할까요?"));
+        skip(Duration::from_secs(20));
+        assert!(!w.get_pointer_hidden());
+        key(&w, Key::Escape);
+        assert!(!shows(&w, "무엇을 공유할까요?") && is_full(&w));
+        skip(IDLE);
+        assert!(w.get_pointer_hidden());
+        key(&w, Key::Escape);
+        assert!(!is_full(&w));
+    });
+}
+
 // ── 채팅과 전화 ──
 
 /// 11

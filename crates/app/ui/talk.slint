@@ -33,9 +33,11 @@ export component TalkPanel inherits Rectangle {
     callback close();
 
     out property <bool> at-end: true;
-    public function focus-input() { input.focus(); }
+    public function focus-input() { input.focus-at-end(); }
 
     background: Theme.win;
+    // 빈 곳을 눌러도 뒤에 있는 화면이 눌리지 않게 한다.
+    TouchArea { }
     VerticalLayout {
         if root.titled: HorizontalLayout {
             height: 36px;

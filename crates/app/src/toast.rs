@@ -69,13 +69,15 @@ pub fn sync(w: &AppWindow) {
 }
 
 /// `inside`면 앱 안에서 보여 준다.
-pub fn sync_for(w: &AppWindow, _inside: bool) {
+pub fn sync_for(w: &AppWindow, inside: bool) {
     let calls: Vec<NoticeItem> = w
         .get_notices()
         .iter()
         .filter(|n| n.kind == "call")
         .collect();
-    if calls.is_empty() {
+    let here = if inside { calls.clone() } else { vec![] };
+    w.set_calls_here(Rc::new(VecModel::from(here)).into());
+    if calls.is_empty() || inside {
         close();
         return;
     }

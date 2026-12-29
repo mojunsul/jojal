@@ -1,11 +1,16 @@
 // 통화 화면 아래 막대: 왼쪽에 한마디, 가운데에 음소거, 화면 공유, 끊기.
 
 import { Theme } from "theme.slint";
-import { Btn, BtnKind, Icon, FocusRing } from "widgets.slint";
+import { Btn, BtnKind, Dot, Icon, FocusRing } from "widgets.slint";
 
-component BarBtn inherits Rectangle {
+export component BarBtn inherits Rectangle {
     in property <image> icon;
     in property <string> text;
+    // 화면을 읽어 주는 기능이 읽을 이름
+    in property <string> label: root.text;
+    // 볼 것이 있다는 빨간 점
+    in property <bool> dot;
+    out property <bool> has-focus: focus.has-focus;
     in property <bool> on;
     in property <bool> enabled: true;
     callback clicked();
@@ -15,7 +20,7 @@ component BarBtn inherits Rectangle {
     background: root.on ? Theme.ink : area.has-hover && root.enabled ? Theme.hover : transparent;
     opacity: root.enabled ? 1 : 0.45;
     accessible-role: button;
-    accessible-label: root.text;
+    accessible-label: root.label;
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
     VerticalLayout {
@@ -35,6 +40,10 @@ component BarBtn inherits Rectangle {
             font-size: Theme.small;
             horizontal-alignment: center;
         }
+    }
+    if root.dot: Dot {
+        x: 45px;
+        y: 5px;
     }
     if focus.has-focus: FocusRing { radius: 8px; }
     focus := FocusScope {
@@ -66,6 +75,9 @@ export component CallControls inherits Rectangle {
     in property <string> weak;
     in property <bool> in-call;
     in property <bool> share-starting;
+    // 전체 화면으로 볼 친구 화면이 있는지
+    in property <bool> watching;
+    callback open-full();
     callback toggle-mute();
     callback toggle-share();
     callback hang-up();
@@ -179,5 +191,11 @@ export component CallControls inherits Rectangle {
                 clicked => { root.hang-up(); }
             }
         }
+    }
+    if root.watching: BarBtn {
+        x: parent.width - self.width - 16px;
+        icon: @image-url("icons/full.svg");
+        text: "전체 화면";
+        clicked => { root.open-full(); }
     }
 }

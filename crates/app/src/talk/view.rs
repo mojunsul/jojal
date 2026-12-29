@@ -348,6 +348,22 @@ fn a_call_between_two_uses_their_talk_as_its_chat() {
         b.w.set_chat_open(false);
         b.hear(4, "안 보이는 말");
         assert!(!b.w.get_chat_unread(), "통화 채팅의 새 말이 아니다");
+
+        // 전체 화면에서는 통화하는 친구의 말만 잠깐 뜬다 (이슈 #208)
+        b.w.set_remote_sharing(true);
+        b.w.invoke_open_full();
+        b.hear(5, "다른 통화의 말");
+        assert!(find_all(&b.w, "가온: 다른 통화의 말").is_empty());
+        in_call_with(&b.w, Some(b.gaon));
+        b.w.set_chat_open(false);
+        b.hear(6, "이 줄 봐");
+        assert!(b.w.get_chat_unread() && b.w.get_talking() == "나래");
+        // 누르면 보던 나래가 아니라 이 말이 있는 대화가 열린다
+        find(&b.w, "가온: 이 줄 봐").invoke_accessible_default_action();
+        b.wait("통화하는 친구의 대화가 열림", |w| {
+            w.get_chat_open() && w.get_talking() == "가온" && shows(w, "옛말 1")
+        });
+        b.w.set_remote_sharing(false);
         b.w.set_call_phase("idle".into());
     });
 }

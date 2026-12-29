@@ -3,6 +3,7 @@
 //! 모양과 들어가고 나오는 일은 `ui/app.slint`과 `ui/full.slint`이 한다. 여기서는 전화가 왔을 때
 //! 앱 안에 띄울지 작은 창([`crate::toast`])을 띄울지만 맞춘다.
 
+use slint::winit_030::WinitWindowAccessor;
 use slint::ComponentHandle;
 
 use crate::{notify, toast, AppWindow};
@@ -13,6 +14,13 @@ pub fn wire(window: &AppWindow) {
     window.on_full_view_changed(move || {
         if let Some(w) = weak.upgrade() {
             toast::sync(&w);
+        }
+    });
+    let weak = window.as_weak();
+    window.on_hide_pointer(move |hide| {
+        if let Some(w) = weak.upgrade() {
+            w.window()
+                .with_winit_window(|win| win.set_cursor_visible(!hide));
         }
     });
 }

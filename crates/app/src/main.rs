@@ -22,8 +22,8 @@ mod birds;
 mod call;
 mod desktop;
 mod frame;
-mod full_view;
 mod friends;
+mod full_view;
 mod gpu_video;
 #[cfg(test)]
 mod look;
