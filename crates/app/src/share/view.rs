@@ -7,7 +7,7 @@ use slint::{ComponentHandle, Global, LogicalPosition, Model};
 
 use super::*;
 use crate::call::{set_peer_sharing, upsert_peer};
-use crate::testing::{find, find_all, log, on_ui, pump, shows, window};
+use crate::testing::{color_at, find, find_all, log, on_ui, pump, shows, window};
 use crate::{NoticeItem, Theme};
 
 fn in_call() -> AppWindow {
@@ -174,6 +174,8 @@ fn the_share_button_says_who_is_sharing() {
         assert!(!shows(&w, WHY_NOT));
 
         watch(&w, true);
+        // 화면이 비어 있을 때 그 자리의 색
+        let stage = color_at(&w, 400.0, 560.0);
         let label = format!("화면 공유, {WHY_NOT}");
         let blocked = find(&w, &label);
         assert_eq!(blocked.accessible_enabled(), Some(false));
@@ -188,12 +190,15 @@ fn the_share_button_says_who_is_sharing() {
         let (left, width) = (words.absolute_position().x, words.size().width);
         assert!((left + width / 2.0 - x).abs() <= 1.0, "버튼 가운데 위");
         assert!(words.absolute_position().y + words.size().height < top);
+        // 친구 화면에 가려지지 않고 그 위에 그려진다.
+        assert_ne!(color_at(&w, left - 6.0, top - 26.0), stage);
         // 마우스가 떠나면 사라진다.
         let position = LogicalPosition::new(300.0, 300.0);
         w.window()
             .dispatch_event(WindowEvent::PointerMoved { position });
         pump();
         assert!(!shows(&w, WHY_NOT));
+        assert_eq!(color_at(&w, left - 6.0, top - 26.0), stage);
 
         // 끝나면 바로 돌아온다. 내가 공유하는 동안에는 멈출 수 있다.
         watch(&w, false);

@@ -208,6 +208,25 @@ fn screen_picture(dark: bool) -> Result<Image> {
     Image::load_from_svg_data(svg.as_bytes()).context("견본 그림을 만들지 못했어요")
 }
 
+/// 마우스를 아래쪽 버튼 줄의 화면 공유에 둔다. 진짜 마우스가 움직이면 풀리므로 자꾸 다시 둔다.
+fn point_at_share(w: slint::Weak<AppWindow>) {
+    slint::Timer::single_shot(Duration::from_millis(300), move || {
+        if let Some(window) = w.upgrade() {
+            let size = window.window().size();
+            let size = size.to_logical(window.window().scale_factor());
+            let (left, up) = if window.get_full_view() {
+                (72.0, 85.0)
+            } else {
+                (0.0, 33.0)
+            };
+            let position = slint::LogicalPosition::new(size.width / 2.0 - left, size.height - up);
+            let moved = slint::platform::WindowEvent::PointerMoved { position };
+            window.window().dispatch_event(moved);
+            point_at_share(w);
+        }
+    });
+}
+
 /// 창을 견본으로 채운다.
 pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
     let members = sample.members();
@@ -302,22 +321,7 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
             w.set_remote_sharing(true);
         }
         if matches!(sample, Sample::WatchTaken | Sample::FullTaken) {
-            // 마우스를 아래쪽 버튼 줄 가운데(화면 공유)에 둔다. 전체 화면으로 바뀐 뒤에.
-            let weak = w.as_weak();
-            slint::Timer::single_shot(Duration::from_millis(1500), move || {
-                if let Some(w) = weak.upgrade() {
-                    let size = w.window().size().to_logical(w.window().scale_factor());
-                    let (left, up) = if w.get_full_view() {
-                        (72.0, 85.0)
-                    } else {
-                        (0.0, 33.0)
-                    };
-                    let position =
-                        slint::LogicalPosition::new(size.width / 2.0 - left, size.height - up);
-                    let moved = slint::platform::WindowEvent::PointerMoved { position };
-                    w.window().dispatch_event(moved);
-                }
-            });
+            point_at_share(w.as_weak());
         }
         if sample == Sample::WatchWeak {
             w.set_recv_weak("지우 님 신호가 약해서 화질이 낮아졌어요".into());

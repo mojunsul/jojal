@@ -842,7 +842,7 @@ struct Engine {
     turn: ShareTurn<PublicKey>,
     /// 차례를 가져서 화면에 보여 주는 친구
     shown_sharer: Option<PublicKey>,
-    /// 내가 macOS 고르기 화면에서 고르는 중 (아직 공유가 아니다)
+    /// 이번 캡처를 macOS 고르기 화면에서 고르는지. 첫 화면을 찍어야 공유다.
     picking: bool,
     /// 이번 캡처는 끝났다. 캡처가 끝나기 전에 남긴 알림이 늦게 와도 따르지 않는다.
     share_over: bool,
@@ -2212,7 +2212,6 @@ impl Engine {
             return;
         }
         self.sharing = sharing;
-        self.picking = false;
         if sharing {
             self.turn.start_mine(now_ms());
         } else {
@@ -2281,7 +2280,6 @@ impl Engine {
             self.on_share_changed(false, reason);
         } else {
             // 고르기 화면을 닫는 등, 알리기 전에 끝났다.
-            self.picking = false;
             self.emit(CallEvent::ShareStopped { reason });
         }
     }
@@ -2372,7 +2370,7 @@ impl Engine {
     }
 
     fn on_capture_event(&mut self, ev: CaptureEvent) {
-        if !matches!(ev, CaptureEvent::Failed(_)) && !self.may_share() {
+        if !self.may_share() {
             return;
         }
         match ev {
