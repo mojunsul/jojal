@@ -356,11 +356,11 @@ fn news_shows_for_a_while_and_a_lost_server_stays() {
         w.set_status_text("가온 님이 받지 않았어요".into());
         pump();
         assert!(shows(&w, "가온 님이 받지 않았어요"));
-        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(7));
+        crate::testing::skip(std::time::Duration::from_secs(7));
         assert!(!shows(&w, "가온 님이 받지 않았어요"));
         s.connected = false;
         render(&w, &s, &CallView::default(), &[]);
-        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_secs(60));
+        crate::testing::skip(std::time::Duration::from_secs(60));
         assert!(shows(&w, server_status(false)));
         w.hide().unwrap();
     });

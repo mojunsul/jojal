@@ -6,7 +6,7 @@ use slint::{LogicalPosition, LogicalSize, SharedString};
 
 use super::*;
 use crate::call::with_peers;
-use crate::testing::log;
+use crate::testing::{log, skip};
 use crate::NoticeItem;
 
 type Area = (f32, f32, f32, f32);
@@ -301,7 +301,8 @@ fn faces_float_over_the_full_view() {
             let position = LogicalPosition::new(300.0, 300.0);
             w.window()
                 .dispatch_event(WindowEvent::PointerMoved { position });
-            pump();
+            // 막대가 다 올라올 때까지
+            skip(std::time::Duration::from_millis(400));
             let all = tiles(&w);
             assert_eq!(all.len(), n + 1);
             assert!(all_apart(&all));
