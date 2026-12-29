@@ -927,6 +927,10 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         }),
         // 포워더를 거쳐 오는 화면은 공유한 사람 이름의 RemoteVideo로 따로 오므로 여기서 할 일은 없다.
         CallEvent::RelayPlan { .. } => {}
+        // 얼굴이 나오는 통화 화면이 생기기 전에는 보여 줄 곳이 없다 (#198).
+        CallEvent::RemoteCameraVideo { .. }
+        | CallEvent::RemoteCamera { .. }
+        | CallEvent::CameraStopped { .. } => {}
         CallEvent::ServerLost => ui(window, |w| {
             w.set_status_text(
                 "서버가 꺼졌어요. 이어진 통화는 계속되지만 새로 부를 수는 없어요".into(),

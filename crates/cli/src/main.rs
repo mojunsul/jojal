@@ -569,7 +569,12 @@ fn print_event(ev: CallEvent) -> Option<Result<()>> {
         CallEvent::Chat { name, text } => println!("[{name}] {text}"),
         CallEvent::RemoteAudio { .. }
         | CallEvent::RemoteShareAudio { .. }
-        | CallEvent::RemoteVideo { .. } => {}
+        | CallEvent::RemoteVideo { .. }
+        | CallEvent::RemoteCameraVideo { .. } => {}
+        CallEvent::RemoteCamera { name, on: true } => println!("📷 {name} 님이 카메라를 켰어요"),
+        CallEvent::RemoteCamera { name, .. } => println!("{name} 님이 카메라를 껐어요"),
+        CallEvent::CameraStopped { problem: Some(p) } => println!("⚠️  카메라가 멈췄어요: {p}"),
+        CallEvent::CameraStopped { .. } => println!("카메라를 껐어요"),
         CallEvent::RemoteShare { name, sharing } => {
             if sharing {
                 println!("🖥️  {name} 님이 화면 공유를 시작했어요");
@@ -724,6 +729,9 @@ mod tests {
         assert!(parse("group-bench --peers 8").is_ok());
         assert!(parse("group-bench --peers 1").is_err());
         assert!(parse("group-bench --peers 9").is_err());
+        assert!(parse("group-bench --cameras 5 --face-height 180").is_ok());
+        assert!(parse("group-bench --cameras 9").is_err());
+        assert!(parse("group-bench --face-height 721").is_err());
     }
 
     #[tokio::test]

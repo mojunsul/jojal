@@ -11,9 +11,11 @@
 use libwebrtc::peer_connection_factory::PeerConnectionFactory;
 use libwebrtc::rtp_parameters::{DegradationPreference, RtpCodecCapability, RtpCodecParameters};
 use libwebrtc::rtp_sender::VideoEncoderBackend;
-use libwebrtc::stats::{QualityLimitationReason, RtcStats};
+use libwebrtc::stats::{OutboundRtpStats, QualityLimitationReason, RtcStats};
 use libwebrtc::video_codec::VideoCodec;
 use libwebrtc::MediaType;
+
+use crate::call::CAMERA_TRACK;
 
 /// 화면 공유 코덱 고르기.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -116,6 +118,12 @@ impl StartFloor {
     /// 바닥을 걸었다.
     pub fn begin(&mut self, now: std::time::Instant) {
         self.until = Some(now + START_FLOOR_FOR);
+    }
+
+    /// 아직 걸려 있는지 (시험용)
+    #[cfg(test)]
+    pub(crate) fn pending(&self) -> bool {
+        self.until.is_some()
     }
 
     /// 풀 때가 됐으면 `true`를 한 번만 돌려준다.
@@ -474,6 +482,24 @@ pub(crate) fn sending_codec(
         .map(|c| c.payload_type)
 }
 
+/// 내 카메라를 보낼 코덱의 페이로드 번호. 하드웨어 H.264가 있으면 그것, 없으면 VP8.
+///
+/// VP8은 30fps를 가장 적은 CPU로 지킨다. 소프트웨어 H.264(OpenH264)는 장을 건너뛰고, VP9는 친구마다
+/// 따로 압축하기에 무겁다. 코덱을 정하지 못하면 `None`(협상한 첫 코덱).
+pub(crate) fn camera_codec(info: &EncoderInfo, negotiated: &[RtpCodecParameters]) -> Option<u8> {
+    let find = |name: &str| {
+        negotiated
+            .iter()
+            .find(|c| c.mime_type.eq_ignore_ascii_case(name))
+            .map(|c| c.payload_type)
+    };
+    let hardware = info.hardware.iter().any(|c| c == "H264");
+    hardware
+        .then(|| find("video/H264"))
+        .flatten()
+        .or_else(|| find("video/VP8"))
+}
+
 /// 받을 수 있는 영상 코덱 목록.
 pub(crate) fn receiver_video_codecs(factory: &PeerConnectionFactory) -> Vec<RtpCodecCapability> {
     factory
@@ -529,6 +555,10 @@ pub struct CallStats {
     pub video_send: Option<VideoSendStats>,
     /// 받는 화면
     pub video_recv: Option<VideoRecvStats>,
+    /// 내가 보내는 카메라 (켠 적이 없으면 비어 있을 수 있다)
+    pub camera_send: Option<VideoSendStats>,
+    /// 받는 카메라
+    pub camera_recv: Option<VideoRecvStats>,
     /// 혼잡 제어가 잰 이 연결의 업로드 여유 (bps)
     pub available_outgoing_bps: Option<f64>,
     /// 왕복 시간 (밀리초)
@@ -651,6 +681,7 @@ pub(crate) struct StatsHistory {
     /// 보내는 영상 스트림별로 지금까지 압축한 장 수, 걸린 시간 합(초), 양자화 값 합
     encoded: std::collections::HashMap<String, (u32, f64, u64)>,
     recv: Option<(i64, u64)>,
+    camera_recv: Option<(i64, u64)>,
 }
 
 /// 비트레이트를 계산하려고 기억해 두는 지난 측정.
@@ -701,7 +732,13 @@ fn rate(prev: &mut Option<(i64, u64)>, ts_us: i64, bytes: u64) -> f64 {
 }
 
 /// libwebrtc 통계에서 화면 공유에 필요한 숫자만 뽑는다.
-pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallStats {
+///
+/// `camera`는 카메라 영상 자리의 이름(mid)이다. 나머지 영상은 화면이다.
+pub(crate) fn summarize(
+    stats: &[RtcStats],
+    camera: Option<&str>,
+    history: &mut StatsHistory,
+) -> CallStats {
     let codec_of = |id: &str| {
         stats
             .iter()
@@ -713,14 +750,18 @@ pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallS
     };
     let mut out = CallStats::default();
     // 보내는 영상 스트림이 둘 이상이면(예: 멈춘 옛 스트림) 쓰는 중인 스트림, 그중 많이 보낸 쪽을 본다.
-    let send = stats
-        .iter()
-        .filter_map(|s| match s {
-            RtcStats::OutboundRtp(o) if o.stream.kind == "video" => Some(o),
-            _ => None,
-        })
-        .max_by_key(|o| (o.outbound.active, o.sent.bytes_sent));
-    if let Some(o) = send {
+    let is_camera = |mid: &str| camera == Some(mid);
+    let best = |face: bool| {
+        stats
+            .iter()
+            .filter_map(|s| match s {
+                RtcStats::OutboundRtp(o) if o.stream.kind == "video" => Some(o),
+                _ => None,
+            })
+            .filter(|o| is_camera(&o.outbound.mid) == face)
+            .max_by_key(|o| (o.outbound.active, o.sent.bytes_sent))
+    };
+    let mut sent = |o: &OutboundRtpStats| {
         let limited_by = match o.outbound.quality_limitation_reason {
             QualityLimitationReason::None => "",
             QualityLimitationReason::Bandwidth => "대역폭",
@@ -739,7 +780,7 @@ pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallS
         );
         let before = history.encoded.insert(o.rtc.id.clone(), now);
         let (encode_ms, qp) = per_frame(before.unwrap_or_default(), now);
-        out.video_send = Some(VideoSendStats {
+        VideoSendStats {
             encode_ms,
             qp,
             width: o.outbound.frame_width,
@@ -752,18 +793,27 @@ pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallS
             hardware: o.outbound.power_efficient_encoder,
             limited_by: limited_by.into(),
             codec: codec_of(&o.stream.codec_id),
-        });
-    }
+        }
+    };
+    let (screen, face) = (best(false), best(true));
+    out.video_send = screen.map(&mut sent);
+    out.camera_send = face.map(&mut sent);
+    let face_id = face.map(|o| o.rtc.id.as_str());
     let mut local_candidate_id = None;
     let mut remote_candidate_id = None;
     for s in stats {
         match s {
             RtcStats::InboundRtp(i) if i.stream.kind == "video" => {
-                out.video_recv = Some(VideoRecvStats {
+                let (slot, before) = if is_camera(&i.inbound.mid) {
+                    (&mut out.camera_recv, &mut history.camera_recv)
+                } else {
+                    (&mut out.video_recv, &mut history.recv)
+                };
+                *slot = Some(VideoRecvStats {
                     width: i.inbound.frame_width,
                     height: i.inbound.frame_height,
                     fps: i.inbound.frames_per_second,
-                    bitrate_bps: rate(&mut history.recv, i.rtc.timestamp, i.inbound.bytes_received),
+                    bitrate_bps: rate(before, i.rtc.timestamp, i.inbound.bytes_received),
                     decoder: i.inbound.decoder_implementation.clone(),
                     hardware: i.inbound.power_efficient_decoder,
                     frames_dropped: i.inbound.frames_dropped,
@@ -782,8 +832,11 @@ pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallS
                 local_candidate_id = Some(p.local_candidate_id.clone());
                 remote_candidate_id = Some(p.remote_candidate_id.clone());
             }
-            // 받는 쪽이 알려 준 내 화면의 손실 (소리는 보지 않는다)
-            RtcStats::RemoteInboundRtp(r) if r.stream.kind == "video" => {
+            // 받는 쪽이 알려 준 내 화면의 손실 (소리와 카메라는 보지 않는다)
+            RtcStats::RemoteInboundRtp(r)
+                if r.stream.kind == "video"
+                    && face_id != Some(r.remote_inbound.local_id.as_str()) =>
+            {
                 out.loss_pct = Some(r.remote_inbound.fraction_lost * 100.0);
             }
             _ => {}
@@ -816,9 +869,10 @@ pub(crate) fn summarize(stats: &[RtcStats], history: &mut StatsHistory) -> CallS
 ///
 /// 화면을 보내는 중에 혼잡 제어가 인코더에 준 목표가 `cap_bps`의 70%보다 낮거나 libwebrtc가
 /// 대역폭 때문에 화질을 낮추고 있으면 `video_limited`. 공유를 막 시작하면 목표가 낮게 시작하므로
-/// 부르는 쪽이 몇 초 이어지는지 본다.
+/// 부르는 쪽이 몇 초 이어지는지 본다. 카메라(`camera` 자리)가 흐린 것은 세지 않는다.
 pub(crate) fn link_sample(
     stats: &[RtcStats],
+    camera: Option<&str>,
     history: &mut Option<(i64, u64)>,
     cap_bps: f64,
 ) -> Option<crate::relay::LinkSample> {
@@ -840,12 +894,18 @@ pub(crate) fn link_sample(
     let source_fps = stats
         .iter()
         .filter_map(|s| match s {
-            RtcStats::MediaSource(m) if m.source.kind == "video" => Some(m.video.frames_per_second),
+            RtcStats::MediaSource(m)
+                if m.source.kind == "video" && m.source.track_identifier != CAMERA_TRACK =>
+            {
+                Some(m.video.frames_per_second)
+            }
             _ => None,
         })
         .fold(0.0_f64, f64::max);
     let video_limited = stats.iter().any(|s| match s {
-        RtcStats::OutboundRtp(o) if o.stream.kind == "video" && o.outbound.active => {
+        RtcStats::OutboundRtp(o)
+            if o.stream.kind == "video" && o.outbound.active && camera != Some(&o.outbound.mid) =>
+        {
             let out = &o.outbound;
             out.quality_limitation_reason == QualityLimitationReason::Bandwidth
                 || (out.target_bitrate > 0.0
@@ -1273,6 +1333,7 @@ mod tests {
                 outbound("a", 1_000_000, 0, true),
                 outbound("b", 1_000_000, 900_000, false),
             ],
+            None,
             &mut h,
         );
         assert!(!first.video_send.unwrap().bitrate_known);
@@ -1282,6 +1343,7 @@ mod tests {
                 outbound("a", 2_000_000, 375_000, true),
                 outbound("b", 2_000_000, 900_000, false),
             ],
+            None,
             &mut h,
         )
         .video_send
@@ -1294,6 +1356,7 @@ mod tests {
                 outbound("a", 2_000_000, 375_000, true),
                 outbound("b", 2_000_000, 900_000, false),
             ],
+            None,
             &mut h,
         )
         .video_send
@@ -1305,6 +1368,7 @@ mod tests {
                 outbound("b", 3_000_000, 900_000, false),
                 outbound("a", 3_000_000, 750_000, true),
             ],
+            None,
             &mut h,
         )
         .video_send
@@ -1497,7 +1561,7 @@ mod tests {
                 r#"[{{"type":"outbound-rtp","id":"o1","timestamp":{frames},"kind":"video",
                 "framesEncoded":{frames},"totalEncodeTime":{secs},"qpSum":{qp},"active":true}}]"#
             ));
-            let v = summarize(&s, &mut history).video_send.unwrap();
+            let v = summarize(&s, None, &mut history).video_send.unwrap();
             (v.encode_ms.map(f64::round), v.qp)
         };
         assert_eq!(read(100, 1.0, 3500), (Some(10.0), Some(35.0)));
@@ -1509,8 +1573,12 @@ mod tests {
     #[test]
     fn call_numbers_are_picked_out() {
         let mut history = StatsHistory::default();
-        summarize(&call_stats(1_000_000, 0, "none"), &mut history);
-        let s = summarize(&call_stats(2_000_000, 250_000, "bandwidth"), &mut history);
+        summarize(&call_stats(1_000_000, 0, "none"), None, &mut history);
+        let s = summarize(
+            &call_stats(2_000_000, 250_000, "bandwidth"),
+            None,
+            &mut history,
+        );
         assert_eq!(
             s.video_send,
             Some(VideoSendStats {
@@ -1605,7 +1673,11 @@ mod tests {
     #[test]
     fn reasons_are_in_plain_words() {
         for (reason, shown) in [("none", ""), ("cpu", "CPU"), ("other", "기타")] {
-            let s = summarize(&call_stats(1, 0, reason), &mut StatsHistory::default());
+            let s = summarize(
+                &call_stats(1, 0, reason),
+                None,
+                &mut StatsHistory::default(),
+            );
             assert_eq!(s.video_send.unwrap().limited_by, shown);
         }
     }
@@ -1613,13 +1685,13 @@ mod tests {
     #[test]
     fn lines_leave_out_what_is_unknown() {
         assert_eq!(
-            summarize(&[], &mut StatsHistory::default()),
+            summarize(&[], None, &mut StatsHistory::default()),
             CallStats::default()
         );
         let pair = stats(
             r#"[{"type":"candidate-pair","id":"p","nominated":true,"localCandidateId":"x"}]"#,
         );
-        let s = summarize(&pair, &mut StatsHistory::default());
+        let s = summarize(&pair, None, &mut StatsHistory::default());
         assert_eq!(s, CallStats::default(), "0은 모르는 값이다");
         assert_eq!((s.send_line(), s.recv_line()), (None, None));
         let mut s = CallStats {
@@ -1656,12 +1728,24 @@ mod tests {
     #[test]
     fn link_is_sampled_from_the_chosen_pair() {
         let mut history = None;
-        assert!(link_sample(&[], &mut history, 3e6).is_none());
-        link_sample(&call_stats(1_000_000, 0, "none"), &mut history, 3e6).unwrap();
-        let s = link_sample(&call_stats(2_000_000, 125_000, "none"), &mut history, 3e6).unwrap();
+        assert!(link_sample(&[], None, &mut history, 3e6).is_none());
+        link_sample(&call_stats(1_000_000, 0, "none"), None, &mut history, 3e6).unwrap();
+        let s = link_sample(
+            &call_stats(2_000_000, 125_000, "none"),
+            None,
+            &mut history,
+            3e6,
+        )
+        .unwrap();
         assert_eq!((s.available_bps, s.sent_bps), (4_200_000.0, 1_000_000.0));
         assert!(s.relayed && !s.video_limited);
-        let s = link_sample(&call_stats(3_000_000, 0, "bandwidth"), &mut history, 3e6).unwrap();
+        let s = link_sample(
+            &call_stats(3_000_000, 0, "bandwidth"),
+            None,
+            &mut history,
+            3e6,
+        )
+        .unwrap();
         assert!(s.video_limited);
     }
 
@@ -1687,12 +1771,116 @@ mod tests {
                 {{"type":"outbound-rtp","id":"o","kind":"video","active":{active},
                   "targetBitrate":{target:.1},"framesPerSecond":{sent_fps:.1}}}]"#
             ));
-            let got = link_sample(&s, &mut None, 1e6).unwrap();
+            let got = link_sample(&s, None, &mut None, 1e6).unwrap();
             assert!(!got.relayed, "고르지 않은 후보가 TURN인 것은 상관없다");
             assert_eq!(
                 got.video_limited, limited,
                 "{target} {sent_fps}/{source_fps} {active}"
             );
         }
+    }
+
+    /// 화면과 카메라를 함께 주고받는 연결. 카메라가 화면보다 많이 오간다.
+    fn screen_and_camera(time_us: u64, screen: &str, camera: &str) -> Vec<RtcStats> {
+        let s = format!(
+            r#"[
+            {{"type":"candidate-pair","id":"p","nominated":true,"timestamp":{time_us}}},
+            {{"type":"media-source","id":"ms","kind":"video","trackIdentifier":"jojal-screen",
+              "framesPerSecond":60.0}},
+            {{"type":"media-source","id":"mc","kind":"video","trackIdentifier":"jojal-camera",
+              "framesPerSecond":30.0}},
+            {{"type":"outbound-rtp","id":"oc","kind":"video","mid":"3","active":true,
+              "timestamp":{time_us},"bytesSent":900000,"frameWidth":640,"frameHeight":360,
+              "framesPerSecond":29.0,{camera}}},
+            {{"type":"outbound-rtp","id":"os","kind":"video","mid":"1","active":true,
+              "timestamp":{time_us},"bytesSent":1000,"frameWidth":1920,"frameHeight":1080,
+              "framesPerSecond":60.0,{screen}}},
+            {{"type":"inbound-rtp","id":"is","kind":"video","mid":"1",
+              "timestamp":{time_us},"bytesReceived":{time_us},"frameWidth":1280,"frameHeight":720}},
+            {{"type":"inbound-rtp","id":"ic","kind":"video","mid":"3",
+              "timestamp":{time_us},"bytesReceived":{},"frameWidth":320,"frameHeight":180}},
+            {{"type":"remote-inbound-rtp","id":"rs","kind":"video","localId":"os","fractionLost":0.01}},
+            {{"type":"remote-inbound-rtp","id":"rc","kind":"video","localId":"oc","fractionLost":0.5}}]"#,
+            time_us / 4
+        );
+        stats(&s)
+    }
+
+    /// 카메라 영상 자리
+    const FACE: Option<&str> = Some("3");
+    const FINE: &str = r#""qualityLimitationReason":"none""#;
+    const SHORT: &str = r#""qualityLimitationReason":"bandwidth""#;
+
+    #[test]
+    fn screen_and_camera_are_counted_apart() {
+        let mut h = StatsHistory::default();
+        summarize(&screen_and_camera(1_000_000, FINE, FINE), FACE, &mut h);
+        let s = summarize(&screen_and_camera(2_000_000, FINE, FINE), FACE, &mut h);
+        let height = |v: Option<VideoSendStats>| v.unwrap().height;
+        assert_eq!((height(s.video_send), height(s.camera_send)), (1080, 360));
+        let (screen, face) = (s.video_recv.unwrap(), s.camera_recv.unwrap());
+        assert_eq!((screen.height, face.height), (720, 180));
+        assert_eq!((screen.bitrate_bps, face.bitrate_bps), (8e6, 2e6));
+        assert_eq!(s.loss_pct, Some(1.0), "화면의 손실만 본다");
+        // 순서가 바뀌어도 같다
+        let mut turned = screen_and_camera(3_000_000, FINE, FINE);
+        turned.reverse();
+        let s = summarize(&turned, FACE, &mut h);
+        assert_eq!((height(s.video_send), height(s.camera_send)), (1080, 360));
+        assert_eq!(s.video_recv.unwrap().height, 720);
+        assert_eq!(s.loss_pct, Some(1.0));
+        // 화면만, 카메라만
+        let only = |id: &str| -> Vec<RtcStats> {
+            let keep = |s: &RtcStats| match s {
+                RtcStats::OutboundRtp(o) => o.rtc.id == id,
+                RtcStats::InboundRtp(_) => false,
+                _ => true,
+            };
+            let mut all = screen_and_camera(1, FINE, FINE);
+            all.retain(keep);
+            all
+        };
+        let s = summarize(&only("os"), FACE, &mut StatsHistory::default());
+        assert!(s.camera_send.is_none() && s.camera_recv.is_none() && s.video_send.is_some());
+        let s = summarize(&only("oc"), FACE, &mut StatsHistory::default());
+        assert!(s.video_send.is_none() && s.camera_send.is_some());
+    }
+
+    #[test]
+    fn the_camera_uses_the_lightest_codec() {
+        let codecs = negotiated(&[("VP9", 98, "0"), ("H264", 102, ""), ("VP8", 96, "")]);
+        let soft = info(&["VP8", "VP9", "H264"]);
+        let mac = EncoderInfo {
+            hardware: vec!["H264".into()],
+            ..soft.clone()
+        };
+        assert_eq!(camera_codec(&soft, &codecs), Some(96));
+        assert_eq!(camera_codec(&mac, &codecs), Some(102));
+        let no_h264 = negotiated(&[("VP9", 98, "0"), ("VP8", 96, "")]);
+        assert_eq!(camera_codec(&mac, &no_h264), Some(96));
+        assert_eq!(camera_codec(&soft, &negotiated(&[("VP9", 98, "0")])), None);
+    }
+
+    #[test]
+    fn a_blurry_face_is_not_a_blurry_screen() {
+        let limited = |screen, camera| {
+            let s = screen_and_camera(1_000_000, screen, camera);
+            link_sample(&s, FACE, &mut None, 3e6).unwrap().video_limited
+        };
+        assert!(!limited(FINE, SHORT));
+        assert!(limited(SHORT, FINE));
+        // 카메라가 도는 fps를 화면이 못 낸다고 보지 않는다
+        let slow = r#""qualityLimitationReason":"none","targetBitrate":1.0"#;
+        assert!(!limited(slow, slow));
+        let mut still = screen_and_camera(1_000_000, slow, slow);
+        for s in &mut still {
+            match s {
+                RtcStats::MediaSource(m) if m.rtc.id == "ms" => m.video.frames_per_second = 2.0,
+                RtcStats::OutboundRtp(o) if o.rtc.id == "os" => o.outbound.frames_per_second = 2.0,
+                _ => {}
+            }
+        }
+        let got = link_sample(&still, FACE, &mut None, 3e6).unwrap();
+        assert!(!got.video_limited, "멈춘 화면은 모자란 것이 아니다");
     }
 }

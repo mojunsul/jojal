@@ -6,6 +6,8 @@
 //!
 //! 운영체제에서 카메라를 읽는 일은 `jojal-camera` 크레이트가 한다.
 
+pub mod plan;
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -188,7 +190,6 @@ impl Camera {
     }
 
     /// 찍은 장면을 통화로도 보낸다. 멈췄을 때의 알림도 통화가 받는다.
-    #[allow(dead_code)]
     pub(crate) fn send_to(
         &self,
         source: NativeVideoSource,

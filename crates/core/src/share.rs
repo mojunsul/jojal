@@ -77,6 +77,10 @@ pub(crate) enum ControlMessage {
     /// 공유하는 사람이 시청자에게: 신호가 약해서 이 세로 픽셀로 낮춰 보낸다 (`None`이면 원래대로).
     /// 옛 앱은 모르는 종류라 버린다.
     ShareLowered { height: Option<u32> },
+    /// 카메라를 켜거나 끔. 옛 앱은 모르는 종류라 버린다.
+    Camera { on: bool },
+    /// 카메라를 보는 사람이 켠 사람에게: 이 세로 크기로 보내 달라 (0이면 보내지 말라)
+    CameraWant { height: u32 },
 }
 
 impl ControlMessage {
@@ -423,6 +427,11 @@ mod tests {
             ),
             (C::ProbeRequest, r#"{"type":"probe_request"}"#),
             (C::Bye, r#"{"type":"bye"}"#),
+            (C::Camera { on: true }, r#"{"type":"camera","on":true}"#),
+            (
+                C::CameraWant { height: 360 },
+                r#"{"type":"camera_want","height":360}"#,
+            ),
             (
                 C::ProbeStart { bytes: 5 },
                 r#"{"type":"probe_start","bytes":5}"#,

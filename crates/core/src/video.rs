@@ -502,9 +502,11 @@ impl FacePattern {
             (sum / (side * side) as u32) as u8
         };
         let seen = (mean(u, su), mean(v, sv));
+        // 작게 압축하면 색이 꽤 달라진다. 사람끼리는 24 넘게 떨어져 있다.
+        const NEAR: u8 = 10;
         (0..8).find(|person| {
             let (u, v) = tint(*person);
-            seen.0.abs_diff(u) <= 5 && seen.1.abs_diff(v) <= 5
+            seen.0.abs_diff(u) <= NEAR && seen.1.abs_diff(v) <= NEAR
         })
     }
 }
