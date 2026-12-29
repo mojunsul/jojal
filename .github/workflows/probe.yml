@@ -1,0 +1,50 @@
+name: 깨 보기 (확인용)
+on:
+  push:
+    branches: [probe/one-sharer]
+permissions:
+  contents: read
+jobs:
+  mutate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - t1 t2 t3 t4 t5 t6 t7 t8 t9 t10 t11 s1
+          - e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e11 e12
+          - e13 e14 e15 e16 e17 e18 e19 e20 e21 e22 e23 e24
+          - e25 e26 e27 e28 e29 e30 e31 e32 e33 e34 e35 n1 n3
+          - a1 a2 a3 a4 a5 a6 a7
+          - a8 a9 a10 a11 a12 a13
+          - pictures
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: probe
+          save-if: false
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libglib2.0-dev libx11-dev libxext-dev libxkbcommon-dev libxkbcommon-x11-0 libfontconfig1-dev libegl1 libgl1-mesa-dri xvfb fonts-noto-cjk
+          wget -q https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 21
+          echo "CC=clang-21" >> "$GITHUB_ENV"
+          echo "CXX=clang++-21" >> "$GITHUB_ENV"
+      - if: matrix.part != 'pictures'
+        run: python3 probe/mut.py ${{ matrix.part }}
+      - if: matrix.part == 'pictures'
+        run: |
+          cargo build -p jojal-app
+          mkdir -p out
+          for s in watch-taken full-taken watch; do
+            xvfb-run -a -s "-screen 0 1920x1080x24" timeout 60 target/debug/jojal-app --home "$RUNNER_TEMP/j" --sample $s --snapshot out/$s.bmp || true
+          done
+          ls -l out
+      - if: matrix.part == 'pictures'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pictures
+          path: out
