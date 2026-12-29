@@ -81,6 +81,9 @@ pub(crate) enum ControlMessage {
     Camera { on: bool },
     /// 카메라를 보는 사람이 켠 사람에게: 이 세로 크기로 보내 달라 (0이면 보내지 말라)
     CameraWant { height: u32 },
+    /// 공유하는 사람이 시청자에게: 화면과 함께 소리를 보낸다 (`on`). `Share`보다 먼저 보내고,
+    /// 도중에 바뀌면 다시 보낸다. 옛 앱은 모르는 종류라 버린다.
+    ShareSound { on: bool },
 }
 
 impl ControlMessage {
@@ -257,6 +260,12 @@ impl LocalShare {
                 on_problem(reason);
             }
         }
+    }
+
+    /// 이 공유가 소리와 함께 가는지 (첫 화면을 찍기 전이면 갈 예정인지).
+    pub(crate) fn has_audio(&self) -> bool {
+        let wanted = self.audio_wanted.lock().unwrap_or_else(|e| e.into_inner());
+        wanted.is_some() || self.sending_audio()
     }
 
     /// 공유 소리를 녹음해 보내고 있는지.
