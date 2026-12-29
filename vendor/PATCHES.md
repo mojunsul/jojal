@@ -10,6 +10,7 @@ M5 화면 공유 포워딩에서 포워더가 받은 화면을 **풀지 않고**
 | webrtc-sys | 0.4.2 | `src/peer_connection.cpp`의 `~PeerConnection`에서 먼저 `Close()` |
 | webrtc-sys | 0.4.2 | `src/desktop_capturer.cpp`: Windows에서 캡처기를 처음 만들 때 `CoIncrementMTAUsage` |
 | webrtc-sys | 0.4.2 | `src/rtp_parameters.rs`, `src/rtp_parameters.cpp`: 인코딩마다 보낼 코덱(`codec_payload_type`) |
+| webrtc-sys | 0.4.2 | `src/objc_video_factory.mm`: Mac의 H.264 인코더를 저지연 방식으로 켜고 High 프로파일로 (`VTCompressionSessionCreate`, `JojalVideoEncoderFactory`) |
 | libwebrtc | 0.5.2 | `src/rtp_parameters.rs`, `src/native/rtp_parameters.rs`: 위 값을 `RtpEncodingParameters::codec_payload_type`으로, `RtpCodecParameters::parameters`를 공개 |
 | webrtc-sys | 0.4.2 | `include/livekit/audio_track.h`, `src/audio_track.cpp`, `src/audio_track.rs`: `AudioTrack::set_volume` |
 | libwebrtc | 0.5.2 | `src/audio_track.rs`, `src/native/audio_track.rs`: 위 함수를 `RtcAudioTrack::set_volume`으로 |
@@ -38,6 +39,10 @@ M5 화면 공유 포워딩에서 포워더가 받은 화면을 **풀지 않고**
 - `set_volume`: 받은 소리 트랙 하나를 이 컴퓨터에서 들려줄 크기 (`webrtc::AudioSourceInterface::SetVolume`, 0~10).
   libwebrtc가 받은 소리를 섞기 전에 곱하므로 다른 트랙은 그대로다. 공유 소리 크기를 바꿀 때 쓴다(#209).
   받은 소리를 꺼내 가는 쪽(`NativeAudioStream`)은 곱하기 전의 소리를 받는다.
+- `VTCompressionSessionCreate`: libwebrtc가 여는 VideoToolbox 방식은 화면이 멈춰도 남는 업로드를 쓰지 않아 흐린 채로
+  머문다. 저지연 방식(화상 통화용)은 한 장마다 목표에 맞춰 쓰므로 바로 또렷해진다 (#220). libwebrtc는 미리 빌드된
+  라이브러리라 고칠 수 없어, 이 함수를 우리 파일에 같은 이름으로 두고 방식만 더한 뒤 시스템 함수를 부른다. 그 방식으로
+  못 열면 원래대로 연다. `cargo test -p jojal-core --test screen_share a_still_screen`이 Mac에서 지킨다.
 
 보내는 쪽(인코더 없이 받은 프레임을 그대로 보내기)은 고치지 않았다. libwebrtc 0.5.2에 이미 있다:
 `NativeVideoSource::new_encoded`, `VideoEncoderBackend::PreEncoded`.
