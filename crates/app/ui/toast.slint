@@ -5,28 +5,11 @@ import { Head } from "birds.slint";
 import { Btn, BtnKind } from "widgets.slint";
 import { NoticeItem } from "data.slint";
 
-export component CallToast inherits Window {
-    // 걸려 온 전화들. 여러 통이면 아래로 쌓인다.
+// 걸려 온 전화들. 여러 통이면 아래로 쌓인다.
+export component CallRows inherits Rectangle {
     in property <[NoticeItem]> calls;
-    // 운영체제가 모서리를 둥글게 해 주지 않아 직접 그려야 하는지 (Mac)
-    in property <bool> draws-corners;
     callback answer(string, bool);
 
-    title: "전화 왔어요";
-    icon: @image-url("../assets/icon.png");
-    no-frame: true;
-    always-on-top: true;
-    width: 336px;
-    height: 62px * max(1, root.calls.length);
-    background: root.draws-corners ? transparent : Theme.pop;
-    default-font-size: Theme.body;
-
-    Rectangle {
-        background: Theme.pop;
-        border-color: Theme.edge;
-        border-width: root.draws-corners ? 1px : 0px;
-        border-radius: root.draws-corners ? 12px : 0px;
-    }
     for call[i] in root.calls: Rectangle {
         y: i * 62px;
         height: 62px;
@@ -88,5 +71,33 @@ export component CallToast inherits Window {
                 }
             }
         }
+    }
+}
+
+export component CallToast inherits Window {
+    // 걸려 온 전화들. 여러 통이면 아래로 쌓인다.
+    in property <[NoticeItem]> calls;
+    // 운영체제가 모서리를 둥글게 해 주지 않아 직접 그려야 하는지 (Mac)
+    in property <bool> draws-corners;
+    callback answer(string, bool);
+
+    title: "전화 왔어요";
+    icon: @image-url("../assets/icon.png");
+    no-frame: true;
+    always-on-top: true;
+    width: 336px;
+    height: 62px * max(1, root.calls.length);
+    background: root.draws-corners ? transparent : Theme.pop;
+    default-font-size: Theme.body;
+
+    Rectangle {
+        background: Theme.pop;
+        border-color: Theme.edge;
+        border-width: root.draws-corners ? 1px : 0px;
+        border-radius: root.draws-corners ? 12px : 0px;
+    }
+    CallRows {
+        calls: root.calls;
+        answer(id, yes) => { root.answer(id, yes); }
     }
 }

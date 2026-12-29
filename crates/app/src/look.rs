@@ -14,7 +14,7 @@ fn hex(c: Color) -> String {
 }
 
 /// WCAG 2의 밝기 차이 (1~21).
-fn contrast(a: Color, b: Color) -> f64 {
+pub fn contrast(a: Color, b: Color) -> f64 {
     let light = |c: Color| {
         let part = |v: u8| {
             let v = f64::from(v) / 255.0;
