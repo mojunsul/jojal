@@ -243,6 +243,8 @@ fn i_see_myself_before_anyone_else_does() {
         wait_until("이어서 찍힘", || camera.frames() > before + 2);
         assert!(r.w.get_camera_on() && r.w.get_any_camera());
         assert_eq!(find_all(&r.w, "나, 카메라 켬").len(), 1);
+        gpu_video::clear(&r.w, Place::Face(0));
+        wait_until("이어서 보임", || picture_size(&r.w, 0) == (640, 360));
 
         // 켜져 있으면 한 번 눌러 끈다
         find(&r.w, "카메라 끄기").invoke_accessible_default_action();
@@ -307,6 +309,52 @@ fn another_camera_is_remembered() {
             (r.w.get_camera_index(), r.w.get_camera_problem().as_str()),
             (0, "")
         );
+    });
+}
+
+#[test]
+fn a_camera_that_is_gone_gives_way_to_the_first_one() {
+    on_ui(|| {
+        let r = rig(FAKE);
+        AppSettings {
+            camera: "id-뽑힘".into(),
+            ..AppSettings::default()
+        }
+        .save(&r.dir.0);
+        r.w.invoke_toggle_camera();
+        r.ready();
+        assert_eq!(r.w.get_camera_index(), 0);
+    });
+}
+
+#[test]
+fn late_news_of_an_earlier_camera_is_dropped() {
+    static OPENING: AtomicU32 = AtomicU32::new(0);
+    static GO_ON: AtomicU32 = AtomicU32::new(0);
+    fn slow(id: Option<String>) -> Result<CameraTarget, CameraProblem> {
+        if id.as_deref() == Some("id-막힘") {
+            OPENING.store(1, Ordering::SeqCst);
+            while GO_ON.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+        }
+        target(id)
+    }
+    on_ui(|| {
+        let r = rig(Source {
+            target: slow,
+            ..FAKE
+        });
+        r.w.invoke_toggle_camera();
+        r.ready();
+        r.w.invoke_pick_camera(2);
+        wait_until("여는 중", || OPENING.load(Ordering::SeqCst) == 1);
+        // 여는 사이에 다른 카메라를 고른다
+        r.w.invoke_pick_camera(1);
+        GO_ON.store(1, Ordering::SeqCst);
+        r.ready();
+        assert_eq!(r.w.get_camera_problem(), "");
+        assert_eq!(r.w.get_camera_index(), 1);
     });
 }
 

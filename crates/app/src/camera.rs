@@ -226,7 +226,7 @@ pub fn seat(w: &AppWindow) {
     update(w.get_sitting(), sitting, |m| w.set_sitting(m));
 }
 
-/// 달라진 줄만 바꾼다. 목록을 통째로 바꾸면 열어 둔 메뉴가 닫힌다.
+/// 같은 사람들이면 줄마다 바꾼다. 목록을 통째로 바꾸면 열어 둔 메뉴가 닫힌다.
 fn update(old: ModelRc<PeerItem>, people: Vec<PeerItem>, replace: impl FnOnce(ModelRc<PeerItem>)) {
     let Some(model) = old.as_any().downcast_ref::<VecModel<PeerItem>>() else {
         replace(ModelRc::new(VecModel::from(people)));
@@ -239,9 +239,7 @@ fn update(old: ModelRc<PeerItem>, people: Vec<PeerItem>, replace: impl FnOnce(Mo
         return;
     }
     for (i, person) in people.into_iter().enumerate() {
-        if model.row_data(i).as_ref() != Some(&person) {
-            model.set_row_data(i, person);
-        }
+        model.set_row_data(i, person);
     }
 }
 
@@ -438,16 +436,18 @@ impl Desk {
     /// 내 모습 한 장을 그려도 되는지. 켜는 창에서는 첫 장이 오면 켜기 단추가 살아난다.
     fn shows_me(&self, w: &AppWindow, number: u64) -> bool {
         let look = lock(&self.look);
-        let ready = look.number == number && look.camera.is_some();
-        let now = look.number == number;
-        drop(look);
-        if w.get_camera_sheet_open() {
-            if ready && !w.get_camera_ready() {
-                w.set_camera_ready(true);
-            }
-            return ready;
+        if look.number != number {
+            return false;
         }
-        now && w.get_camera_on()
+        let opened = look.camera.is_some();
+        drop(look);
+        if !w.get_camera_sheet_open() {
+            return w.get_camera_on();
+        }
+        if opened {
+            w.set_camera_ready(true);
+        }
+        opened
     }
 
     /// 켜지 못했거나, 친구에게 보이기 전에 멈췄다.
