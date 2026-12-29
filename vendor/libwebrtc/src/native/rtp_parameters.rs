@@ -155,6 +155,9 @@ impl From<sys_rp::ffi::RtpEncodingParameters> for RtpEncodingParameters {
                 .has_scale_resolution_down_by
                 .then_some(value.scale_resolution_down_by),
             scalability_mode: value.has_scalability_mode.then_some(value.scalability_mode),
+            codec_payload_type: value
+                .has_codec_payload_type
+                .then_some(value.codec_payload_type as u8),
             has_ssrc: value.has_ssrc,
             ssrc: value.ssrc,
         }
@@ -314,6 +317,8 @@ impl From<RtpEncodingParameters> for sys_rp::ffi::RtpEncodingParameters {
             num_temporal_layers: 0,
             has_scalability_mode: value.scalability_mode.is_some(),
             scalability_mode: value.scalability_mode.unwrap_or_default(),
+            has_codec_payload_type: value.codec_payload_type.is_some(),
+            codec_payload_type: value.codec_payload_type.unwrap_or_default().into(),
             has_ssrc: value.has_ssrc,
             ssrc: value.ssrc,
         }

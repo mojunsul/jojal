@@ -28,7 +28,7 @@ use libwebrtc::desktop_capturer::{
 use libwebrtc::native::yuv_helper;
 use libwebrtc::video_frame::{I420Buffer, VideoBuffer};
 
-use crate::video::TestPattern;
+use crate::video::{MovingWindow, TestPattern};
 
 /// 무엇을 찍을 수 있는 대상의 종류.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -77,6 +77,8 @@ pub enum CaptureTarget {
     Picker,
     /// 실제 화면 대신 움직이는 시험 영상 (자동 테스트, CI용)
     TestPattern { width: u32, height: u32 },
+    /// 바탕 화면 위에서 창을 계속 끄는 시험 영상. 화면이 크게 움직일 때를 잴 때 쓴다 (#199)
+    MovingWindow { width: u32, height: u32 },
 }
 
 impl CaptureTarget {
@@ -89,6 +91,9 @@ impl CaptureTarget {
             CaptureTarget::Window(Some(id)) => format!("창 {id}"),
             CaptureTarget::Picker => "고르기 화면에서 고른 화면".into(),
             CaptureTarget::TestPattern { width, height } => format!("시험 영상 {width}×{height}"),
+            CaptureTarget::MovingWindow { width, height } => {
+                format!("창을 옮기는 시험 영상 {width}×{height}")
+            }
         }
     }
 }
@@ -397,7 +402,7 @@ pub(crate) fn capturer_for(target: &CaptureTarget, system_picker: bool) -> Optio
         CaptureTarget::Window(_) => Some(CapturerKind::Window),
         CaptureTarget::Picker if system_picker => Some(CapturerKind::SystemPicker),
         CaptureTarget::Picker => Some(CapturerKind::Window),
-        CaptureTarget::TestPattern { .. } => None,
+        CaptureTarget::TestPattern { .. } | CaptureTarget::MovingWindow { .. } => None,
     }
 }
 
@@ -548,7 +553,8 @@ type Mailbox = Arc<Mutex<Option<std::result::Result<Option<I420Buffer>, CaptureE
 impl Worker {
     fn run(&mut self, ready: std::sync::mpsc::Sender<Result<()>>) {
         match self.config.target.clone() {
-            CaptureTarget::TestPattern { width, height } => {
+            target @ (CaptureTarget::TestPattern { width, height }
+            | CaptureTarget::MovingWindow { width, height }) => {
                 if width < 64 || height < 64 || width % 2 != 0 || height % 2 != 0 {
                     let _ = ready.send(Err(anyhow!(
                         "시험 영상 크기는 64 이상의 짝수여야 함 ({width}×{height})"
@@ -556,7 +562,7 @@ impl Worker {
                     return;
                 }
                 let _ = ready.send(Ok(()));
-                self.run_pattern(width, height);
+                self.run_pattern(&target, width, height);
             }
             target => {
                 let (capturer, mailbox) = match self.open(&target) {
@@ -582,7 +588,7 @@ impl Worker {
         let (kind, wanted) = match target {
             CaptureTarget::Screen(id) => (SourceKind::Screen, *id),
             CaptureTarget::Window(id) => (SourceKind::Window, *id),
-            CaptureTarget::Picker | CaptureTarget::TestPattern { .. } => (SourceKind::Window, None),
+            _ => (SourceKind::Window, None),
         };
         let mut capturer = new_capturer(capturer_kind, cursor)?;
         let source: Option<CaptureSource> = if picker {
@@ -616,8 +622,7 @@ impl Worker {
     }
 
     fn run_desktop(&mut self, mut capturer: DesktopCapturer, mailbox: Mailbox) {
-        let interval = Duration::from_secs_f64(1.0 / self.config.fps as f64);
-        let mut next = Instant::now();
+        let mut beat = Beat::new(self.config.fps, Instant::now(), now_us());
         // 고르기 화면을 쓰면 사용자가 고를 때까지 계속 "잠깐 실패"가 온다.
         // 그 밖의 경우 잠깐 실패가 이만큼 이어지면 멈춘 것으로 본다.
         let give_up_after = if matches!(self.config.target, CaptureTarget::Picker) {
@@ -636,7 +641,7 @@ impl Worker {
             match taken {
                 Some(Ok(Some(buffer))) => {
                     temporary_in_a_row = 0;
-                    self.deliver(buffer);
+                    self.deliver(buffer, beat.stamp_us());
                 }
                 Some(Ok(None)) => {
                     self.counters.skipped.fetch_add(1, Ordering::Relaxed);
@@ -658,40 +663,44 @@ impl Worker {
                     }
                 }
             }
-            next += interval;
-            let now = Instant::now();
-            if next > now {
-                std::thread::sleep(next - now);
-            } else {
-                // 너무 밀렸으면 따라잡으려 하지 말고 지금부터 다시 센다.
-                next = now;
+            if let Some(rest) = beat.next(Instant::now()) {
+                std::thread::sleep(rest);
             }
         }
     }
 
-    fn run_pattern(&mut self, width: u32, height: u32) {
+    fn run_pattern(&mut self, target: &CaptureTarget, width: u32, height: u32) {
         let (width, height) = fit_within(width, height, self.config.max_size);
-        let mut pattern = TestPattern::new(width, height);
-        let interval = Duration::from_secs_f64(1.0 / self.config.fps as f64);
-        let mut next = Instant::now();
+        let mut next_frame: Box<dyn FnMut() -> I420Buffer> = match target {
+            CaptureTarget::MovingWindow { .. } => {
+                let mut moving = MovingWindow::new(width, height, self.config.fps);
+                Box::new(move || moving.next_frame())
+            }
+            _ => {
+                let mut pattern = TestPattern::new(width, height);
+                Box::new(move || pattern.next_frame())
+            }
+        };
+        let mut shots = 0;
+        let mut beat = Beat::new(self.config.fps, Instant::now(), now_us());
         while !self.stop.load(Ordering::Acquire) {
             let started = Instant::now();
-            let buffer = pattern.next_frame();
+            let buffer = next_frame();
+            if matches!(target, CaptureTarget::MovingWindow { .. }) {
+                std::thread::sleep(UNEVEN_CAPTURE[shots % UNEVEN_CAPTURE.len()]);
+                shots += 1;
+            }
             self.counters
                 .convert_us
                 .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            self.deliver(buffer);
-            next += interval;
-            let now = Instant::now();
-            if next > now {
-                std::thread::sleep(next - now);
-            } else {
-                next = now;
+            self.deliver(buffer, beat.stamp_us());
+            if let Some(rest) = beat.next(Instant::now()) {
+                std::thread::sleep(rest);
             }
         }
     }
 
-    fn deliver(&mut self, buffer: I420Buffer) {
+    fn deliver(&mut self, buffer: I420Buffer, timestamp_us: i64) {
         let size = (buffer.width(), buffer.height());
         match self.last_size {
             None => (self.on_event)(CaptureEvent::Started {
@@ -708,10 +717,59 @@ impl Worker {
         self.counters.frames.fetch_add(1, Ordering::Relaxed);
         (self.on_frame)(CapturedFrame {
             buffer,
-            timestamp_us: now_us(),
+            timestamp_us,
         });
     }
 }
+
+/// 화면을 찍는 박자. 1초를 `fps`로 나눈 간격으로 찍고, 장마다 그 박자의 시각을 적는다.
+///
+/// 찍기를 끝낸 때를 적으면 찍는 시간이 장마다 달라 간격이 들쭉날쭉해진다. libwebrtc의 VP9는
+/// 화면 공유에서 앞 장과 간격의 85%보다 가까운 장을 버려서, 60fps가 40fps로 떨어졌다 (#199).
+struct Beat {
+    interval: Duration,
+    started: Instant,
+    started_us: i64,
+    at: Instant,
+}
+
+impl Beat {
+    /// `now`와 `now_us`는 같은 때를 두 시계로 읽은 값.
+    fn new(fps: u32, now: Instant, now_us: i64) -> Self {
+        Self {
+            interval: Duration::from_nanos(1_000_000_000 / fps as u64),
+            started: now,
+            started_us: now_us,
+            at: now,
+        }
+    }
+
+    /// 지금 박자의 시각 (유닉스 시간, 마이크로초).
+    fn stamp_us(&self) -> i64 {
+        self.started_us + self.at.duration_since(self.started).as_micros() as i64
+    }
+
+    /// 다음 박자로 넘어가고, 그때까지 쉴 시간을 준다.
+    /// 이미 밀렸으면 따라잡으려 하지 않고 지금부터 다시 센다.
+    fn next(&mut self, now: Instant) -> Option<Duration> {
+        self.at += self.interval;
+        if self.at > now {
+            return Some(self.at - now);
+        }
+        self.at = now;
+        None
+    }
+}
+
+/// 창을 옮기는 시험 화면에서 한 장을 찍는 데 더 걸리는 시간. 진짜 화면은 찍는 시간이 장마다 다르다.
+const UNEVEN_CAPTURE: [Duration; 6] = [
+    Duration::from_millis(0),
+    Duration::from_millis(9),
+    Duration::from_millis(3),
+    Duration::from_millis(8),
+    Duration::from_millis(1),
+    Duration::from_millis(7),
+];
 
 fn convert_desktop_frame(frame: &DesktopFrame, max_size: (u32, u32)) -> Option<I420Buffer> {
     let (w, h) = (frame.width(), frame.height());
@@ -1239,13 +1297,70 @@ mod tests {
     }
 
     #[test]
+    fn frames_are_stamped_on_the_beat() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut beat = Beat::new(60, start, 5_000_000);
+        assert_eq!(beat.stamp_us(), 5_000_000);
+        // 찍고 넘기는 데 걸린 시간이 달라도 다음 장의 시각은 똑같은 간격으로 간다
+        assert_eq!(
+            beat.next(start + ms(2)),
+            Some(Duration::from_nanos(14_666_666))
+        );
+        assert_eq!(beat.stamp_us(), 5_016_666);
+        assert!(beat.next(start + ms(27)).is_some());
+        assert_eq!(beat.stamp_us(), 5_033_333);
+        // 한 박자를 넘겨 밀리면 쉬지 않고 지금부터 다시 센다
+        assert_eq!(beat.next(start + ms(80)), None);
+        assert_eq!(beat.stamp_us(), 5_080_000);
+        assert_eq!(
+            beat.next(start + ms(81)),
+            Some(Duration::from_nanos(15_666_666))
+        );
+        assert_eq!(beat.stamp_us(), 5_096_666);
+    }
+
+    /// 찍는 시간이 장마다 달라도 시각은 박자를 따른다. 캡처를 끝낸 때를 적으면 간격이 들쭉날쭉해
+    /// libwebrtc의 VP9가 앞 장과 가까운 장을 버린다 (#199).
+    #[test]
+    fn uneven_capture_keeps_even_stamps() {
+        let (tx, rx) = mpsc::channel();
+        let before = now_us();
+        let capture = ScreenCapture::start(
+            CaptureConfig {
+                target: CaptureTarget::MovingWindow {
+                    width: 320,
+                    height: 180,
+                },
+                fps: 60,
+                ..CaptureConfig::default()
+            },
+            move |f| {
+                let _ = tx.send(f.timestamp_us);
+            },
+            |_| {},
+        )
+        .unwrap();
+        let stamps: Vec<i64> = (0..40)
+            .map(|_| rx.recv_timeout(Duration::from_secs(2)).unwrap())
+            .collect();
+        capture.stop();
+        assert!(
+            stamps[0] >= before && stamps[39] <= now_us(),
+            "앞으로 올 시각이 아님"
+        );
+        let shortest = stamps.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+        assert!(shortest >= 16_600, "가장 짧은 간격 {shortest}µs");
+    }
+
+    #[test]
     fn size_changes_are_announced_once() {
         let (ev_tx, events) = mpsc::channel();
         let (frame_tx, frames) = mpsc::channel();
         let mut w = worker(ev_tx, frame_tx);
         let before = now_us();
         for (width, height) in [(64, 48), (64, 48), (64, 50), (66, 50), (66, 50)] {
-            w.deliver(I420Buffer::new_black(width, height));
+            w.deliver(I420Buffer::new_black(width, height), before);
         }
         let (started, resized) = (
             |width, height| CaptureEvent::Started { width, height },
@@ -1258,9 +1373,9 @@ mod tests {
         let frames: Vec<_> = frames.try_iter().collect();
         assert_eq!(frames.len(), 5);
         assert_eq!(w.counters.snapshot().frames, 5);
-        // 유닉스 시간 마이크로초: 2020년보다 뒤이고, 방금 찍은 것
+        // 유닉스 시간 마이크로초: 2020년보다 뒤
         assert!(before > 1_577_836_800_000_000);
-        assert!(frames[0].timestamp_us >= before && frames[0].timestamp_us <= now_us());
+        assert!(frames.iter().all(|f| f.timestamp_us == before));
     }
 
     #[test]
