@@ -6,6 +6,14 @@ const STEP: Duration = Duration::from_millis(10);
 /// 다 올라왔을 때 막대의 위쪽: 높이 66, 아래 여백 52
 const UP: f32 = 1080.0 - 66.0 - 52.0;
 
+/// 시간이 시험에서 돌린 만큼만 가게 하고 본다.
+fn on_still(test: impl FnOnce() + Send + 'static) {
+    on_ui(|| {
+        let _clock = crate::testing::stop_clock();
+        test();
+    });
+}
+
 /// 지금 막대의 위쪽. 막대가 없거나 화면 밖이면 `None`.
 fn top(w: &AppWindow) -> Option<f32> {
     let row = ElementHandle::find_by_element_id(w, "FullBar::row").next()?;
@@ -62,7 +70,7 @@ fn press(w: &AppWindow, (x, y): (f32, f32)) {
 /// 1
 #[test]
 fn it_rises_from_below_the_screen() {
-    on_ui(|| {
+    on_still(|| {
         let w = watching();
         enter(&w);
         w.window().set_size(LogicalSize::new(1920.0, 1080.0));
@@ -83,7 +91,7 @@ fn it_rises_from_below_the_screen() {
 /// 2
 #[test]
 fn it_sinks_out_of_the_screen() {
-    on_ui(|| {
+    on_still(|| {
         let w = in_full();
         move_to(&w, 960.0, 500.0);
         skip(Duration::from_millis(2900));
@@ -100,7 +108,7 @@ fn it_sinks_out_of_the_screen() {
 /// 3
 #[test]
 fn a_move_on_the_way_down_brings_it_back() {
-    on_ui(|| {
+    on_still(|| {
         let w = in_full();
         move_to(&w, 960.0, 500.0);
         let from = until_sinking(&w);
@@ -119,7 +127,7 @@ fn a_move_on_the_way_down_brings_it_back() {
 /// 3
 #[test]
 fn moving_on_does_not_hold_it_back() {
-    on_ui(|| {
+    on_still(|| {
         let w = in_full();
         skip(IDLE);
         assert_eq!(top(&w), None);
@@ -137,7 +145,7 @@ fn moving_on_does_not_hold_it_back() {
 /// 4
 #[test]
 fn a_sinking_button_does_not_listen() {
-    on_ui(|| {
+    on_still(|| {
         let w = in_full();
         let (calls, on) = log::<&str>();
         w.on_hang_up(move || on("끊기"));
@@ -155,7 +163,7 @@ fn a_sinking_button_does_not_listen() {
 /// 4
 #[test]
 fn the_keyboard_leaves_a_sinking_button() {
-    on_ui(|| {
+    on_still(|| {
         let w = in_full();
         key(&w, Key::Tab);
         let muted = w.get_muted();
@@ -173,7 +181,7 @@ fn the_keyboard_leaves_a_sinking_button() {
 /// 5
 #[test]
 fn it_stays_when_it_rose_under_the_mouse() {
-    on_ui(|| {
+    on_still(|| {
         let w = in_full();
         let at = center(&find(&w, "끊기"));
         move_to(&w, 960.0, 500.0);
@@ -191,17 +199,14 @@ fn it_stays_when_it_rose_under_the_mouse() {
 /// 6
 #[test]
 fn nothing_is_redrawn_once_it_stands() {
-    on_ui(|| {
+    on_still(|| {
         let w = in_full();
         w.window().take_snapshot().unwrap();
         crate::testing::needs_drawing(&w);
-        // 그리는 데 드는 진짜 시간도 흐르므로 몇 번만 본다.
         for _ in 0..4 {
             skip(Duration::from_millis(100));
             assert!(!crate::testing::needs_drawing(&w), "다 올라왔는데 그린다");
         }
-        // 느린 컴퓨터에서는 그리는 동안 3초가 거의 지난다. 마우스를 움직여 다시 센다.
-        move_to(&w, 400.0, 300.0);
         until_sinking(&w);
         assert!(
             crate::testing::needs_drawing(&w),
@@ -213,7 +218,7 @@ fn nothing_is_redrawn_once_it_stands() {
 /// 7
 #[test]
 fn it_is_gone_at_once_in_a_window() {
-    on_ui(|| {
+    on_still(|| {
         let w = in_full();
         key(&w, Key::Escape);
         assert_eq!(top(&w), None);

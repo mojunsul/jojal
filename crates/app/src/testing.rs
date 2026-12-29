@@ -58,13 +58,36 @@ pub fn skip(time: Duration) {
     }
 }
 
+/// 진짜 시계가 멈춘 때. 0이면 가고 있다.
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// 이것이 있는 동안에는 [`skip`]한 만큼만 시간이 간다.
+pub struct StillClock(());
+
+/// 진짜 시계를 멈춘다. 검사 컴퓨터가 잠깐 멈춰도 움직임이 튀지 않게 할 때 쓴다.
+pub fn stop_clock() -> StillClock {
+    HELD.store(real_ms().max(1), Ordering::Relaxed);
+    StillClock(())
+}
+
+impl Drop for StillClock {
+    fn drop(&mut self) {
+        HELD.store(0, Ordering::Relaxed);
+    }
+}
+
+fn real_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 struct Headless;
 
 impl Platform for Headless {
     fn duration_since_start(&self) -> Duration {
-        static START: OnceLock<Instant> = OnceLock::new();
-        START.get_or_init(Instant::now).elapsed()
-            + Duration::from_millis(SKIPPED.load(Ordering::Relaxed))
+        let held = HELD.load(Ordering::Relaxed);
+        let real = if held == 0 { real_ms() } else { held };
+        Duration::from_millis(real + SKIPPED.load(Ordering::Relaxed))
     }
 
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
