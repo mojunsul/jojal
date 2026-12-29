@@ -44,6 +44,10 @@ pub enum Sample {
     CallSeven,
     /// 친구 화면 보기
     Watch,
+    /// 친구 화면을 보다가 화면 공유 버튼을 가리킴 (한 번에 한 사람만 공유한다)
+    WatchTaken,
+    /// 전체 화면에서 화면 공유 버튼을 가리킴
+    FullTaken,
     /// 친구 화면을 보며 채팅과 목록을 펴고 내 화면도 공유
     WatchAll,
     /// 공유할 화면 고르기
@@ -97,6 +101,8 @@ impl Sample {
         match self {
             Self::Call
             | Self::Watch
+            | Self::WatchTaken
+            | Self::FullTaken
             | Self::WatchAll
             | Self::Pick
             | Self::WatchWeak
@@ -130,6 +136,7 @@ impl Sample {
                 | Self::FullQuiet
                 | Self::FullChat
                 | Self::FullCall
+                | Self::FullTaken
                 | Self::FullVolume
                 | Self::FullFaces
         )
@@ -271,6 +278,25 @@ fn turn_cameras_on(w: &AppWindow, members: &[&str], count: usize) -> Result<()> 
     Ok(())
 }
 
+/// 마우스를 아래쪽 버튼 줄의 화면 공유에 둔다. 진짜 마우스가 움직이면 풀리므로 자꾸 다시 둔다.
+fn point_at_share(w: slint::Weak<AppWindow>) {
+    slint::Timer::single_shot(Duration::from_millis(300), move || {
+        if let Some(window) = w.upgrade() {
+            let size = window.window().size();
+            let size = size.to_logical(window.window().scale_factor());
+            let (left, up) = if window.get_full_view() {
+                (89.0, 85.0)
+            } else {
+                (-40.0, 33.0)
+            };
+            let position = slint::LogicalPosition::new(size.width / 2.0 - left, size.height - up);
+            let moved = slint::platform::WindowEvent::PointerMoved { position };
+            window.window().dispatch_event(moved);
+            point_at_share(w);
+        }
+    });
+}
+
 /// 창을 견본으로 채운다.
 pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
     let members = sample.members();
@@ -370,12 +396,14 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
                 Sample::Watch
                     | Sample::WatchAll
                     | Sample::WatchWeak
+                    | Sample::WatchTaken
                     | Sample::WatchVolume
                     | Sample::WatchFaces
                     | Sample::WatchFacesChat
             )
         {
             call::set_peer_sharing(w, "지우", true);
+            w.set_remote_sharer("지우".into());
             w.set_remote_frame(screen_picture(sample == Sample::FullDark)?);
             w.set_share_stats("1920×1080 60fps".into());
             w.set_remote_sharing(true);
@@ -390,6 +418,9 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
                     w.set_volume_open(true);
                 }
             });
+        }
+        if matches!(sample, Sample::WatchTaken | Sample::FullTaken) {
+            point_at_share(w.as_weak());
         }
         if sample == Sample::WatchWeak {
             w.set_recv_weak("지우 님 신호가 약해서 화질이 낮아졌어요".into());
@@ -541,6 +572,7 @@ pub fn run(sample: Sample, dark: bool, snapshot: Option<&Path>, seconds: u64) ->
     });
     let wait = Duration::from_secs(match (snapshot, sample) {
         (Some(_), Sample::FullQuiet) => 5,
+        (Some(_), Sample::WatchTaken | Sample::FullTaken) => 3,
         (Some(_), _) => 1,
         (None, _) => seconds,
     });

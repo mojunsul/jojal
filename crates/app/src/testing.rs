@@ -91,6 +91,18 @@ thread_local! {
 
 /// 바뀐 것이 있어 다시 그려야 하는지. 그렇다면 그린다.
 pub fn needs_drawing(w: &impl ComponentHandle) -> bool {
+    draw(w).is_some()
+}
+
+/// 이 자리에 실제로 그려진 색 (무엇에 가려졌는지까지 본다).
+pub fn color_at(w: &impl ComponentHandle, x: f32, y: f32) -> (u8, u8, u8) {
+    w.window().request_redraw();
+    let pixels = draw(w).expect("다시 그리지 않음");
+    let p = pixels[y as usize * w.window().size().width as usize + x as usize];
+    (p.red, p.green, p.blue)
+}
+
+fn draw(w: &impl ComponentHandle) -> Option<Vec<PremultipliedRgbaColor>> {
     let window = WINDOWS.with_borrow(|all| {
         let mut open = all.iter().filter_map(Weak::upgrade);
         open.find(|a| std::ptr::eq(a.window(), w.window())).unwrap()
@@ -98,9 +110,10 @@ pub fn needs_drawing(w: &impl ComponentHandle) -> bool {
     let size = window.window().size();
     let empty = PremultipliedRgbaColor::default();
     let mut pixels = vec![empty; (size.width * size.height) as usize];
-    window.draw_if_needed(|r| {
+    let drawn = window.draw_if_needed(|r| {
         r.render(&mut pixels, size.width as usize);
-    })
+    });
+    drawn.then_some(pixels)
 }
 
 struct Proxy;

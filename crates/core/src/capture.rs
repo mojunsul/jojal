@@ -79,6 +79,8 @@ pub enum CaptureTarget {
     TestPattern { width: u32, height: u32 },
     /// 바탕 화면 위에서 창을 계속 끄는 시험 영상. 화면이 크게 움직일 때를 잴 때 쓴다 (#199)
     MovingWindow { width: u32, height: u32 },
+    /// 위와 같은 화면이 멈춰 있는 시험 영상. 멈춘 글자가 얼마나 또렷해지는지 잴 때 쓴다 (#220)
+    StillWindow { width: u32, height: u32 },
 }
 
 impl CaptureTarget {
@@ -93,6 +95,9 @@ impl CaptureTarget {
             CaptureTarget::TestPattern { width, height } => format!("시험 영상 {width}×{height}"),
             CaptureTarget::MovingWindow { width, height } => {
                 format!("창을 옮기는 시험 영상 {width}×{height}")
+            }
+            CaptureTarget::StillWindow { width, height } => {
+                format!("멈춘 시험 영상 {width}×{height}")
             }
         }
     }
@@ -402,7 +407,9 @@ pub(crate) fn capturer_for(target: &CaptureTarget, system_picker: bool) -> Optio
         CaptureTarget::Window(_) => Some(CapturerKind::Window),
         CaptureTarget::Picker if system_picker => Some(CapturerKind::SystemPicker),
         CaptureTarget::Picker => Some(CapturerKind::Window),
-        CaptureTarget::TestPattern { .. } | CaptureTarget::MovingWindow { .. } => None,
+        CaptureTarget::TestPattern { .. }
+        | CaptureTarget::MovingWindow { .. }
+        | CaptureTarget::StillWindow { .. } => None,
     }
 }
 
@@ -554,7 +561,8 @@ impl Worker {
     fn run(&mut self, ready: std::sync::mpsc::Sender<Result<()>>) {
         match self.config.target.clone() {
             target @ (CaptureTarget::TestPattern { width, height }
-            | CaptureTarget::MovingWindow { width, height }) => {
+            | CaptureTarget::MovingWindow { width, height }
+            | CaptureTarget::StillWindow { width, height }) => {
                 if width < 64 || height < 64 || width % 2 != 0 || height % 2 != 0 {
                     let _ = ready.send(Err(anyhow!(
                         "시험 영상 크기는 64 이상의 짝수여야 함 ({width}×{height})"
@@ -675,6 +683,11 @@ impl Worker {
             CaptureTarget::MovingWindow { .. } => {
                 let mut moving = MovingWindow::new(width, height, self.config.fps);
                 Box::new(move || moving.next_frame())
+            }
+            CaptureTarget::StillWindow { .. } => {
+                // 캡처기도 화면이 그대로면 같은 화면을 계속 준다.
+                let still = MovingWindow::new(width, height, self.config.fps);
+                Box::new(move || still.now())
             }
             _ => {
                 let mut pattern = TestPattern::new(width, height);

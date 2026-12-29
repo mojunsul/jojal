@@ -292,11 +292,16 @@ impl MovingWindow {
 
     /// 다음 프레임을 새 I420 버퍼로 만든다.
     pub fn next_frame(&mut self) -> I420Buffer {
-        let (w, h) = (self.desktop.width(), self.desktop.height());
-        let mut out = I420Buffer::new(w, h);
+        let out = self.now();
+        self.frame += 1;
+        out
+    }
+
+    /// 지금 모습. 창을 옮기지 않으므로 몇 번을 불러도 같다.
+    pub fn now(&self) -> I420Buffer {
+        let mut out = I420Buffer::new(self.desktop.width(), self.desktop.height());
         paste(&self.desktop, &mut out, 0, 0);
         let (x, y) = self.position();
-        self.frame += 1;
         paste(&self.window, &mut out, x, y);
         out
     }
@@ -418,7 +423,7 @@ pub struct FacePattern {
 /// 사람마다 다른 바탕색 (U, V). 시험 영상이나 화면에는 없는 색으로 골랐다.
 fn tint(person: u8) -> (u8, u8) {
     let u = [76, 100, 152, 176][(person % 4) as usize];
-    let v = [84, 172][(person / 4 % 2) as usize];
+    let v = [74, 182][(person / 4 % 2) as usize];
     (u, v)
 }
 
@@ -944,8 +949,12 @@ mod tests {
             let f = FacePattern::new(320, 180, 30, person).next_frame();
             assert_eq!(FacePattern::person_of(&f), Some(person));
         }
-        let other = TestPattern::new(320, 180).next_frame();
-        assert_eq!(FacePattern::person_of(&other), None);
+        // 시험 화면의 색은 12초에 한 바퀴 돈다. 어느 때에도 사람으로 보이지 않는다.
+        let mut screen = TestPattern::new(64, 64);
+        for n in 0..360 {
+            let seen = FacePattern::person_of(&screen.next_frame());
+            assert_eq!(seen, None, "{n}번째 장");
+        }
         assert_eq!(
             FacePattern::person_of(&I420Buffer::new_black(320, 180)),
             None

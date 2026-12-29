@@ -912,7 +912,59 @@ fn screens_are_shared_both_ways() {
     });
 }
 
-/// 공유 소리 크기 1, 3, 4 (이슈 #209)
+/// 이슈 #215: 친구가 공유하는 동안에는 시작되지 않고, 겹치면 한 사람만 남는다.
+#[test]
+fn only_one_of_us_shares_at_a_time() {
+    on_ui(|| {
+        let r = Rig::new();
+        let mut friend = r.talking("방");
+        friend.handle.start_share(pattern()).unwrap();
+        r.wait("친구 화면", |w| w.get_remote_sharing());
+        assert_eq!(r.w.get_share_why_not(), "나래 님이 공유하고 있어요");
+        r.w.set_share_starting(true);
+        r.send(UiCommand::StartShare(pattern()));
+        r.wait_text("화면 공유를 시작하지 못했어요: 나래 님이 공유하고 있어요");
+        r.wait("버튼", |w| !w.get_share_starting());
+        assert!(!r.w.get_sharing() && r.w.get_remote_sharing());
+        friend.handle.stop_share();
+        r.wait("친구 공유 멈춤", |w| !w.get_remote_sharing());
+        assert_eq!(r.w.get_share_why_not(), "");
+
+        // 내가 공유하는 동안 친구가 시작해도 그대로다
+        r.send(UiCommand::StartShare(pattern()));
+        r.wait("내 공유", |w| w.get_sharing());
+        friend.wait("친구가 앎", |ev| {
+            matches!(ev, CallEvent::RemoteShare { sharing: true, .. })
+        });
+        assert!(friend.handle.start_share(pattern()).is_err());
+        assert!(r.w.get_sharing() && !r.w.get_remote_sharing());
+        r.send(UiCommand::StopShare);
+        r.wait("멈춤", |w| !w.get_sharing());
+        friend.wait("친구가 앎", |ev| {
+            matches!(ev, CallEvent::RemoteShare { sharing: false, .. })
+        });
+
+        // 거의 동시에 눌러도 화면은 하나고, 내 버튼은 그에 맞는다
+        for _ in 0..5 {
+            r.send(UiCommand::StartShare(pattern()));
+            let _ = friend.handle.start_share(pattern());
+            r.wait("한 사람만", |w| {
+                let theirs = friend.handle.is_sharing();
+                w.get_sharing() != theirs && w.get_remote_sharing() == theirs
+            });
+            r.send(UiCommand::StopShare);
+            friend.handle.stop_share();
+            r.wait("둘 다 멈춤", |w| {
+                !w.get_sharing() && !w.get_remote_sharing()
+            });
+            friend.events.try_recv().ok();
+            std::thread::sleep(Duration::from_millis(300));
+            pump();
+        }
+        r.quit();
+    });
+}
+
 /// 색으로 사람을 구별하는 시험 얼굴.
 fn face(person: u8) -> CameraTarget {
     CameraTarget::Pattern {
@@ -985,6 +1037,53 @@ fn faces_are_seen_both_ways() {
         assert!(!r.w.get_any_camera());
         r.send(UiCommand::HangUp);
         r.idle();
+        r.quit();
+    });
+}
+
+/// 화면은 한 사람만, 카메라는 함께: 내 공유가 막혀 있어도 카메라는 켜고 끌 수 있고 얼굴은 그대로 보인다.
+#[test]
+fn cameras_stay_on_while_a_friend_shares() {
+    on_ui(|| {
+        let r = Rig::new();
+        r.w.show().unwrap();
+        let mut friend = r.talking("방");
+        let camera = Camera::open(face(2), |_| {}, |_| {}).unwrap();
+        friend.handle.start_camera(camera).unwrap();
+        r.wait("친구 얼굴", |w| w.get_faces().row_count() == 1);
+        friend.handle.start_share(pattern()).unwrap();
+        r.wait("친구 화면", |w| w.get_remote_sharing());
+        assert_ne!(r.w.get_share_why_not(), "", "내 공유는 막힌다");
+        pump();
+        let button = crate::testing::find(&r.w, "카메라");
+        assert_eq!(button.accessible_enabled(), Some(true));
+
+        // 막힌 채로 켠다
+        let camera = Camera::open(face(5), |_| {}, |_| {}).unwrap();
+        r.send(UiCommand::StartCamera(camera));
+        r.wait("내 카메라", |w| w.get_camera_on());
+        friend.wait("켰다는 소식", |ev| {
+            matches!(ev, CallEvent::RemoteCamera { on: true, .. })
+        });
+        // 막힌 공유를 눌러도 카메라는 그대로다
+        r.send(UiCommand::StartShare(pattern()));
+        r.wait_text("화면 공유를 시작하지 못했어요: 나래 님이 공유하고 있어요");
+        assert!(r.w.get_camera_on() && r.w.get_remote_sharing());
+        let place = r.w.get_faces().row_data(0).unwrap().face;
+        needs_drawing(&r.w);
+        r.wait("친구 얼굴 그림", |w| person_in(w, place) == Some(2));
+
+        // 공유하는 사람이 바뀌어도 둘 다 켜져 있다
+        friend.handle.stop_share();
+        r.wait("친구 공유 멈춤", |w| !w.get_remote_sharing());
+        assert!(r.w.get_camera_on() && r.w.get_faces().row_count() == 1);
+        r.send(UiCommand::StartShare(pattern()));
+        r.wait("내 공유", |w| w.get_sharing());
+        assert!(r.w.get_camera_on() && r.w.get_faces().row_count() == 1);
+        r.send(UiCommand::StopCamera);
+        r.wait("내 카메라만 끔", |w| !w.get_camera_on());
+        assert!(r.w.get_sharing());
+        r.w.hide().unwrap();
         r.quit();
     });
 }
@@ -1087,6 +1186,7 @@ fn a_camera_that_stops_says_why() {
     });
 }
 
+/// 공유 소리 크기 1, 3, 4 (이슈 #209)
 #[test]
 fn the_volume_of_a_friends_share_is_set_for_the_call() {
     on_ui(|| {

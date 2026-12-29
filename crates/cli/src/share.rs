@@ -19,7 +19,7 @@ use crate::probe::{average, ProcessProbe};
 /// 무엇을 공유할지 고르는 옵션 (`capture-test`와 `call --share`가 같이 쓴다).
 #[derive(clap::Args, Debug, Clone)]
 pub struct ShareArgs {
-    /// 공유할 대상: window(창 하나), screen(화면 전체), picker(Mac의 고르기 화면), test(시험 영상), motion(창을 계속 옮기는 시험 영상)
+    /// 공유할 대상: window(창 하나), screen(화면 전체), picker(Mac의 고르기 화면), test(시험 영상), motion(창을 계속 옮기는 시험 영상), still(멈춘 시험 영상)
     #[arg(long = "share-source", value_enum, default_value_t = ShareSource::default_for_os())]
     pub source: ShareSource,
 
@@ -48,6 +48,7 @@ pub enum ShareSource {
     Picker,
     Test,
     Motion,
+    Still,
 }
 
 impl ShareSource {
@@ -73,6 +74,10 @@ impl ShareArgs {
                 height: h & !1,
             },
             ShareSource::Motion => CaptureTarget::MovingWindow {
+                width: w & !1,
+                height: h & !1,
+            },
+            ShareSource::Still => CaptureTarget::StillWindow {
                 width: w & !1,
                 height: h & !1,
             },
@@ -477,6 +482,13 @@ mod tests {
             CaptureTarget::MovingWindow {
                 width: 1920,
                 height: 1080
+            }
+        );
+        assert_eq!(
+            capture("--share-source still --share-max 1281x721").target,
+            CaptureTarget::StillWindow {
+                width: 1280,
+                height: 720
             }
         );
         let by_default = if cfg!(target_os = "macos") && has_system_picker() {

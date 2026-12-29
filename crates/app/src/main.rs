@@ -733,8 +733,8 @@ fn run_bench(
                 runner.borrow_mut().take();
                 let gpu_frames = gpu_video::is_on();
                 let color_diff = weak.upgrade().filter(|_| gpu_frames).and_then(|w| {
-                    gpu_video::color_difference(&w)
-                        .inspect_err(|e| eprintln!("색을 비교하지 못했어요: {e}"))
+                    gpu_video::drawing_difference(&w)
+                        .inspect_err(|e| eprintln!("그림을 견주지 못했어요: {e}"))
                         .ok()
                 });
                 *result.borrow_mut() = Some((summary, gpu_frames, color_diff));
@@ -786,7 +786,7 @@ struct BenchReport {
     renderer: &'static str,
     /// 영상 색을 바꾼 곳 (gpu, cpu)
     frames: &'static str,
-    /// GPU와 CPU가 바꾼 색이 가장 크게 다른 값 (0~255). GPU에서 바꿨을 때만 있다
+    /// GPU가 그린 것이 CPU로 만든 것과 가장 크게 다른 값 (0~255). GPU에서 바꿨을 때만 있다
     color_diff: Option<u8>,
     source: &'static str,
     window_px: (u32, u32),
@@ -807,7 +807,7 @@ fn print_report(r: &BenchReport) {
     );
     println!("그리기      {}", r.renderer);
     match r.color_diff {
-        Some(diff) => println!("색 바꾸기   GPU (CPU로 바꾼 것과 가장 큰 차이 255 중 {diff})"),
+        Some(diff) => println!("색과 크기   GPU (CPU로 만든 것과 가장 큰 차이 255 중 {diff})"),
         None => println!("색 바꾸기   {}", r.frames.to_uppercase()),
     }
     println!(

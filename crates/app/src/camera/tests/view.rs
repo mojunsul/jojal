@@ -45,9 +45,13 @@ fn mine(w: &AppWindow, on: bool) {
 
 fn watch(w: &AppWindow) {
     set_peer_sharing(w, "가온", true);
+    w.set_remote_sharer("가온".into());
     w.set_remote_sharing(true);
     pump();
 }
+
+/// 친구 화면을 보는 동안 내 공유 버튼은 막혀 있다.
+const SHARE: &str = "화면 공유, 가온 님이 공유하고 있어요";
 
 fn area(e: &ElementHandle) -> Area {
     let (at, size) = (e.absolute_position(), e.size());
@@ -367,7 +371,7 @@ fn the_bar_fits_with_every_button() {
                 let labels = [
                     "음소거",
                     "카메라",
-                    "화면 공유",
+                    SHARE,
                     "끊기",
                     "공유 소리",
                     "얼굴 숨기기",

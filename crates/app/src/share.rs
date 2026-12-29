@@ -82,6 +82,9 @@ fn wire_buttons(window: &AppWindow, commands: &UnboundedSender<UiCommand>) {
             let _ = tx.send(UiCommand::StopShare);
             return;
         }
+        if w.get_remote_sharing() {
+            return; // 한 번에 한 사람만 공유한다
+        }
         // 공유할 대상을 고르는 큰 창을 열고 목록을 새로 읽는다.
         w.set_share_picker_open(true);
         w.invoke_refresh_share_sources();
@@ -153,7 +156,8 @@ fn sound_by_default(target: &CaptureTarget) -> bool {
     match target {
         CaptureTarget::Screen(_)
         | CaptureTarget::TestPattern { .. }
-        | CaptureTarget::MovingWindow { .. } => true,
+        | CaptureTarget::MovingWindow { .. }
+        | CaptureTarget::StillWindow { .. } => true,
         CaptureTarget::Window(_) | CaptureTarget::Picker => false,
     }
 }
@@ -237,15 +241,15 @@ fn found_targets(
 
 /// 상대 화면을 그릴 자리 (한 칸). UI가 바쁘면 오래된 프레임은 버린다.
 ///
-/// 그룹 통화에서 여러 명이 공유하면 가장 나중에 공유를 시작한 사람의 화면을 보여 준다.
+/// 한 통화에서 한 사람만 공유한다. 누구인지는 통화 엔진이 정해 알려 준다.
 pub struct RemoteSlot {
     pending: Mutex<Option<Picture>>,
     scheduled: AtomicBool,
     /// 다음 프레임을 색을 바꾸지 않고 넘겨도 되는지 (화면 스레드가 알려 준다)
     gpu: AtomicBool,
     window: Weak<AppWindow>,
-    /// 공유 중인 친구들 (시작한 순서, 마지막이 화면에 나오는 사람)
-    sharers: Mutex<Vec<String>>,
+    /// 공유 중이라 화면에 나오는 친구
+    sharer: Mutex<Option<String>>,
     /// 소리 없이 공유한다고 알려 온 친구들
     silent: Mutex<HashSet<String>>,
 }
@@ -257,18 +261,20 @@ impl RemoteSlot {
             scheduled: AtomicBool::new(false),
             gpu: AtomicBool::new(false),
             window,
-            sharers: Mutex::new(Vec::new()),
+            sharer: Mutex::new(None),
             silent: Mutex::default(),
         })
     }
 
     /// 친구가 공유를 켜거나 껐다.
     pub fn set_sharing(&self, name: &str, sharing: bool) {
-        let mut s = self.sharers.lock().unwrap_or_else(|e| e.into_inner());
-        s.retain(|n| n != name);
+        let mut s = self.sharer.lock().unwrap_or_else(|e| e.into_inner());
         if sharing {
-            s.push(name.to_owned());
+            *s = Some(name.to_owned());
         } else {
+            if s.as_deref() == Some(name) {
+                *s = None;
+            }
             self.set_sound(name, true);
         }
     }
@@ -283,27 +289,24 @@ impl RemoteSlot {
         }
     }
 
-    /// 지금 들릴 수 있는 공유 소리가 있는지. 화면에 안 나오는 사람의 것도 들린다.
+    /// 보고 있는 화면에 소리가 있는지
     pub fn has_sound(&self) -> bool {
-        let sharers = self.sharers.lock().unwrap_or_else(|e| e.into_inner());
-        let silent = self.silent.lock().unwrap_or_else(|e| e.into_inner());
-        sharers.iter().any(|name| !silent.contains(name))
+        self.sharer().is_some_and(|name| {
+            let silent = self.silent.lock().unwrap_or_else(|e| e.into_inner());
+            !silent.contains(&name)
+        })
     }
 
     /// 지금 화면에 보여 줄 친구.
     pub fn sharer(&self) -> Option<String> {
-        self.sharers
+        self.sharer
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .last()
-            .cloned()
+            .clone()
     }
 
     pub fn clear(&self) {
-        self.sharers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.sharer.lock().unwrap_or_else(|e| e.into_inner()).take();
         self.silent
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -549,19 +552,15 @@ mod tests {
     }
 
     #[test]
-    fn the_last_person_to_share_is_shown() {
+    fn one_friend_is_shown_at_a_time() {
         let slot = RemoteSlot::new(Weak::default());
         assert_eq!(slot.sharer(), None);
         slot.set_sharing("가", true);
-        slot.set_sharing("나", true);
-        assert_eq!(slot.sharer().as_deref(), Some("나"));
         slot.set_sharing("나", false);
-        assert_eq!(slot.sharer().as_deref(), Some("가"));
-        slot.set_sharing("나", true);
-        slot.set_sharing("가", true);
-        slot.set_sharing("가", true);
+        assert_eq!(slot.sharer().as_deref(), Some("가"), "다른 사람이 나감");
         slot.set_sharing("가", false);
-        assert_eq!(slot.sharer().as_deref(), Some("나"));
+        assert_eq!(slot.sharer(), None);
+        slot.set_sharing("나", true);
         slot.clear();
         assert_eq!(slot.sharer(), None);
     }
@@ -575,28 +574,37 @@ mod tests {
         assert!(slot.has_sound(), "알려 주지 않는 옛 앱");
         slot.set_sound("가", false);
         assert!(!slot.has_sound());
-        // 화면에 안 나오는 사람의 소리도 들린다.
-        slot.set_sound("나", true);
-        assert!(!slot.has_sound(), "아직 공유하지 않는다");
-        slot.set_sharing("나", true);
+        slot.set_sound("가", true);
+        assert!(slot.has_sound(), "도중에 켰다");
+        slot.set_sound("가", false);
         slot.set_sharing("가", false);
         slot.set_sharing("가", true);
-        assert_eq!(slot.sharer().as_deref(), Some("가"));
-        slot.set_sound("가", false);
-        assert!(slot.has_sound());
-        slot.set_sound("나", false);
-        assert!(!slot.has_sound());
-        slot.set_sound("나", true);
-        assert!(slot.has_sound(), "도중에 켰다");
-        slot.set_sound("나", false);
-        slot.set_sharing("나", false);
-        slot.set_sharing("나", true);
         assert!(slot.has_sound(), "새 공유는 새로 안다");
+        // 다음 사람은 앞사람과 따로 안다.
+        slot.set_sharing("가", false);
         slot.set_sound("나", false);
+        assert!(!slot.has_sound(), "아직 공유하지 않는다");
+        slot.set_sharing("나", true);
+        assert!(!slot.has_sound());
         slot.clear();
         assert!(!slot.has_sound());
         slot.set_sharing("나", true);
         assert!(slot.has_sound());
+    }
+
+    #[test]
+    fn the_button_does_nothing_while_a_friend_shares() {
+        on_ui(|| {
+            let w = window();
+            let (tx, mut commands) = unbounded_channel();
+            wire_buttons(&w, &tx);
+            w.set_remote_sharing(true);
+            w.invoke_toggle_share();
+            assert!(!w.get_share_picker_open() && commands.try_recv().is_err());
+            w.set_remote_sharing(false);
+            w.invoke_toggle_share();
+            assert!(w.get_share_picker_open());
+        });
     }
 
     #[test]

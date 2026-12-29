@@ -288,45 +288,72 @@ async fn each_friend_gets_the_size_they_draw() {
     }
 }
 
+/// 화면은 한 사람만 공유하지만, 카메라는 모두 함께 켠다.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn face_and_screen_go_side_by_side() {
-    let (url, ids) = (start_server().await, ids(2));
+async fn everyone_keeps_their_camera_while_one_shares() {
+    let (url, ids) = (start_server().await, ids(3));
     let a = Member::join(&url, 0, &ids).await;
     let b = Member::join(&url, 1, &ids).await;
-    a.connected(1).await;
-    b.connected(1).await;
-    for (m, person) in [(&a, 0), (&b, 7)] {
-        m.turn_on(person);
-        let config = CaptureConfig {
-            target: CaptureTarget::TestPattern {
-                width: 640,
-                height: 360,
-            },
-            fps: 30,
-            ..CaptureConfig::default()
-        };
-        m.handle.start_share(config).unwrap();
+    let c = Member::join(&url, 2, &ids).await;
+    for m in [&a, &b, &c] {
+        m.connected(2).await;
     }
-    for (me, who, person) in [(&a, &b, 7), (&b, &a, 0)] {
+    let screen = || CaptureConfig {
+        target: CaptureTarget::TestPattern {
+            width: 640,
+            height: 360,
+        },
+        fps: 30,
+        ..CaptureConfig::default()
+    };
+    a.turn_on(0);
+    b.turn_on(7);
+    a.handle.start_share(screen()).unwrap();
+    for (me, who) in [(&b, &a), (&c, &a)] {
         me.until("얼굴과 화면", 20, |m| {
             let seen = m.seen(who);
             seen.faces > 20 && seen.screens > 20
         })
         .await;
-        let seen = me.seen(who);
-        assert_eq!((seen.person, seen.mixed), (Some(person), 0));
-        assert!(seen.size.1 <= 360, "공유 중에는 작게: {:?}", seen.size);
-        let (stats, encryption) = me.stats_of(who).await;
-        assert_eq!(encryption, MediaEncryption::Ok);
-        let sizes = (
-            stats.camera_recv.unwrap().height,
-            stats.video_recv.unwrap().height,
-        );
-        assert_eq!(sizes, (seen.size.1, 360));
-        assert!(stats.camera_send.unwrap().fps > 0.0);
-        assert!(stats.video_send.unwrap().fps > 0.0);
     }
-    for m in [a, b] {
+    // 공유는 막혀도 카메라는 켤 수 있다
+    for m in [&b, &c] {
+        let refused = m.handle.start_share(screen()).unwrap_err().to_string();
+        assert!(refused.contains("가 님이 공유하고 있어요"), "{refused}");
+    }
+    c.turn_on(3);
+    let everyone = [(&a, 0), (&b, 7), (&c, 3)];
+    for (me, _) in everyone {
+        for (who, person) in everyone.into_iter().filter(|(w, _)| w.key != me.key) {
+            me.until("모두의 얼굴", 20, |m| m.seen(who).faces > 20)
+                .await;
+            let seen = me.seen(who);
+            assert_eq!((seen.person, seen.mixed), (Some(person), 0));
+            assert_eq!(seen.screens > 0, who.key == a.key, "화면은 가만 보낸다");
+            let (stats, encryption) = me.stats_of(who).await;
+            assert_eq!(encryption, MediaEncryption::Ok);
+            assert!(stats.camera_recv.unwrap().height > 0);
+            assert!(stats.camera_send.unwrap().fps > 0.0);
+        }
+    }
+    assert!(b.seen(&a).size.1 <= 360, "공유하는 사람의 얼굴은 작게");
+
+    // 공유가 끝나고 다음 사람이 공유해도 얼굴은 이어진다
+    a.handle.stop_share();
+    let end = Instant::now() + Duration::from_secs(10);
+    while let Err(e) = b.handle.start_share(screen()) {
+        assert!(Instant::now() < end, "차례가 오지 않음: {e}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a.until("나의 화면", 20, |m| m.seen(&b).screens > 20).await;
+    let before = [(&b, &a), (&a, &b), (&b, &c)].map(|(m, w)| m.seen(w).faces);
+    tokio::time::sleep(T).await;
+    let after = [(&b, &a), (&a, &b), (&b, &c)].map(|(m, w)| m.seen(w).faces);
+    assert!(
+        before.iter().zip(&after).all(|(x, y)| y > x),
+        "{before:?} {after:?}"
+    );
+    for m in [a, b, c] {
         m.handle.hang_up().await;
     }
 }

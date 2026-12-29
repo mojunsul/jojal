@@ -8,10 +8,13 @@
 //! OpenGL은 Slint가 화면을 그리는 동안에만 쓸 수 있다. 그래서 [`show`]는 프레임을 놓아두고 다시
 //! 그려 달라고만 하고, 그리기 직전([`on_render`])에 텍스처로 옮긴다.
 //!
+//! 보이는 자리의 크기로 줄이고 키우는 일도 GPU가 한다([`scale`]). Slint는 크기가 맞는 그림을 그대로 놓는다.
+//!
 //! GPU를 쓸 수 없으면(CPU 그리기, 오래되거나 CPU로 흉내 내는 OpenGL, 중간에 실패) [`show`]가 `false`를 돌려준다. 그러면
 //! 보내는 쪽이 다음 프레임부터 예전처럼 작업 스레드에서 RGBA로 바꿔 넘긴다. 그래서 첫 장은 늘 RGBA다.
 
 mod gl;
+mod scale;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -97,12 +100,27 @@ impl Place {
             Place::Face(i) => crate::camera::set_picture(w, i, image),
         }
     }
+
+    /// 화면 공유가 놓일 자리의 크기 (모니터의 픽셀).
+    fn area(self, w: &AppWindow) -> (u32, u32) {
+        let scale = w.window().scale_factor();
+        // 배율을 곱한 값이 999.9999처럼 나올 수 있다.
+        let pixels = |length: f32| (length * scale + 0.01).max(0.0) as u32;
+        (pixels(w.get_stage_width()), pixels(w.get_stage_height()))
+    }
 }
 
 /// 프레임을 텍스처로 옮기는 도구. 시험에서는 OpenGL 없이 가짜를 쓴다.
 trait Converter {
-    /// 프레임을 그 자리의 텍스처에 RGBA로 옮기고, 그 텍스처를 가리키는 그림을 준다.
-    fn convert(&mut self, place: Place, frame: &I420Buffer) -> Result<Image, String>;
+    /// 프레임을 RGBA로 바꾸고 `area` 안에 맞는 크기로 줄이거나 키워, 그 텍스처를 가리키는 그림을 준다.
+    fn convert(
+        &mut self,
+        place: Place,
+        frame: &I420Buffer,
+        area: (u32, u32),
+    ) -> Result<Image, String>;
+    /// 자리의 크기가 바뀌었으면 마지막 프레임을 새 크기로 다시 맞춘다. 그대로면 `None`.
+    fn refit(&mut self, place: Place, area: (u32, u32)) -> Option<Result<Image, String>>;
     /// 텍스처를 모두 지운다.
     fn free(&mut self);
 }
@@ -143,11 +161,20 @@ impl Screen {
     fn convert_waiting(&mut self, w: &AppWindow) {
         for place in Place::all() {
             let i = place.index();
+            // 얼굴은 보일 크기에 가까운 단계로 받아 온다. 따로 맞추지 않고 Slint가 칸을 덮게 놓는다.
+            let area = (!matches!(place, Place::Face(_))).then(|| place.area(w));
             let Some(frame) = self.waiting[i].take() else {
+                if let Some(area) = area {
+                    self.refit(w, place, area);
+                }
                 continue;
             };
             let converted = match &mut self.converter {
-                Some(c) => c.convert(place, frame.i420()),
+                Some(c) => {
+                    let frame = frame.i420();
+                    let own = (frame.width(), frame.height());
+                    c.convert(place, frame, area.unwrap_or(own))
+                }
                 None => Err("앞 자리에서 실패함".into()),
             };
             match converted {
@@ -161,6 +188,19 @@ impl Screen {
                     self.stop_gpu(Some(w));
                 }
             }
+        }
+    }
+
+    /// 새 프레임 없이 창 크기만 바뀌었을 때 마지막 프레임을 새 크기로 맞춘다.
+    fn refit(&mut self, w: &AppWindow, place: Place, area: (u32, u32)) {
+        if !self.borrowed[place.index()] {
+            return;
+        }
+        match self.converter.as_mut().and_then(|c| c.refit(place, area)) {
+            Some(Ok(image)) => place.set(w, image),
+            // 앞서 맞춘 그림이 남아 있으므로 그대로 두고, 다음 프레임에서 다시 해 본다.
+            Some(Err(why)) => log::warn!("창 크기에 맞춰 다시 그리지 못함: {why}"),
+            None => {}
         }
     }
 
@@ -226,29 +266,48 @@ pub fn on_render(window: &Weak<AppWindow>, state: &RenderingState, api: &Graphic
     });
 }
 
-/// 색 비교용 그림을 GPU와 CPU로 한 번씩 바꿔 그리고, 화면 픽셀이 가장 크게 다른 값(0~255)을 준다.
+/// 견줄 그림을 GPU로 그린 것과 CPU로 만든 것([`scale::expected`])에서 가장 크게 다른 값(0~255).
 ///
-/// GPU를 쓰고 있을 때만 부른다. 홀수 크기와 줄 간격이 넓은 프레임까지 본다.
-pub fn color_difference(w: &AppWindow) -> Result<u8, PlatformError> {
+/// GPU를 쓰고 있을 때만 부른다. 창보다 큰 그림과 작은 그림, 홀수 크기와 줄 간격이 넓은 프레임을 보고,
+/// 새 프레임 없이 자리만 바뀌어도 다시 맞추는지 본다.
+pub fn drawing_difference(w: &AppWindow) -> Result<u8, PlatformError> {
+    let failed = |why: &str| PlatformError::Other(why.into());
+    let chat = w.get_chat_open();
     let mut worst = 0;
-    for (width, height, padding) in [(1280, 720, 0), (333, 187, 13)] {
+    for (width, height, padding) in [(2560, 1440, 0), (1280, 720, 0), (333, 187, 13)] {
         let chart = || YuvFrame::new(Box::new(color_chart(width, height, padding)));
+        w.set_chat_open(false);
         show(w, Place::Test, Picture::Yuv(chart()));
-        let gpu = w.window().take_snapshot()?;
-        if !is_on() {
-            return Err(PlatformError::Other("GPU를 쓰다가 실패함".into()));
+        // 대화 칸을 열면 자리가 좁아진다. 새 프레임 없이 있던 그림을 다시 맞춰야 한다.
+        for chat_open in [false, true] {
+            let before = Place::Test.area(w);
+            w.set_chat_open(chat_open);
+            let area = Place::Test.area(w);
+            if chat_open == (area == before) {
+                return Err(failed("자리가 바뀌지 않음"));
+            }
+            let gpu = w.window().take_snapshot()?;
+            if !is_on() {
+                return Err(failed("GPU를 쓰다가 실패함"));
+            }
+            let drawn = w.get_video_frame();
+            let want = scale::expected(chart().i420(), area);
+            if drawn.size() != want.size() {
+                return Err(failed("자리에 맞는 크기로 그리지 않음"));
+            }
+            w.set_video_frame(Image::from_rgb8(want));
+            let cpu = w.window().take_snapshot()?;
+            w.set_video_frame(drawn);
+            // 그림이 안 나온 빈 화면끼리 같다고 하지 않게, 여러 색이 있는지 먼저 본다.
+            let colors: HashSet<_> = cpu.as_bytes().as_chunks::<4>().0.iter().collect();
+            if colors.len() < 256 {
+                return Err(failed("견줄 그림이 보이지 않음"));
+            }
+            let diff = gpu.as_bytes().iter().zip(cpu.as_bytes());
+            worst = worst.max(diff.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(255));
         }
-        let cpu = cpu_image(chart().i420());
-        SCREEN.with_borrow_mut(|s| s.set_cpu(w, Place::Test, cpu));
-        let cpu = w.window().take_snapshot()?;
-        // 그림이 안 나온 빈 화면끼리 같다고 하지 않게, 여러 색이 있는지 먼저 본다.
-        let colors: HashSet<_> = cpu.as_bytes().as_chunks::<4>().0.iter().collect();
-        if colors.len() < 256 {
-            return Err(PlatformError::Other("색 비교용 그림이 보이지 않음".into()));
-        }
-        let diff = gpu.as_bytes().iter().zip(cpu.as_bytes());
-        worst = worst.max(diff.map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(255));
     }
+    w.set_chat_open(chat);
     Ok(worst)
 }
 
@@ -257,10 +316,13 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use slint::PhysicalSize;
+
     use super::*;
     use crate::testing::{on_ui, window};
 
-    type Calls = Rc<RefCell<Vec<(Place, u32)>>>;
+    /// (자리, 프레임 폭 또는 다시 맞추면 0, 자리의 크기)
+    type Calls = Rc<RefCell<Vec<(Place, u32, (u32, u32))>>>;
 
     /// 받은 크기의 두 배짜리 그림을 돌려주는 가짜 (CPU로 바꾼 것과 구별하려고).
     struct Fake {
@@ -270,8 +332,13 @@ mod tests {
     }
 
     impl Converter for Fake {
-        fn convert(&mut self, place: Place, frame: &I420Buffer) -> Result<Image, String> {
-            self.calls.borrow_mut().push((place, frame.width()));
+        fn convert(
+            &mut self,
+            place: Place,
+            frame: &I420Buffer,
+            area: (u32, u32),
+        ) -> Result<Image, String> {
+            self.calls.borrow_mut().push((place, frame.width(), area));
             if self.broken {
                 return Err("시험".into());
             }
@@ -279,6 +346,14 @@ mod tests {
                 frame.width() * 2,
                 2,
             )))
+        }
+
+        fn refit(&mut self, place: Place, area: (u32, u32)) -> Option<Result<Image, String>> {
+            let last = self.calls.borrow().iter().rfind(|c| c.0 == place)?.2;
+            (last != area).then(|| {
+                self.calls.borrow_mut().push((place, 0, area));
+                Ok(Image::from_rgba8(SharedPixelBuffer::new(30, 2)))
+            })
         }
 
         fn free(&mut self) {
@@ -347,7 +422,8 @@ mod tests {
             assert!(s.show(&w, Place::Test, yuv(6)));
             assert_eq!(widths(&w), (0, 0), "그리기 전에는 옮기지 않는다");
             s.convert_waiting(&w);
-            assert_eq!(*calls.borrow(), [(Place::Friend, 4), (Place::Test, 6)]);
+            let sizes: Vec<_> = calls.borrow().iter().map(|c| (c.0, c.1)).collect();
+            assert_eq!(sizes, [(Place::Friend, 4), (Place::Test, 6)]);
             assert_eq!(widths(&w), (8, 12));
             s.convert_waiting(&w);
             assert_eq!(
@@ -355,6 +431,68 @@ mod tests {
                 2,
                 "새 프레임이 없으면 다시 올리지 않는다"
             );
+        });
+    }
+
+    /// 얼굴은 받은 크기 그대로 둔다. 창 크기가 바뀌어도 다시 맞추지 않는다.
+    #[test]
+    fn a_face_keeps_its_own_size() {
+        on_ui(|| {
+            let w = window();
+            let (mut s, calls, _) = fake(false);
+            s.show(&w, Place::Face(3), yuv(6));
+            s.convert_waiting(&w);
+            w.window().set_size(PhysicalSize::new(1400, 900));
+            s.convert_waiting(&w);
+            assert_eq!(*calls.borrow(), [(Place::Face(3), 6, (6, 2))]);
+        });
+    }
+
+    /// 5: 새 프레임이 없어도 창 크기에 맞춘다.
+    #[test]
+    fn the_last_frame_follows_the_window_size() {
+        on_ui(|| {
+            let w = window();
+            w.set_video_on(true);
+            w.set_chat_open(false);
+            for scale_factor in [1.0, 1.25] {
+                let (mut s, calls, _) = fake(false);
+                w.window()
+                    .dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+                        scale_factor,
+                    });
+                w.window().set_size(PhysicalSize::new(1500, 1000));
+                crate::testing::pump();
+                s.convert_waiting(&w);
+                assert!(calls.borrow().is_empty(), "보일 그림이 아직 없다");
+                s.show(&w, Place::Test, yuv(4));
+                s.convert_waiting(&w);
+                s.convert_waiting(&w);
+                let area = Place::Test.area(&w);
+                assert_eq!(*calls.borrow(), [(Place::Test, 4, area)]);
+                let left = (w.get_list_width() * scale_factor) as u32;
+                assert!(
+                    (1500 - left - 2..=1500 - left).contains(&area.0),
+                    "{area:?}"
+                );
+                assert!((700..1000).contains(&area.1), "{area:?}");
+                w.set_chat_open(true);
+                let chat = area.0 - Place::Test.area(&w).0;
+                assert_eq!(chat, (280.0 * scale_factor) as u32, "대화 칸은 뺀다");
+                w.set_chat_open(false);
+
+                w.window().set_size(PhysicalSize::new(1400, 900));
+                crate::testing::pump();
+                s.convert_waiting(&w);
+                let smaller = (area.0 - 100, area.1 - 100);
+                assert_eq!(calls.borrow()[1..], [(Place::Test, 0, smaller)]);
+                assert_eq!(widths(&w).1, 30);
+                // CPU로 바꾼 그림은 맞추지 않는다.
+                s.show(&w, Place::Test, SharedPixelBuffer::new(10, 2).into());
+                w.window().set_size(PhysicalSize::new(1300, 900));
+                s.convert_waiting(&w);
+                assert_eq!((calls.borrow().len(), widths(&w).1), (2, 10));
+            }
         });
     }
 
