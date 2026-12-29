@@ -219,6 +219,11 @@ export component AppWindow inherits Window {
     in property <string> send-weak;
     in property <string> recv-weak;
     out property <string> weak-text: root.send-weak != "" ? root.send-weak : root.recv-weak;
+    // ── 전체 화면으로 보기 (이슈 #208) ──
+    out property <bool> full-view;
+    out property <bool> pointer-hidden;
+    callback full-view-changed();
+
     // 친구마다 낮춘 세로 픽셀 ("이름\t픽셀" 줄들). 앱이 안내 글을 만들 때만 쓴다.
     in-out property <string> lowered-to;
 

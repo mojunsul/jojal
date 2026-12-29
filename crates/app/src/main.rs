@@ -22,6 +22,7 @@ mod birds;
 mod call;
 mod desktop;
 mod frame;
+mod full_view;
 mod friends;
 mod gpu_video;
 #[cfg(test)]
@@ -443,6 +444,7 @@ fn prepare(window: &AppWindow) {
         .set_native_buttons(cfg!(target_os = "macos"));
     birds::wire(window);
     frame::wire(window);
+    full_view::wire(window);
 }
 
 /// 그리기 방식을 고른다. GPU가 안 되면 CPU 그리기로 바꾼다.
