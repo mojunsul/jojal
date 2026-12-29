@@ -50,7 +50,14 @@ fn the_window_fills_the_monitor_and_comes_back() {
     );
     // CI의 Linux에는 창 관리자가 없어서 창이 커지지 않는다.
     if !cfg!(target_os = "linux") {
-        assert_eq!(v["during"], v["monitor"], "모니터를 다 채운다");
+        for (i, from) in ["창", "최대화한 창"].into_iter().enumerate() {
+            let inside = &v["during"][i];
+            assert_eq!(
+                [&inside[0], &inside[1], &inside[2], &inside[3]],
+                [&0.into(), &0.into(), &v["monitor"][0], &v["monitor"][1]],
+                "{from}에서 모니터를 다 채운다"
+            );
+        }
     }
     assert_eq!(v["after"], v["before"], "크기와 자리가 돌아온다");
     assert_eq!(

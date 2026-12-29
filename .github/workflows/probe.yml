@@ -24,4 +24,14 @@ jobs:
         env:
           JOJAL_WINDOW_TEST: "1"
         shell: bash
-        run: for i in 1 2; do cargo test -p jojal-app --test full_view -- --nocapture 2>&1 | grep -E "test |panicked|left:|right:|assert|TRACE|^ +(-?[0-9]+|true|false),?|max|after|before" || true; done
+        run: |
+          set +e
+          for b in none none max frame; do
+            [ "$b" = none ] || [ "$RUNNER_OS" = Windows ] || continue
+            echo "=== break $b"
+            P_BREAK=$b cargo test -p jojal-app --test full_view -- --nocapture > out.txt 2>&1
+            grep -E "^error|test result|panicked" out.txt
+            grep -A70 '"after"' out.txt | grep -B70 -m1 '^}' | tr -d ' \r\n'; echo
+          done
+      - if: always()
+        run: cargo clippy -p jojal-app --all-targets -- -D warnings

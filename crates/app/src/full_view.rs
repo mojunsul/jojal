@@ -14,6 +14,8 @@ use crate::{notify, toast, AppWindow};
 
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(target_os = "windows")]
+mod windows;
 
 /// 창을 만들면 바로 부른다.
 pub fn wire(window: &AppWindow) {
@@ -25,6 +27,12 @@ pub fn wire(window: &AppWindow) {
             #[cfg(target_os = "macos")]
             if w.get_full_view() {
                 mac::remember(&w);
+            }
+            #[cfg(target_os = "windows")]
+            if w.get_full_view() {
+                windows::enter(&w);
+            } else {
+                windows::leave(&w);
             }
             toast::sync(&w);
             watch_the_window(&w);
@@ -98,7 +106,8 @@ type Frame = (i32, i32, u32, u32, bool);
 pub struct Visited {
     monitor: Option<(u32, u32)>,
     before: Option<Frame>,
-    during: (u32, u32),
+    /// 보통 창에서, 최대화한 창에서 들어갔을 때
+    during: [Option<Frame>; 2],
     after: Option<Frame>,
     entered: bool,
     buttons_hidden: bool,
@@ -138,38 +147,6 @@ fn fit_the_monitor(w: &AppWindow) {
     }
 }
 
-fn trace(w: &AppWindow) {
-    let weak = w.as_weak();
-    let t0 = std::time::Instant::now();
-    let last = Rc::new(std::cell::RefCell::new(String::new()));
-    let timer = Box::leak(Box::new(slint::Timer::default()));
-    timer.start(slint::TimerMode::Repeated, Duration::from_millis(30), move || {
-        let Some(w) = weak.upgrade() else { return };
-        let s = w.window().size();
-        let line = w
-            .window()
-            .with_winit_window(|win| {
-                format!(
-                    "in {:?} pos {:?} outer {:?} inner {:?} slint {}x{} zoomed {} fs {} full_view {}",
-                    win.inner_position().map(|p| (p.x, p.y)).ok(),
-                    win.outer_position().map(|p| (p.x, p.y)).ok(),
-                    <(u32, u32)>::from(win.outer_size()),
-                    <(u32, u32)>::from(win.inner_size()),
-                    s.width, s.height,
-                    win.is_maximized(),
-                    win.fullscreen().is_some(),
-                    w.get_full_view(),
-                )
-            })
-            .unwrap_or_default();
-        if *last.borrow() != line {
-            println!("TRACE {:>6} {line}", t0.elapsed().as_millis());
-            *last.borrow_mut() = line;
-        }
-    });
-}
-
-
 fn is_out(w: &AppWindow) -> bool {
     !w.get_full_view() && !w.window().is_fullscreen()
 }
@@ -184,7 +161,6 @@ fn settle() -> Result<(), slint::PlatformError> {
 
 impl Visit {
     pub fn start(w: &AppWindow, full: bool) -> Self {
-        trace(w);
         w.set_call_phase("in-call".into());
         crate::call::upsert_peer(w, "시험", "", true);
         w.set_remote_sharing(true);
@@ -214,7 +190,7 @@ impl Visit {
             Some((size.width, size.height))
         });
         let is_full = || w.get_full_view() && w.window().is_fullscreen();
-        let size = w.window().size();
+        let from_window = frame(w);
         let (entered, buttons_hidden) = (is_full() == self.full, w.get_pointer_hidden());
         w.invoke_close_full();
         settle()?;
@@ -230,6 +206,7 @@ impl Visit {
         let largest = frame(w);
         w.invoke_open_full();
         settle()?;
+        let from_maximized = frame(w);
         w.invoke_close_full();
         settle()?;
         let maximized = [largest, frame(w)];
@@ -238,25 +215,16 @@ impl Visit {
         let again = w.get_full_view();
         w.window().with_winit_window(|win| win.set_fullscreen(None));
         settle()?;
-        let after_system = frame(w);
-        let weak = w.as_weak();
-        slint::Timer::single_shot(Duration::ZERO, move || {
-            if let Some(w) = weak.upgrade() {
-                w.window().set_maximized(false);
-            }
-        });
-        settle()?;
-        println!("TRACE unmaximized {:?}", frame(w));
         Ok(Visited {
             monitor: monitor.flatten(),
             before: self.before.get(),
-            during: (size.width, size.height),
+            during: [from_window, from_maximized],
             after,
             entered,
             buttons_hidden,
             left,
             maximized,
-            after_system,
+            after_system: frame(w),
             followed_the_system: again && is_out(w),
         })
     }
