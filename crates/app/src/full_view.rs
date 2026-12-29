@@ -18,6 +18,7 @@ pub fn wire(window: &AppWindow) {
     window.on_full_view_changed(move || {
         if let Some(w) = weak.upgrade() {
             toast::sync(&w);
+            watch_the_window(&w);
         }
     });
     let weak = window.as_weak();
@@ -27,6 +28,38 @@ pub fn wire(window: &AppWindow) {
                 .with_winit_window(|win| win.set_cursor_visible(!hide));
         }
     });
+}
+
+thread_local! {
+    static WATCH: slint::Timer = slint::Timer::default();
+}
+
+/// 전체 화면인 동안 창이 저절로 줄어들었는지 가끔 본다. Mac의 초록 버튼으로 나오면
+/// 창이 다 줄어든 뒤에야 상태가 바뀌어서 창 크기 알림만으로는 알 수 없다.
+fn watch_the_window(w: &AppWindow) {
+    let weak = w.as_weak();
+    let look = move || {
+        if let Some(w) = weak.upgrade() {
+            let full = w
+                .window()
+                .with_winit_window(|win| win.fullscreen().is_some());
+            leave_if_shrunk(&w, full);
+        }
+    };
+    WATCH.with(|t| {
+        if w.get_full_view() {
+            t.start(slint::TimerMode::Repeated, Duration::from_millis(500), look);
+        } else {
+            t.stop();
+        }
+    });
+}
+
+/// `full`은 창이 정말 전체 화면인지. 창을 아직 볼 수 없으면 `None`.
+fn leave_if_shrunk(w: &AppWindow, full: Option<bool>) {
+    if full == Some(false) {
+        w.invoke_close_full();
+    }
 }
 
 /// 창이 앞으로 오거나 뒤로 갔을 때 부른다.
@@ -60,6 +93,8 @@ pub struct Visited {
     entered: bool,
     buttons_hidden: bool,
     left: bool,
+    /// 다시 들어간 뒤 운영체제가 창을 줄였을 때 앱도 나왔는지
+    followed_the_system: bool,
 }
 
 /// 창이 뜨거나 바뀐 뒤 자리잡을 때까지. Mac은 전체 화면으로 바뀌는 데 1초쯤 걸린다.
@@ -71,6 +106,18 @@ fn frame(w: &AppWindow) -> Option<Frame> {
         .with_winit_window(|win| win.outer_position().ok())
         .flatten()
         .map(|at| (at.x, at.y, size.width, size.height))
+}
+
+fn is_out(w: &AppWindow) -> bool {
+    !w.get_full_view() && !w.window().is_fullscreen()
+}
+
+/// 바꾼 창이 자리잡을 때까지 화면을 돌린다.
+fn settle() -> Result<(), slint::PlatformError> {
+    slint::Timer::single_shot(SETTLE * 2, || {
+        let _ = slint::quit_event_loop();
+    });
+    slint::run_event_loop_until_quit()
 }
 
 impl Visit {
@@ -101,18 +148,22 @@ impl Visit {
         let size = w.window().size();
         let (entered, buttons_hidden) = (is_full() == self.full, w.get_pointer_hidden());
         w.invoke_close_full();
-        slint::Timer::single_shot(SETTLE * 2, || {
-            let _ = slint::quit_event_loop();
-        });
-        slint::run_event_loop_until_quit()?;
+        settle()?;
+        let (after, left) = (frame(w), is_out(w));
+        w.invoke_open_full();
+        settle()?;
+        let again = w.get_full_view();
+        w.window().with_winit_window(|win| win.set_fullscreen(None));
+        settle()?;
         Ok(Visited {
             monitor: monitor.flatten(),
             before: self.before.get(),
             during: (size.width, size.height),
-            after: frame(w),
+            after,
             entered,
             buttons_hidden,
-            left: !w.get_full_view() && !w.window().is_fullscreen(),
+            left,
+            followed_the_system: again && is_out(w),
         })
     }
 }

@@ -39,6 +39,7 @@ fn the_window_fills_the_monitor_and_comes_back() {
     println!("{v:#}");
     assert_eq!(v["entered"], true, "들어간 상태");
     assert_eq!(v["left"], true, "나온 상태");
+    assert_eq!(v["followed_the_system"], true, "운영체제로 나온 것을 안다");
     assert_eq!(
         v["buttons_hidden"], true,
         "가만히 두면 버튼과 커서가 숨는다"

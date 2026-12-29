@@ -218,11 +218,35 @@ fn escape_and_the_system_both_lead_out() {
         key(&w, Key::Escape);
         assert!(!is_full(&w));
 
+        // 채팅을 접은 뒤에도 나온다.
+        press_button(&w, "전체 화면");
+        for _ in 0..2 {
+            press_button(&w, "채팅");
+        }
+        key(&w, Key::Escape);
+        assert!(!is_full(&w));
+
         press_button(&w, "전체 화면");
         w.window().set_fullscreen(false);
         pump();
         assert!(!is_full(&w), "운영체제가 창을 되돌렸다");
         assert_eq!(find_all(&w, "전체 화면").len(), 1);
+    });
+}
+
+/// 3: Mac의 초록 버튼은 창이 다 줄어든 뒤에야 상태가 바뀌고, 그때는 알림이 오지 않는다.
+#[test]
+fn a_window_that_shrank_on_its_own_is_noticed() {
+    on_ui(|| {
+        let w = in_full();
+        for still in [Some(true), None] {
+            leave_if_shrunk(&w, still);
+            pump();
+            assert!(is_full(&w), "{still:?}");
+        }
+        leave_if_shrunk(&w, Some(false));
+        pump();
+        assert!(!is_full(&w));
     });
 }
 
@@ -320,6 +344,9 @@ fn the_buttons_come_with_the_mouse_and_leave_when_it_rests() {
         assert!(!bar_is_up(&w));
         move_to(&w, 301.0, 300.0);
         assert!(bar_is_up(&w) && !w.get_pointer_hidden());
+        skip(IDLE);
+        move_to(&w, 301.0, 340.0);
+        assert!(bar_is_up(&w), "세로로만 움직여도");
 
         // 움직이는 동안에는 남아 있고, 버튼 위에서는 멈춰도 남아 있다.
         for i in 0..5 {
@@ -334,13 +361,21 @@ fn the_buttons_come_with_the_mouse_and_leave_when_it_rests() {
         skip(IDLE);
         assert!(!bar_is_up(&w));
 
+        // 움직이지 않고 눌러도 뜬다.
+        let press = |x, y| {
+            let (position, button) = (LogicalPosition::new(x, y), PointerEventButton::Left);
+            w.window()
+                .dispatch_event(WindowEvent::PointerPressed { position, button });
+            w.window()
+                .dispatch_event(WindowEvent::PointerReleased { position, button });
+            pump();
+        };
+        press(400.0, 300.0);
+        assert!(bar_is_up(&w));
+        skip(IDLE);
+
         // 숨은 끊기 자리를 눌러도 끊기지 않는다. 화면이 손가락으로 눌리면 바로 누르는 일이 있다.
-        let (position, button) = (LogicalPosition::new(x, y), PointerEventButton::Left);
-        w.window()
-            .dispatch_event(WindowEvent::PointerPressed { position, button });
-        w.window()
-            .dispatch_event(WindowEvent::PointerReleased { position, button });
-        pump();
+        press(x, y);
         assert!(hung_up.0.borrow().is_empty());
         assert!(bar_is_up(&w), "대신 버튼이 뜬다");
     });
@@ -358,14 +393,19 @@ fn the_keyboard_finds_the_buttons_too() {
         assert!(!bar_is_up(&w) && w.get_muted() == muted && is_full(&w));
         key(&w, Key::Tab);
         assert!(bar_is_up(&w));
-        // 버튼에 가 있다가 숨으면, 안 보이는 버튼이 눌리지 않는다.
-        for _ in 0..5 {
+        // 탭으로 옮겨 다니는 동안에는 남아 있다.
+        for _ in 0..4 {
+            skip(Duration::from_secs(2));
             key(&w, Key::Tab);
+            assert!(bar_is_up(&w));
         }
+        // 버튼에 가 있다가 숨으면, 안 보이는 버튼이 눌리지 않는다.
         skip(IDLE);
         assert!(!bar_is_up(&w));
         key(&w, Key::Return);
         assert!(is_full(&w) && w.get_muted() == muted && !w.get_chat_open());
+        key(&w, Key::Escape);
+        assert!(!is_full(&w), "Esc는 그래도 듣는다");
     });
 }
 
