@@ -159,26 +159,35 @@ fn the_share_button_says_who_is_sharing() {
             }
             pump();
         };
-        let button = find(&w, "화면 공유");
-        let (at, size) = (button.absolute_position(), button.size());
-        let (x, y) = (at.x + size.width / 2.0, at.y + size.height / 2.0);
-        click(x, y);
+        // 친구 화면을 볼 때는 목록이 접혀 버튼이 옮겨 간다.
+        let center = |label: &str| {
+            let button = find(&w, label);
+            let (at, size) = (button.absolute_position(), button.size());
+            (at.x + size.width / 2.0, at.y + size.height / 2.0)
+        };
+        let press = |label: &str| {
+            let (x, y) = center(label);
+            click(x, y);
+        };
+        press("화면 공유");
         assert_eq!(pressed.borrow().len(), 1);
         assert!(!shows(&w, WHY_NOT));
 
         watch(&w, true);
-        let blocked = find(&w, &format!("화면 공유, {WHY_NOT}"));
+        let label = format!("화면 공유, {WHY_NOT}");
+        let blocked = find(&w, &label);
         assert_eq!(blocked.accessible_enabled(), Some(false));
-        click(x, y);
+        press(&label);
         blocked.invoke_accessible_default_action();
         assert_eq!(pressed.borrow().len(), 1, "눌리지 않는다");
         assert!(shows(&w, WHY_NOT));
         let words = ElementHandle::find_by_accessible_label(&w, WHY_NOT)
             .next()
             .unwrap();
+        let (x, top) = (center(&label).0, blocked.absolute_position().y);
         let (left, width) = (words.absolute_position().x, words.size().width);
         assert!((left + width / 2.0 - x).abs() <= 1.0, "버튼 가운데 위");
-        assert!(words.absolute_position().y + words.size().height < at.y);
+        assert!(words.absolute_position().y + words.size().height < top);
         // 마우스가 떠나면 사라진다.
         let position = LogicalPosition::new(300.0, 300.0);
         w.window()
@@ -188,7 +197,7 @@ fn the_share_button_says_who_is_sharing() {
 
         // 끝나면 바로 돌아온다. 내가 공유하는 동안에는 멈출 수 있다.
         watch(&w, false);
-        click(x, y);
+        press("화면 공유");
         assert_eq!(pressed.borrow().len(), 2);
         w.set_sharing(true);
         pump();
