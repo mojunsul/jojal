@@ -423,7 +423,7 @@ pub struct FacePattern {
 /// 사람마다 다른 바탕색 (U, V). 시험 영상이나 화면에는 없는 색으로 골랐다.
 fn tint(person: u8) -> (u8, u8) {
     let u = [76, 100, 152, 176][(person % 4) as usize];
-    let v = [84, 172][(person / 4 % 2) as usize];
+    let v = [74, 182][(person / 4 % 2) as usize];
     (u, v)
 }
 
@@ -949,8 +949,12 @@ mod tests {
             let f = FacePattern::new(320, 180, 30, person).next_frame();
             assert_eq!(FacePattern::person_of(&f), Some(person));
         }
-        let other = TestPattern::new(320, 180).next_frame();
-        assert_eq!(FacePattern::person_of(&other), None);
+        // 시험 화면의 색은 12초에 한 바퀴 돈다. 어느 때에도 사람으로 보이지 않는다.
+        let mut screen = TestPattern::new(64, 64);
+        for n in 0..360 {
+            let seen = FacePattern::person_of(&screen.next_frame());
+            assert_eq!(seen, None, "{n}번째 장");
+        }
         assert_eq!(
             FacePattern::person_of(&I420Buffer::new_black(320, 180)),
             None

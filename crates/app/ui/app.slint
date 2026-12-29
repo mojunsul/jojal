@@ -77,6 +77,8 @@ export component AppWindow inherits Window {
             root.chat-was-open = root.chat-open;
             root.chat-open = false;
             root.list-open = false;
+            // 고르는 사이에 친구가 먼저 시작했다.
+            root.share-picker-open = false;
         } else {
             root.close-full();
             root.chat-open = root.chat-was-open;
@@ -218,6 +220,8 @@ export component AppWindow inherits Window {
     in property <string> sharing-text: "내 화면을 공유하고 있어요";
     // 상대가 공유 중인지와 받은 화면
     in property <bool> remote-sharing;
+    // 한 통화에서 한 사람만 공유한다. 친구가 공유하는 동안 내 버튼을 누를 수 없는 까닭.
+    out property <string> share-why-not: root.remote-sharing && !root.sharing ? root.remote-sharer + " 님이 공유하고 있어요" : "";
     in property <image> remote-frame;
     in property <string> share-stats;
     // ── 공유 소리 크기 (이슈 #209) ──
@@ -733,6 +737,7 @@ export component AppWindow inherits Window {
                             sharing: root.sharing;
                             in-call: root.call-phase == "in-call";
                             share-starting: root.share-starting;
+                            share-why-not: root.share-why-not;
                             chat-open: root.chat-open;
                             chat-unread: root.chat-unread;
                             changed has-hover => { root.bar-hover = self.has-hover; }
@@ -777,6 +782,7 @@ export component AppWindow inherits Window {
                 weak: root.weak-text;
                 in-call: root.call-phase == "in-call";
                 share-starting: root.share-starting;
+                share-why-not: root.share-why-not;
                 watching: root.remote-sharing;
                 open-full => { root.open-full(); }
                 toggle-mute => {

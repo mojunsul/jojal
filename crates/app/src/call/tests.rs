@@ -904,6 +904,59 @@ fn screens_are_shared_both_ways() {
     });
 }
 
+/// 이슈 #215: 친구가 공유하는 동안에는 시작되지 않고, 겹치면 한 사람만 남는다.
+#[test]
+fn only_one_of_us_shares_at_a_time() {
+    on_ui(|| {
+        let r = Rig::new();
+        let mut friend = r.talking("방");
+        friend.handle.start_share(pattern()).unwrap();
+        r.wait("친구 화면", |w| w.get_remote_sharing());
+        assert_eq!(r.w.get_share_why_not(), "나래 님이 공유하고 있어요");
+        r.w.set_share_starting(true);
+        r.send(UiCommand::StartShare(pattern()));
+        r.wait_text("화면 공유를 시작하지 못했어요: 나래 님이 공유하고 있어요");
+        r.wait("버튼", |w| !w.get_share_starting());
+        assert!(!r.w.get_sharing() && r.w.get_remote_sharing());
+        friend.handle.stop_share();
+        r.wait("친구 공유 멈춤", |w| !w.get_remote_sharing());
+        assert_eq!(r.w.get_share_why_not(), "");
+
+        // 내가 공유하는 동안 친구가 시작해도 그대로다
+        r.send(UiCommand::StartShare(pattern()));
+        r.wait("내 공유", |w| w.get_sharing());
+        friend.wait("친구가 앎", |ev| {
+            matches!(ev, CallEvent::RemoteShare { sharing: true, .. })
+        });
+        assert!(friend.handle.start_share(pattern()).is_err());
+        assert!(r.w.get_sharing() && !r.w.get_remote_sharing());
+        r.send(UiCommand::StopShare);
+        r.wait("멈춤", |w| !w.get_sharing());
+        friend.wait("친구가 앎", |ev| {
+            matches!(ev, CallEvent::RemoteShare { sharing: false, .. })
+        });
+
+        // 거의 동시에 눌러도 화면은 하나고, 내 버튼은 그에 맞는다
+        for _ in 0..5 {
+            r.send(UiCommand::StartShare(pattern()));
+            let _ = friend.handle.start_share(pattern());
+            r.wait("한 사람만", |w| {
+                let theirs = friend.handle.is_sharing();
+                w.get_sharing() != theirs && w.get_remote_sharing() == theirs
+            });
+            r.send(UiCommand::StopShare);
+            friend.handle.stop_share();
+            r.wait("둘 다 멈춤", |w| {
+                !w.get_sharing() && !w.get_remote_sharing()
+            });
+            friend.events.try_recv().ok();
+            std::thread::sleep(Duration::from_millis(300));
+            pump();
+        }
+        r.quit();
+    });
+}
+
 /// 공유 소리 크기 1, 3, 4 (이슈 #209)
 #[test]
 fn the_volume_of_a_friends_share_is_set_for_the_call() {

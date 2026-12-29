@@ -25,6 +25,7 @@ export component FullBar inherits Rectangle {
     in property <bool> sharing;
     in property <bool> in-call;
     in property <bool> share-starting;
+    in property <string> share-why-not;
     in property <bool> chat-open;
     in property <bool> chat-unread;
     // 친구 화면과 함께 소리가 오는지, 그 크기, 크기 막대가 열려 있는지
@@ -64,6 +65,7 @@ export component FullBar inherits Rectangle {
                     text: root.sharing ? "공유 멈추기" : "화면 공유";
                     on: root.sharing;
                     enabled: root.in-call && !root.share-starting;
+                    why-not: root.share-why-not;
                     clicked => { root.toggle-share(); }
                 }
                 VerticalLayout {
