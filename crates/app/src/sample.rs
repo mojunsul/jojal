@@ -222,7 +222,7 @@ fn point_at_share(w: slint::Weak<AppWindow>) {
             let size = window.window().size();
             let size = size.to_logical(window.window().scale_factor());
             let (left, up) = if window.get_full_view() {
-                (72.0, 85.0)
+                (129.0, 85.0)
             } else {
                 (0.0, 33.0)
             };
