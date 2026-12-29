@@ -1,3 +1,4 @@
+use jojal_core::camera::{CameraProblem, CameraTarget};
 use jojal_core::capture::CaptureTarget;
 use jojal_core::lobby::{FriendStatus, Person};
 use jojal_core::profile::Friends;
@@ -8,7 +9,8 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use super::*;
 use crate::testing::{
-    key, on_ui, pump, quiet_lobby, runtime, state, wait_state, wait_until, window, TempDir,
+    key, needs_drawing, on_ui, pump, quiet_lobby, runtime, state, wait_state, wait_until, window,
+    TempDir,
 };
 
 fn peers(w: &AppWindow) -> Vec<PeerItem> {
@@ -687,6 +689,8 @@ impl Rig {
         let (lobby, real) = quiet_lobby(&rt, &me, &profile);
         let (tx, rx) = unbounded_channel();
         let (events_tx, events) = unbounded_channel();
+        let faces = Faces::new(w.as_weak());
+        camera::wire(&w, &tx, faces.clone(), &dir.0);
         let task = rt.spawn(run(
             rx,
             w.as_weak(),
@@ -695,6 +699,7 @@ impl Rig {
             lobby,
             events,
             url.clone(),
+            faces.clone(),
         ));
         let mut s = state(&me.public_key());
         s.friends = vec![status("나래", friend.public_key(), true)];
@@ -905,6 +910,181 @@ fn screens_are_shared_both_ways() {
 }
 
 /// 공유 소리 크기 1, 3, 4 (이슈 #209)
+/// 색으로 사람을 구별하는 시험 얼굴.
+fn face(person: u8) -> CameraTarget {
+    CameraTarget::Pattern {
+        width: 640,
+        height: 360,
+        person,
+    }
+}
+
+fn person_in(w: &AppWindow, place: i32) -> Option<u8> {
+    use jojal_core::video::{FacePattern, I420Buffer};
+    let shot = w.get_face_pictures().row_data(place as usize)?.to_rgba8()?;
+    // 다시 I420으로 바꿔 색을 읽는다.
+    let (wide, high) = (shot.width() as usize, shot.height() as usize);
+    let mut out = I420Buffer::new(shot.width(), shot.height());
+    let (sy, su, sv) = out.strides();
+    let (y, u, v) = out.data_mut();
+    for row in 0..high {
+        for x in 0..wide {
+            let p = shot.as_slice()[row * wide + x];
+            let (r, g, b) = (p.r as f32, p.g as f32, p.b as f32);
+            y[row * sy as usize + x] = (0.257 * r + 0.504 * g + 0.098 * b + 16.0) as u8;
+            if row % 2 == 0 && x % 2 == 0 {
+                let at = |stride: u32| row / 2 * stride as usize + x / 2;
+                u[at(su)] = (-0.148 * r - 0.291 * g + 0.439 * b + 128.0).round() as u8;
+                v[at(sv)] = (0.439 * r - 0.368 * g - 0.071 * b + 128.0).round() as u8;
+            }
+        }
+    }
+    FacePattern::person_of(&out)
+}
+
+#[test]
+fn faces_are_seen_both_ways() {
+    on_ui(|| {
+        let r = Rig::new();
+        r.w.show().unwrap();
+        let mut friend = r.talking("방");
+        assert!(
+            !r.w.get_camera_on() && !r.w.get_any_camera(),
+            "늘 끈 채로 시작한다"
+        );
+
+        // 친구가 켜면 새가 있던 사람이 얼굴로 바뀐다
+        let camera = Camera::open(face(2), |_| {}, |_| {}).unwrap();
+        friend.handle.start_camera(camera).unwrap();
+        r.wait("친구 얼굴", |w| w.get_faces().row_count() == 1);
+        let place = r.w.get_faces().row_data(0).unwrap().face;
+        r.wait("친구 얼굴 그림", |w| person_in(w, place) == Some(2));
+        assert_eq!(r.w.get_sitting().row_count(), 0);
+
+        // 내가 켜면 친구가 본다
+        let camera = Camera::open(face(5), |_| {}, |_| {}).unwrap();
+        r.send(UiCommand::StartCamera(camera));
+        r.wait("내 카메라", |w| w.get_camera_on());
+        friend.wait("켰다는 소식", |ev| {
+            matches!(ev, CallEvent::RemoteCamera { on: true, .. })
+        });
+        r.send(UiCommand::StopCamera);
+        r.wait("내 카메라 끔", |w| !w.get_camera_on());
+        friend.wait("껐다는 소식", |ev| {
+            matches!(ev, CallEvent::RemoteCamera { on: false, .. })
+        });
+
+        // 친구가 끄면 다시 새로 앉는다
+        friend.handle.stop_camera();
+        r.wait("다시 새", |w| {
+            w.get_faces().row_count() == 0 && w.get_sitting().row_count() == 1
+        });
+        assert!(!r.w.get_any_camera());
+        r.send(UiCommand::HangUp);
+        r.idle();
+        r.quit();
+    });
+}
+
+#[test]
+fn hidden_faces_are_not_received() {
+    on_ui(|| {
+        let r = Rig::new();
+        r.w.show().unwrap();
+        let friend = r.talking("방");
+        let camera = Camera::open(face(3), |_| {}, |_| {}).unwrap();
+        friend.handle.start_camera(camera).unwrap();
+        r.wait("친구 얼굴", |w| w.get_faces().row_count() == 1);
+        let sent = || {
+            // 화면을 그려야 얼굴 칸의 크기가 정해진다.
+            needs_drawing(&r.w);
+            let all = r.rt.block_on(friend.handle.stats()).unwrap();
+            all[0].stats.camera_send.as_ref().map_or(0.0, |s| s.fps)
+        };
+        r.wait("보내는 중", |_| sent() > 5.0);
+        r.w.set_remote_sharing(true);
+        r.w.set_faces_hidden(true);
+        r.wait("숨기면 보내지 않음", |_| sent() == 0.0);
+        r.w.set_faces_hidden(false);
+        r.wait("다시 보임", |_| sent() > 5.0);
+        r.w.set_remote_sharing(false);
+        r.quit();
+    });
+}
+
+#[test]
+fn the_camera_goes_off_with_the_call() {
+    on_ui(|| {
+        let r = Rig::new();
+        let friend = r.talking("방");
+        let camera = Camera::open(face(1), |_| {}, |_| {}).unwrap();
+        friend.handle.start_camera(camera).unwrap();
+        r.send(UiCommand::StartCamera(
+            Camera::open(face(4), |_| {}, |_| {}).unwrap(),
+        ));
+        r.wait("둘 다 켬", |w| {
+            w.get_camera_on() && w.get_faces().row_count() == 1
+        });
+        r.send(UiCommand::HangUp);
+        r.idle();
+        assert!(!r.w.get_camera_on() && !r.w.get_any_camera());
+        assert_eq!(r.w.get_faces().row_count(), 0);
+        // 통화가 없을 때 켜면 그냥 꺼진다
+        let (dropped, is_dropped) = std::sync::mpsc::channel::<()>();
+        let camera = Camera::open(
+            face(4),
+            move |_| {
+                let _ = &dropped;
+            },
+            |_| {},
+        );
+        r.send(UiCommand::StartCamera(camera.unwrap()));
+        let off = std::sync::mpsc::TryRecvError::Disconnected;
+        r.wait("카메라가 꺼짐", |_| is_dropped.try_recv() == Err(off));
+        assert!(!r.w.get_camera_on());
+        drop(friend);
+
+        // 다음 통화도 끈 채로 시작한다
+        let _friend = r.talking("다른방");
+        assert!(!r.w.get_camera_on() && r.w.get_faces().row_count() == 0);
+        r.quit();
+    });
+}
+
+#[test]
+fn a_camera_that_stops_says_why() {
+    on_ui(|| {
+        let w = window();
+        w.set_call_phase("in-call".into());
+        camera::set_mine(&w, true);
+        let unplugged = CallEvent::CameraStopped {
+            problem: Some(CameraProblem::Unplugged),
+        };
+        assert_eq!(show(&w, unplugged), "카메라 연결이 끊겼어요");
+        assert!(!w.get_camera_on());
+        camera::set_mine(&w, true);
+        assert_eq!(show(&w, CallEvent::CameraStopped { problem: None }), "");
+        assert!(!w.get_camera_on(), "내가 끈 것은 말하지 않는다");
+        // 연결이 끊긴 친구의 얼굴은 남기지 않는다
+        show(&w, connected("가"));
+        let on = |on| CallEvent::RemoteCamera {
+            name: name("가"),
+            on,
+        };
+        show(&w, on(true));
+        assert!(w.get_any_camera());
+        let reason = "끊김".into();
+        show(
+            &w,
+            CallEvent::ConnectionLost {
+                name: name("가"),
+                reason,
+            },
+        );
+        assert!(!w.get_any_camera());
+    });
+}
+
 #[test]
 fn the_volume_of_a_friends_share_is_set_for_the_call() {
     on_ui(|| {
@@ -1293,8 +1473,15 @@ fn the_app_starts_with_the_computer_user_name() {
         let me = Arc::new(Identity::generate().unwrap());
         let profile = Profile::at(&dir.0);
         let url = "ws://127.0.0.1:1";
-        let (tx, _lobby, task) =
-            spawn_controller(rt.handle(), w.as_weak(), me.clone(), profile, url).unwrap();
+        let (tx, _lobby, task) = spawn_controller(
+            rt.handle(),
+            w.as_weak(),
+            me.clone(),
+            profile,
+            url,
+            Faces::new(w.as_weak()),
+        )
+        .unwrap();
         wait_until("내 이름", || !w.get_my_handle().is_empty());
         assert!(!w.get_nickname_chosen());
         if let Ok(expected) = Handle::of(&me.public_key(), &friends::default_nickname()) {
@@ -1329,8 +1516,15 @@ impl App {
         friends.add(friend.0, friend.1).unwrap();
         profile.save_friends(&friends).unwrap();
         let w = window();
-        let (commands, _lobby, task) =
-            spawn_controller(rt.handle(), w.as_weak(), me.clone(), profile, url).unwrap();
+        let (commands, _lobby, task) = spawn_controller(
+            rt.handle(),
+            w.as_weak(),
+            me.clone(),
+            profile,
+            url,
+            Faces::new(w.as_weak()),
+        )
+        .unwrap();
         Self {
             w,
             commands,

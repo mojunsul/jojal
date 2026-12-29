@@ -71,7 +71,7 @@ pub struct GlConverter {
     chroma_size: Option<glow::UniformLocation>,
     vertices: glow::VertexArray,
     corners: glow::Buffer,
-    textures: [Option<Textures>; Place::ALL.len()],
+    textures: [Option<Textures>; Place::COUNT],
 }
 
 /// 한 자리의 텍스처. 프레임 크기가 바뀔 때만 새로 만든다.
@@ -141,7 +141,7 @@ impl GlConverter {
     /// 프레임을 올리고 색을 바꿔 그린다. 부르는 쪽이 OpenGL 상태를 되돌린다.
     unsafe fn draw(&mut self, place: Place, frame: &I420Buffer) -> Result<Image, String> {
         let gl = &self.gl;
-        let slot = &mut self.textures[place as usize];
+        let slot = &mut self.textures[place.index()];
         let size = (frame.width(), frame.height());
         let fresh = slot.as_ref().is_none_or(|t| t.size != size);
         if fresh {

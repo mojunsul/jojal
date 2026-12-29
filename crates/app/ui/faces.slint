@@ -1,0 +1,325 @@
+// 카메라를 켠 사람의 얼굴 (이슈 #198).
+//
+// 얼굴이 있는 자리는 네 가지다: 통화 화면에 크게, 친구 화면 옆에 세로로, 채팅 위에 두 칸씩, 전체 화면 위에
+// 떠서. 어디로 옮겨도 같은 칸들이 자리만 바꾼다.
+
+import { Theme } from "theme.slint";
+import { Btn, BtnKind, Icon, IconBtn, Picker } from "widgets.slint";
+import { PeerItem } from "data.slint";
+
+export enum FacePlace { stage, beside, above-chat, floating }
+
+component FaceTile inherits Rectangle {
+    in property <image> picture;
+    in property <string> name;
+    // 화면을 공유하는 사람
+    in property <bool> sharing;
+    // 아래 그림과 구별되게 테두리와 그림자를 두를지
+    in property <bool> raised;
+    in property <length> radius: 8px;
+    // 메뉴를 보일지 (나에게는 없다)
+    in property <bool> has-menu;
+    in property <bool> can-kick;
+    callback ask(string);
+    property <bool> menu-shown: root.has-menu && (over.has-hover || root.menu-focused || root.menu-hovered);
+    property <bool> menu-focused;
+    property <bool> menu-hovered;
+
+    border-radius: root.radius;
+    drop-shadow-color: root.raised ? #00000066 : transparent;
+    drop-shadow-blur: root.raised ? 14px : 0px;
+    drop-shadow-offset-y: root.raised ? 4px : 0px;
+    // 그림이 칸을 다 덮으므로 바탕을 두면 둥근 모서리에 어두운 테가 비친다.
+    background: root.raised ? Theme.stage : transparent;
+    accessible-role: list-item;
+    accessible-label: root.name + (root.sharing ? ", 화면 공유 중" : "") + ", 카메라 켬";
+
+    Rectangle {
+        border-radius: root.radius;
+        clip: true;
+        Image {
+            width: 100%;
+            height: 100%;
+            source: root.picture;
+            image-fit: cover;
+        }
+    }
+    over := TouchArea {
+        enabled: root.has-menu;
+        // 이름은 왼쪽 아래에 있다.
+        Rectangle {
+            x: 8px;
+            y: parent.height - self.height - 8px;
+            width: min(who.preferred-width + 14px, parent.width - 16px);
+            height: 21px;
+            border-radius: 5px;
+            background: #000000A6;
+            who := Text {
+                x: 7px;
+                width: parent.width - 14px;
+                text: root.name;
+                color: #FFFFFF;
+                font-size: Theme.button;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        if root.has-menu: menu := ContextMenuArea {
+            more := IconBtn {
+                x: parent.width - self.width - 6px;
+                y: 6px;
+                icon: @image-url("icons/more.svg");
+                label: root.name + " 메뉴";
+                tint: #FFFFFF;
+                back: #000000A6;
+                hover-back: #000000D0;
+                opacity: root.menu-shown ? 1 : 0;
+                changed has-focus => { root.menu-focused = self.has-focus; }
+                changed has-hover => { root.menu-hovered = self.has-hover; }
+                clicked => { menu.show({ x: self.x, y: self.y + self.height + 2px }); }
+            }
+            Menu {
+                MenuItem {
+                    title: "차단…";
+                    activated => { root.ask("block"); }
+                }
+                if root.can-kick: MenuItem {
+                    title: "통화에서 내보내기…";
+                    activated => { root.ask("kick"); }
+                }
+            }
+        }
+    }
+    if root.sharing || root.raised: Rectangle {
+        border-radius: root.radius;
+        border-width: root.sharing ? 2.5px : 1px;
+        border-color: root.sharing ? Theme.online : #FFFFFF59;
+    }
+}
+
+export component FaceLayer inherits Rectangle {
+    in property <FacePlace> place;
+    // 얼굴이 보이는 친구들
+    in property <[PeerItem]> people;
+    // 자리마다의 그림. 0번은 나다.
+    in property <[image]> pictures;
+    in property <bool> mine;
+    // 아래 줄에 앉은 새가 있는지 (stage에서만)
+    in property <bool> birds;
+    in property <bool> is-host;
+    callback ask(string, string);
+
+    // 내 얼굴도 다른 칸과 나란한지
+    property <bool> in-row: root.mine && root.place != FacePlace.stage;
+    property <int> count: root.people.length + (root.in-row ? 1 : 0);
+    // 켠 친구가 아직 없어도 한 명이 켰을 때의 크기를 안다. 그래야 첫 장부터 맞는 크기로 온다.
+    property <int> n: max(1, root.count);
+    property <length> gap: 8px;
+    property <length> pad: root.place == FacePlace.stage ? 14px : root.place == FacePlace.above-chat ? 8px
+        : root.place == FacePlace.beside ? 6px : 0px;
+    property <length> strip: root.place == FacePlace.stage && root.birds ? 142px : 0px;
+    property <length> room-w: max(1px, root.width - 2 * root.pad);
+    property <length> room-h: max(1px, root.height - 2 * root.pad - root.strip);
+
+    // k칸씩 놓을 때 칸의 크기. 비율은 4:3과 16:9 사이다.
+    pure function rows(k: int) -> int { return ceil(root.n / k); }
+    pure function tile-w(k: int) -> length {
+        return min((root.room-w - root.gap * (k - 1)) / k, (root.room-h - root.gap * (root.rows(k) - 1)) / root.rows(k) * 16 / 9);
+    }
+    pure function tile-h(k: int) -> length {
+        return min((root.room-h - root.gap * (root.rows(k) - 1)) / root.rows(k), root.tile-w(k) * 3 / 4);
+    }
+    pure function area(k: int) -> float {
+        return k > root.n ? 0 : root.tile-w(k) / 1px * (root.tile-h(k) / 1px);
+    }
+    pure function larger(a: int, b: int) -> int { return root.area(b) > root.area(a) + 1 ? b : a; }
+    // 나란한 자리에서는 줄 수가 정해져 있다.
+    property <int> cols: root.place == FacePlace.above-chat ? 2 : root.place != FacePlace.stage ? 1
+        : root.larger(root.larger(root.larger(1, 2), root.larger(3, 4)), root.larger(root.larger(5, 6), 7));
+    property <length> most: root.place == FacePlace.floating ? 208px : root.room-w;
+    out property <length> cell-w: root.place == FacePlace.above-chat ? (root.room-w - root.gap) / 2 : min(root.most, root.tile-w(root.cols));
+    out property <length> cell-h: root.place == FacePlace.stage ? root.tile-h(root.cols) : root.cell-w * 9 / 16;
+    // 칸들이 차지하는 높이
+    property <length> used: root.rows(root.cols) * (root.cell-h + root.gap) - root.gap;
+    out property <length> needed: root.used + 2 * root.pad;
+    property <length> top: root.pad + (root.place == FacePlace.above-chat || root.place == FacePlace.floating ? 0px : (root.room-h - root.used) / 2);
+    pure function at-x(i: int) -> length {
+        let row = floor(i / root.cols);
+        // 마지막 줄은 가운데로 모은다. 채팅 위에서는 왼쪽부터 채운다.
+        let here = root.place == FacePlace.above-chat ? root.cols : min(root.cols, root.n - row * root.cols);
+        let line = here * (root.cell-w + root.gap) - root.gap;
+        let left = root.place == FacePlace.floating ? root.width - line : (root.width - line) / 2;
+        return left + mod(i, root.cols) * (root.cell-w + root.gap);
+    }
+    pure function at-y(i: int) -> length {
+        return root.top + floor(i / root.cols) * (root.cell-h + root.gap);
+    }
+    // 크게 보일 때 내 얼굴이 쓰는 폭
+    out property <length> my-width: !root.mine || root.place != FacePlace.stage ? 0px
+        : root.birds || root.people.length == 0 ? 176px : root.people.length > 1 ? 124px : 168px;
+
+    background: root.place == FacePlace.beside ? Theme.stage : transparent;
+    accessible-role: list;
+    accessible-label: "얼굴";
+
+    for p[i] in root.people: FaceTile {
+        x: root.at-x(i);
+        y: root.at-y(i);
+        width: root.cell-w;
+        height: root.cell-h;
+        radius: root.place == FacePlace.stage || root.place == FacePlace.floating ? 8px : 6px;
+        picture: root.pictures[p.face];
+        name: p.name;
+        sharing: p.sharing;
+        raised: root.place == FacePlace.floating;
+        has-menu: true;
+        can-kick: root.is-host;
+        ask(what) => { root.ask(what, p.name); }
+    }
+    if root.mine: FaceTile {
+        x: root.in-row ? root.at-x(root.people.length) : root.width - self.width - 14px;
+        y: root.in-row ? root.at-y(root.people.length) : root.height - self.height - 14px;
+        width: root.in-row ? root.cell-w : root.my-width;
+        height: root.in-row ? root.cell-h : root.my-width * 9 / 16;
+        radius: root.place == FacePlace.stage || root.place == FacePlace.floating ? 8px : 6px;
+        picture: root.pictures[0];
+        name: "나";
+        raised: root.place == FacePlace.floating || root.place == FacePlace.stage;
+    }
+}
+
+// 친구에게 보이기 전에 내 모습을 보고 카메라를 고르는 창
+export component CameraSheet inherits Rectangle {
+    in property <image> picture;
+    // 첫 장면이 왔는지
+    in property <bool> ready;
+    // 켤 수 없는 까닭과, 어떻게 하면 되는지. 설정에서 고칠 수 있으면 단추를 보인다.
+    in property <string> problem;
+    in property <string> hint;
+    in property <bool> can-allow;
+    in property <[string]> cameras;
+    in property <int> chosen;
+    callback pick(int);
+    callback allow();
+    callback cancel();
+    callback start();
+
+    background: Theme.shade;
+    TouchArea { clicked => { root.cancel(); } }
+    keys := FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                root.cancel();
+                return accept;
+            }
+            if e.text == Key.Return {
+                if root.ready { root.start(); }
+                return accept;
+            }
+            reject
+        }
+    }
+    box := Rectangle {
+        // 창이 낮으면 그림을 줄여 단추까지 보인다.
+        property <length> picture-height: min(404px * 9 / 16, max(120px, root.height - 40px - 156px));
+        width: min(440px, root.width - 40px);
+        height: 156px + self.picture-height;
+        background: Theme.pop;
+        border-radius: 11px;
+        border-width: 1px;
+        border-color: Theme.edge;
+        TouchArea { }
+        VerticalLayout {
+            padding: 18px;
+            padding-bottom: 16px;
+            Text {
+                height: 28px;
+                text: "카메라 켜기";
+                font-size: 16px;
+                font-weight: 600;
+                color: Theme.ink;
+                vertical-alignment: center;
+            }
+            Rectangle { height: 10px; }
+            Rectangle {
+                height: box.picture-height;
+                border-radius: 7px;
+                background: Theme.stage;
+                clip: true;
+                if root.ready: Image {
+                    width: 100%;
+                    height: 100%;
+                    source: root.picture;
+                    image-fit: cover;
+                    accessible-role: image;
+                    accessible-label: "내 모습";
+                }
+                if root.problem != "": VerticalLayout {
+                    alignment: center;
+                    spacing: 6px;
+                    HorizontalLayout {
+                        alignment: center;
+                        Icon {
+                            source: @image-url("icons/camera-off.svg");
+                            width: 28px;
+                            tint: #A9A9A8;
+                        }
+                    }
+                    Text {
+                        text: root.problem;
+                        color: #F3F3F1;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    if root.hint != "": Text {
+                        text: root.hint;
+                        color: #A9A9A8;
+                        font-size: Theme.button;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    if root.can-allow: HorizontalLayout {
+                        alignment: center;
+                        padding-top: 6px;
+                        Btn {
+                            text: "설정 열기";
+                            clicked => { root.allow(); }
+                        }
+                    }
+                }
+            }
+            Rectangle { height: 12px; }
+            Picker {
+                label: "카메라";
+                model: root.cameras;
+                current-index: root.chosen;
+                enabled: root.cameras.length > 0 && !root.can-allow;
+                selected => { root.pick(self.current-index); }
+            }
+            Rectangle { height: 16px; }
+            HorizontalLayout {
+                height: 28px;
+                spacing: 8px;
+                alignment: end;
+                Btn {
+                    text: "취소";
+                    height: 28px;
+                    pad: 14px;
+                    clicked => { root.cancel(); }
+                }
+                Btn {
+                    text: "켜기";
+                    label: "카메라 켜기";
+                    height: 28px;
+                    kind: BtnKind.go;
+                    pad: 14px;
+                    enabled: root.ready;
+                    clicked => { root.start(); }
+                }
+            }
+        }
+    }
+}

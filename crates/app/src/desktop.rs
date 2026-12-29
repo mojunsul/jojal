@@ -176,6 +176,11 @@ pub fn open_path(path: &Path) -> io::Result<()> {
     spawn(&mut open_command(path))
 }
 
+/// 운영체제의 설정 화면처럼 주소로 여는 것을 연다. 앱에 적어 둔 주소에만 쓴다.
+pub fn open_address(address: &str) -> io::Result<()> {
+    spawn(&mut open_command(Path::new(address)))
+}
+
 fn open_command(path: &Path) -> Command {
     let opener = if cfg!(target_os = "macos") {
         "/usr/bin/open"

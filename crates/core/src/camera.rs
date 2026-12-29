@@ -212,6 +212,39 @@ impl Drop for Camera {
     }
 }
 
+/// 거울처럼 좌우를 뒤집은 그림. 내 모습은 나에게만 이렇게 보인다. `most`보다 높으면 먼저 줄인다.
+pub fn mirrored(picture: &mut I420Buffer, most: u32) -> I420Buffer {
+    let (w, h) = (picture.width(), picture.height());
+    let (fw, fh) = fit_within(w, h, (u32::MAX / 2, most));
+    let small;
+    let from: &I420Buffer = if (fw, fh) == (w, h) {
+        picture
+    } else {
+        small = picture.scale(fw as i32, fh as i32);
+        &small
+    };
+    let mut out = I420Buffer::new(fw, fh);
+    let (sy, su, sv) = from.strides();
+    let (ty, tu, tv) = out.strides();
+    let (y, u, v) = from.data();
+    let (oy, ou, ov) = out.data_mut();
+    let half = (fw.div_ceil(2) as usize, fh.div_ceil(2) as usize);
+    for (from, step, to, line, (w, h)) in [
+        (y, sy, oy, ty, (fw as usize, fh as usize)),
+        (u, su, ou, tu, half),
+        (v, sv, ov, tv, half),
+    ] {
+        for row in 0..h {
+            let from = &from[row * step as usize..][..w];
+            let to = &mut to[row * line as usize..][..w];
+            for (a, b) in to.iter_mut().zip(from.iter().rev()) {
+                *a = *b;
+            }
+        }
+    }
+    out
+}
+
 /// 찍힌 장면을 고르게 솎는다. 1초에 60장을 내는 카메라에서 30장만 쓴다.
 struct Pace {
     interval: Duration,

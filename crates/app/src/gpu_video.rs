@@ -66,15 +66,35 @@ pub enum Place {
     Friend,
     /// 1080p 영상 표시 시험
     Test,
+    /// 카메라 얼굴. 0번은 나, 나머지는 친구다 ([`crate::camera`]).
+    Face(u8),
 }
 
+/// 얼굴 자리의 수 (나와 친구 일곱 명)
+pub const FACES: usize = 8;
+
 impl Place {
-    const ALL: [Place; 2] = [Place::Friend, Place::Test];
+    const COUNT: usize = 2 + FACES;
+
+    fn all() -> impl Iterator<Item = Place> {
+        [Place::Friend, Place::Test]
+            .into_iter()
+            .chain((0..FACES as u8).map(Place::Face))
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Place::Friend => 0,
+            Place::Test => 1,
+            Place::Face(i) => 2 + i as usize,
+        }
+    }
 
     fn set(self, w: &AppWindow, image: Image) {
         match self {
             Place::Friend => w.set_remote_frame(image),
             Place::Test => w.set_video_frame(image),
+            Place::Face(i) => crate::camera::set_picture(w, i, image),
         }
     }
 }
@@ -92,14 +112,14 @@ struct Screen {
     /// GPU를 쓸 수 있을 때만 있다
     converter: Option<Box<dyn Converter>>,
     /// 자리마다 다음에 그릴 때 옮길 프레임 (가장 최근 것 하나)
-    waiting: [Option<YuvFrame>; Place::ALL.len()],
+    waiting: [Option<YuvFrame>; Place::COUNT],
     /// 자리에 텍스처 그림이 들어가 있는지
-    borrowed: [bool; Place::ALL.len()],
+    borrowed: [bool; Place::COUNT],
 }
 
 impl Screen {
     fn show(&mut self, w: &AppWindow, place: Place, picture: Picture) -> bool {
-        let i = place as usize;
+        let i = place.index();
         let gpu = self.converter.is_some();
         match picture {
             Picture::Yuv(frame) if gpu => {
@@ -114,15 +134,15 @@ impl Screen {
     }
 
     fn set_cpu(&mut self, w: &AppWindow, place: Place, image: Image) {
-        self.waiting[place as usize] = None;
-        self.borrowed[place as usize] = false;
+        self.waiting[place.index()] = None;
+        self.borrowed[place.index()] = false;
         place.set(w, image);
     }
 
     /// 기다리는 프레임을 텍스처로 옮긴다. 실패하면 이 장부터 CPU로 바꾼다.
     fn convert_waiting(&mut self, w: &AppWindow) {
-        for place in Place::ALL {
-            let i = place as usize;
+        for place in Place::all() {
+            let i = place.index();
             let Some(frame) = self.waiting[i].take() else {
                 continue;
             };
@@ -146,8 +166,8 @@ impl Screen {
 
     /// 텍스처를 지운다. 지운 텍스처를 가리키는 그림이 화면 속성에 남지 않게 한다.
     fn stop_gpu(&mut self, w: Option<&AppWindow>) {
-        for place in Place::ALL {
-            if std::mem::take(&mut self.borrowed[place as usize]) {
+        for place in Place::all() {
+            if std::mem::take(&mut self.borrowed[place.index()]) {
                 if let Some(w) = w {
                     place.set(w, Image::default());
                 }
@@ -167,6 +187,11 @@ thread_local! {
 /// 화면 스레드에서 프레임을 화면에 넣는다. 다음 프레임도 GPU로 넘겨도 되는지를 돌려준다.
 pub fn show(w: &AppWindow, place: Place, picture: Picture) -> bool {
     SCREEN.with_borrow_mut(|s| s.show(w, place, picture))
+}
+
+/// 그 자리의 그림을 치운다. 끈 카메라의 마지막 장면이 남지 않게 한다.
+pub fn clear(w: &AppWindow, place: Place) {
+    SCREEN.with_borrow_mut(|s| s.set_cpu(w, place, Image::default()));
 }
 
 /// 지금 GPU에서 색을 바꾸고 있는지.

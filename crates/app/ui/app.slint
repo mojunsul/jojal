@@ -13,7 +13,8 @@ import { Btn, BtnKind, Field, Check, Choice, Picker, Dot, IconBtn, Sheet } from 
 import { Chrome, TitleBar, CaptionButtons } from "chrome.slint";
 import { ChatLine, PeerItem, FriendItem, SentItem, NoticeItem, ShareSource } from "data.slint";
 import { FriendPanel } from "friends.slint";
-import { WireView } from "wire.slint";
+import { WireView, AskBar } from "wire.slint";
+import { FaceLayer, FacePlace, CameraSheet } from "faces.slint";
 import { Idle } from "idle.slint";
 import { ChatPanel } from "chat.slint";
 import { TalkPanel } from "talk.slint";
@@ -187,7 +188,11 @@ export component AppWindow inherits Window {
     changed talking => { root.asking-clear = false; }
     changed busy => {
         root.chat-draft = "";
-        if root.busy { root.close-talk(); }
+        if root.busy { root.close-talk(); } else {
+            root.faces-hidden = false;
+            root.asking = "";
+            root.cancel-camera();
+        }
     }
 
     // ── 1080p 영상 표시 시험 ──
@@ -243,6 +248,44 @@ export component AppWindow inherits Window {
             root.set-share-volume(to);
         }
     }
+    // ── 카메라 (이슈 #198) ──
+    in property <bool> camera-on;
+    // 카메라를 켜서 얼굴이 보이는 친구와, 줄에 앉은 친구 (src/camera.rs가 peers에서 나눈다)
+    in property <[PeerItem]> faces;
+    in property <[PeerItem]> sitting;
+    // 얼굴 자리마다의 그림. 0번은 나다.
+    in property <[image]> face-pictures;
+    // 친구 화면을 볼 때 얼굴을 숨겨 두었는지
+    in-out property <bool> faces-hidden;
+    // 카메라를 켠 사람이 있는지 (나 포함). 숨겨서 받지 않는 얼굴도 센다.
+    in property <bool> any-camera;
+    // 화면을 보지 않을 때: 얼굴이 있어서 채팅이 옆으로 간다
+    private property <bool> facing: root.busy && !root.remote-sharing && !root.video-on && (root.faces.length > 0 || root.camera-on);
+    private property <bool> faces-shown: root.any-camera && !(root.remote-sharing && root.faces-hidden) && (root.faces.length > 0 || root.camera-on);
+    // 친구 얼굴 한 칸의 높이. 보지 않으면 0. 친구는 이만큼만 보낸다.
+    private property <length> cell: 0px;
+    out property <length> face-drawn: !root.busy || (root.remote-sharing && root.faces-hidden) ? 0px : root.cell;
+    changed face-drawn => { root.face-drawn-changed(); }
+    callback face-drawn-changed();
+    private property <string> asking-name;
+    private property <string> asking;
+    // 켜기 전에 내 모습을 보는 창
+    in-out property <bool> camera-sheet-open;
+    in property <bool> camera-ready;
+    in property <string> camera-problem;
+    in property <string> camera-hint;
+    // 운영체제 설정에서 막혀 있는지, 그 설정을 열어 줄 수 있는지
+    in property <bool> camera-denied;
+    in property <bool> camera-can-allow;
+    in property <[string]> cameras;
+    in property <int> camera-index;
+    callback toggle-camera();
+    callback pick-camera(int);
+    callback allow-camera();
+    callback cancel-camera();
+    callback start-camera();
+    changed camera-sheet-open => { if !root.camera-sheet-open && root.full-view { keys.focus(); } }
+
     in-out property <bool> show-share-stats: true;
     // 신호가 약해서 화질을 낮췄다는 안내 (숫자 보기를 꺼도 아래 막대 왼쪽에 보인다)
     in property <string> send-weak;
@@ -311,7 +354,7 @@ export component AppWindow inherits Window {
         interval: 3s;
         running: false;
         triggered => {
-            if !root.bar-hover && !root.volume-busy && !root.share-picker-open {
+            if !root.bar-hover && !root.volume-busy && !root.share-picker-open && !root.camera-sheet-open {
                 // 사라진 버튼에 키보드가 남아 있지 않게 한다.
                 if root.bar-focus { keys.focus(); }
                 root.bar-focus = false;
@@ -479,7 +522,8 @@ export component AppWindow inherits Window {
                         overflow: elide;
                     }
                     if root.remote-sharing: Heads {
-                        people: root.peers;
+                        // 얼굴이 보이는 사람은 뺀다.
+                        people: root.faces-shown ? root.sitting : root.peers;
                         horizontal-stretch: 0;
                     }
                     HorizontalLayout {
@@ -536,12 +580,17 @@ export component AppWindow inherits Window {
             // 평소에는 전깃줄 아래에 채팅이 있고, 화면을 볼 때는 채팅이 옆으로 간다.
             body := Rectangle {
                 property <bool> watching: root.remote-sharing || root.video-on;
-                property <length> side: self.watching && root.chat-open && !root.full-view ? 280px : 0px;
+                // 채팅이나 얼굴이 오른쪽에 쓰는 폭
+                property <length> side: root.full-view ? 0px : (self.watching || root.facing) && root.chat-open ? 280px
+                    : self.watching && root.faces-shown ? max(176px, min(260px, self.width - self.height * 16 / 9)) : 0px;
+                // 채팅 위에 얼굴이 쓰는 높이
+                property <length> above: self.watching && root.faces-shown && root.chat-open && !root.full-view ? layer-height : 0px;
+                property <length> layer-height;
                 // 채팅과 대화의 자리. 전체 화면에서는 받은 화면을 줄이지 않고 그 위에 뜬다.
-                property <length> panel-width: root.full-view ? 320px : root.busy && self.watching ? self.side : self.width;
+                property <length> panel-width: root.full-view ? 320px : root.busy && (self.watching || root.facing) ? self.side : self.width;
                 property <length> panel-height: root.full-view ? min(460px, self.height - 76px) : self.height - self.panel-y;
                 property <length> panel-y: root.full-view ? self.height - min(460px, self.height - 76px) - 52px
-                    : root.busy && !self.watching ? 236px : 0px;
+                    : root.busy && !self.watching && !root.facing ? 236px : self.above;
                 vertical-stretch: 1;
                 background: Theme.win;
                 clip: true;
@@ -586,11 +635,21 @@ export component AppWindow inherits Window {
                             call(n) => { root.call-friend(n); }
                             talk(n) => { root.open-talk(n); }
                         }
+                        if root.facing: Rectangle {
+                            x: 0px;
+                            width: parent.width - body.side;
+                            background: Theme.sky;
+                        }
                         if root.busy && !body.watching: WireView {
-                            y: 0px;
-                            width: parent.width;
-                            height: root.chat-open ? 236px : parent.height;
-                            people: root.peers;
+                            // 얼굴이 있으면 낮은 줄이 그 아래에 온다.
+                            low: root.faces.length > 0;
+                            x: 0px;
+                            y: self.low ? parent.height - self.height : 0px;
+                            width: parent.width - body.side;
+                            height: self.low ? 148px : root.chat-open && !root.facing ? 236px : parent.height;
+                            visible: !self.low || self.count > 0;
+                            inset: root.camera-on && (self.low || self.height < 400px) ? 190px : 0px;
+                            people: root.sitting;
                             ringing: root.ringing;
                             is-host: root.is-host;
                             kick(n) => { root.kick-peer(n); }
@@ -619,6 +678,42 @@ export component AppWindow inherits Window {
                                 x: parent.width - self.width - 12px;
                                 y: 10px;
                                 text: root.video-stats;
+                            }
+                        }
+                        if root.busy: layer := FaceLayer {
+                            place: root.full-view ? FacePlace.floating : root.facing || !root.remote-sharing ? FacePlace.stage
+                                : root.chat-open ? FacePlace.above-chat : FacePlace.beside;
+                            x: root.full-view ? parent.width - self.width - 24px : self.place == FacePlace.stage ? 0px : parent.width - body.side;
+                            y: root.full-view ? 24px : 0px;
+                            width: root.full-view ? 208px : self.place == FacePlace.stage ? parent.width - body.side
+                                : body.side;
+                            // 떠 있을 때는 채팅과 아래 버튼에 닿지 않게 한다.
+                            height: root.full-view ? (root.chat-open ? body.panel-y : parent.height - 24px) - 36px : parent.height;
+                            visible: root.faces-shown;
+                            people: root.faces;
+                            pictures: root.face-pictures;
+                            mine: root.camera-on;
+                            birds: root.sitting.length + root.ringing.length > 0;
+                            is-host: root.is-host;
+                            init => {
+                                root.cell = self.cell-h;
+                                body.layer-height = self.needed;
+                            }
+                            changed cell-h => { root.cell = self.cell-h; }
+                            changed needed => { body.layer-height = self.needed; }
+                            ask(what, name) => {
+                                root.asking-name = name;
+                                root.asking = what;
+                            }
+                        }
+                        if root.asking != "": AskBar {
+                            max-room: parent.width - 24px;
+                            name: root.asking-name;
+                            what: root.asking;
+                            cancel => { root.asking = ""; }
+                            yes => {
+                                if root.asking == "kick" { root.kick-peer(root.asking-name); } else { root.block-peer(root.asking-name); }
+                                root.asking = "";
                             }
                         }
                         // 평소에는 오른쪽 칸 전체, 통화 중에는 채팅 자리에 뜬다.
@@ -671,7 +766,7 @@ export component AppWindow inherits Window {
                         // 내가 보내거나 받는 화면의 숫자
                         if (root.sharing || root.remote-sharing) && root.show-share-stats && root.share-stats != ""
                             && (!root.full-view || (root.awake && root.calls-here.length == 0)): Numbers {
-                            x: parent.width - body.side - self.width - (root.full-view ? 24px : 12px);
+                            x: parent.width - body.side - self.width - (root.full-view ? 24px + (root.faces-shown ? 220px : 0px) : 12px);
                             y: root.full-view ? 24px : 10px;
                             text: root.share-stats;
                         }
@@ -698,7 +793,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         if root.full-view && root.calls-here.length > 0: CallCard {
-                            x: parent.width - self.width - 24px;
+                            x: parent.width - self.width - 24px - (root.faces-shown ? 220px : 0px);
                             y: 24px;
                             calls: root.calls-here;
                             answer(id, yes) => { root.answer-call(id, yes); }
@@ -707,6 +802,11 @@ export component AppWindow inherits Window {
                             has-sound: root.share-has-sound;
                             volume: root.share-volume;
                             volume-open: root.volume-open;
+                            camera-on: root.camera-on;
+                            has-faces: root.any-camera;
+                            faces-hidden: root.faces-hidden;
+                            toggle-camera => { root.toggle-camera(); }
+                            toggle-faces => { root.faces-hidden = !root.faces-hidden; }
                             toggle-volume => { root.volume-open = !root.volume-open; }
                             x: (parent.width - self.width) / 2;
                             y: parent.height - self.height - 52px;
@@ -746,6 +846,11 @@ export component AppWindow inherits Window {
                 has-sound: root.share-has-sound;
                 volume: root.share-volume;
                 volume-open: root.volume-open;
+                camera-on: root.camera-on;
+                has-faces: root.any-camera;
+                faces-hidden: root.faces-hidden;
+                toggle-camera => { root.toggle-camera(); }
+                toggle-faces => { root.faces-hidden = !root.faces-hidden; }
                 toggle-volume => { root.volume-open = !root.volume-open; }
                 note: root.note-shown ? root.status-text : "";
                 secure: root.all-secure;
@@ -778,6 +883,21 @@ export component AppWindow inherits Window {
         refresh => { root.refresh-share-sources(); }
         cancel => { root.cancel-share-picker(); }
         start => { root.start-share(); }
+    }
+
+    // 켜기 전에 내 모습 보기
+    if root.camera-sheet-open: CameraSheet {
+        picture: root.face-pictures[0];
+        ready: root.camera-ready;
+        problem: root.camera-problem;
+        hint: root.camera-hint;
+        can-allow: root.camera-can-allow;
+        cameras: root.cameras;
+        chosen: root.camera-index;
+        pick(i) => { root.pick-camera(i); }
+        allow => { root.allow-camera(); }
+        cancel => { root.cancel-camera(); }
+        start => { root.start-camera(); }
     }
 
     // ── 친구 추가 ──

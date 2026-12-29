@@ -20,6 +20,7 @@
 
 mod birds;
 mod call;
+mod camera;
 mod desktop;
 mod frame;
 mod friends;
@@ -323,15 +324,18 @@ fn run(args: Args, home: &Home) -> Result<i32> {
     let controller = if args.bench {
         None
     } else {
+        let faces = camera::Faces::new(window.as_weak());
         let (commands, lobby, task) = call::spawn_controller(
             rt.handle(),
             window.as_weak(),
             identity.clone(),
             profile.clone(),
             SERVER,
+            faces.clone(),
         )?;
         wire_call(&window, &commands, &profile);
         share::wire(&window, &commands, rt.handle());
+        camera::wire(&window, &commands, faces, profile.dir());
         friends::wire(&window, &lobby, &commands);
         talk::wire(&window, lobby.clone());
         notify::prepare(&window);
@@ -999,6 +1003,7 @@ mod tests {
                 speaker: "스피커 가".into(),
                 tone_mode: false,
                 theme: ThemeChoice::Dark,
+                camera: String::new(),
             };
             assert_eq!(AppSettings::load(&dir.0), want);
 

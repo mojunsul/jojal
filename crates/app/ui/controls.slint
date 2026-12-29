@@ -16,7 +16,9 @@ export component BarBtn inherits Rectangle {
     in property <bool> held;
     in property <bool> enabled: true;
     callback clicked();
-    width: 76px;
+    // 자리가 좁아 그림만 보이는지
+    in property <bool> short;
+    width: root.short ? 44px : 76px;
     height: 50px;
     border-radius: 8px;
     background: root.on ? Theme.ink : root.held || (area.has-hover && root.enabled) ? Theme.hover : transparent;
@@ -36,7 +38,7 @@ export component BarBtn inherits Rectangle {
                 tint: root.on ? Theme.win : Theme.ink;
             }
         }
-        Text {
+        if !root.short: Text {
             text: root.text;
             color: root.on ? Theme.win : Theme.ink;
             font-size: Theme.small;
@@ -44,7 +46,7 @@ export component BarBtn inherits Rectangle {
         }
     }
     if root.dot: Dot {
-        x: 45px;
+        x: root.width / 2 + 7px;
         y: 5px;
     }
     if focus.has-focus: FocusRing { radius: 8px; }
@@ -73,6 +75,19 @@ export component VolumeBtn inherits BarBtn {
     label: root.value == 0 ? "공유 소리, 꺼짐" : "공유 소리";
 }
 
+// 카메라. 켜져 있으면 한 번 눌러 끄고, 꺼져 있으면 내 모습부터 본다.
+export component CameraBtn inherits BarBtn {
+    icon: root.on ? @image-url("icons/camera-off.svg") : @image-url("icons/camera.svg");
+    text: root.on ? "카메라 끄기" : "카메라";
+}
+
+// 친구 화면을 볼 때 얼굴들을 숨기거나 다시 보기
+export component FacesBtn inherits BarBtn {
+    in property <bool> hidden;
+    icon: @image-url("icons/face.svg");
+    text: root.hidden ? "얼굴 보기" : "얼굴 숨기기";
+}
+
 export component CallControls inherits Rectangle {
     // 잠깐 보여 줄 말. 없으면 암호화 표시가 보인다.
     in property <string> note;
@@ -91,8 +106,19 @@ export component CallControls inherits Rectangle {
     in property <bool> has-sound;
     in property <int> volume;
     in property <bool> volume-open;
-    // 오른쪽 버튼들이 쓰는 폭
-    private property <length> right: !root.watching ? 0px : root.has-sound ? 176px : 96px;
+    // 내 카메라가 켜져 있는지
+    in property <bool> camera-on;
+    // 친구 화면 옆에 얼굴이 있는지, 숨겼는지
+    in property <bool> has-faces;
+    in property <bool> faces-hidden;
+    // 오른쪽 버튼들의 수와 쓰는 폭
+    private property <int> extras: !root.watching ? 0 : 1 + (root.has-faces ? 1 : 0) + (root.has-sound ? 1 : 0);
+    // 글자까지 넣으면 넘치는지. 그러면 그림만 보인다.
+    private property <bool> short: root.extras > 0 && root.width < 326px + root.extras * 80px + 32px;
+    private property <length> step: root.short ? 48px : 80px;
+    private property <length> right: root.extras == 0 ? 0px : root.extras * root.step + 16px;
+    callback toggle-camera();
+    callback toggle-faces();
     callback toggle-volume();
     callback open-full();
     callback toggle-mute();
@@ -181,7 +207,17 @@ export component CallControls inherits Rectangle {
                 icon: root.muted ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg");
                 text: root.muted ? "음소거 해제" : "음소거";
                 on: root.muted;
+                short: root.short;
                 clicked => { root.toggle-mute(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            CameraBtn {
+                on: root.camera-on;
+                enabled: root.in-call;
+                short: root.short;
+                clicked => { root.toggle-camera(); }
             }
         }
         VerticalLayout {
@@ -191,6 +227,7 @@ export component CallControls inherits Rectangle {
                 text: root.sharing ? "공유 멈추기" : "화면 공유";
                 on: root.sharing;
                 enabled: root.in-call && !root.share-starting;
+                short: root.short;
                 clicked => { root.toggle-share(); }
             }
         }
@@ -211,12 +248,20 @@ export component CallControls inherits Rectangle {
         }
     }
     if root.watching && root.has-sound: VolumeBtn {
-        x: parent.width - self.width * 2 - 20px;
+        x: parent.width - 12px - root.step * root.extras;
+        short: root.short;
         value: root.volume;
         held: root.volume-open;
         clicked => { root.toggle-volume(); }
     }
+    if root.watching && root.has-faces: FacesBtn {
+        x: parent.width - 12px - root.step * 2;
+        short: root.short;
+        hidden: root.faces-hidden;
+        clicked => { root.toggle-faces(); }
+    }
     if root.watching: BarBtn {
+        short: root.short;
         x: parent.width - self.width - 16px;
         icon: @image-url("icons/full.svg");
         text: "전체 화면";

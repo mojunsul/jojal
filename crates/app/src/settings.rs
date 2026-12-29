@@ -29,6 +29,8 @@ pub struct AppSettings {
     pub speaker: String,
     pub tone_mode: bool,
     pub theme: ThemeChoice,
+    /// 고른 카메라 (비어 있으면 기본 카메라)
+    pub camera: String,
 }
 
 impl AppSettings {
@@ -78,6 +80,7 @@ mod tests {
             speaker: String::new(),
             tone_mode: true,
             theme: ThemeChoice::Dark,
+            camera: "FaceTime".into(),
         };
         s.save(&dir);
         assert_eq!(AppSettings::load(&dir), s);

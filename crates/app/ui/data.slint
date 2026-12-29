@@ -33,6 +33,10 @@ export struct PeerItem {
     sharing: bool,
     // 친구 소리·영상을 종단 간 암호화로 풀고 있음
     secure: bool,
+    // 카메라를 켰는지
+    camera: bool,
+    // 얼굴 그림의 번호. 첫 장면이 오기 전에는 0이고, 그동안은 새로 보인다.
+    face: int,
 }
 
 export struct FriendItem {

@@ -4,7 +4,7 @@ import { Theme } from "theme.slint";
 import { Head } from "birds.slint";
 import { Btn, BtnKind } from "widgets.slint";
 import { ChatLine, NoticeItem } from "data.slint";
-import { BarBtn, VolumeBtn } from "controls.slint";
+import { BarBtn, VolumeBtn, CameraBtn, FacesBtn } from "controls.slint";
 import { CallRows } from "toast.slint";
 
 // 떠 있는 것들의 바탕. 아래 화면이 밝든 어둡든 테두리와 그림자로 구별된다.
@@ -29,13 +29,20 @@ export component FullBar inherits Rectangle {
     in property <bool> has-sound;
     in property <int> volume;
     in property <bool> volume-open;
+    // 내 카메라가 켜져 있는지, 얼굴이 떠 있거나 숨겨져 있는지
+    in property <bool> camera-on;
+    in property <bool> has-faces;
+    in property <bool> faces-hidden;
     // 공유 소리 버튼의 가운데
-    out property <length> volume-x: root.width - 8px - 76px * 2.5 - 4px * 2;
+    out property <length> volume-x: root.width - 8px - (root.has-faces ? 80px : 0px) - 76px * 2.5 - 4px * 2;
     // 마우스가 버튼들 위에 있는지
     out property <bool> has-hover: hover.has-hover;
     // 키보드로 버튼 하나를 골라 두었는지
-    out property <bool> has-focus: mute.has-focus || share.has-focus || stop.has-focus || chat.has-focus || leave.has-focus || root.volume-focus;
+    out property <bool> has-focus: mute.has-focus || camera.has-focus || share.has-focus || stop.has-focus || chat.has-focus || leave.has-focus || root.volume-focus || root.faces-focus;
     private property <bool> volume-focus;
+    private property <bool> faces-focus;
+    callback toggle-camera();
+    callback toggle-faces();
     callback toggle-mute();
     callback toggle-share();
     callback hang-up();
@@ -56,6 +63,11 @@ export component FullBar inherits Rectangle {
                     text: root.muted ? "음소거 해제" : "음소거";
                     on: root.muted;
                     clicked => { root.toggle-mute(); }
+                }
+                camera := CameraBtn {
+                    on: root.camera-on;
+                    enabled: root.in-call;
+                    clicked => { root.toggle-camera(); }
                 }
                 share := BarBtn {
                     icon: @image-url("icons/screen.svg");
@@ -102,6 +114,11 @@ export component FullBar inherits Rectangle {
                     on: root.chat-open;
                     dot: root.chat-unread;
                     clicked => { root.toggle-chat(); }
+                }
+                if root.has-faces: FacesBtn {
+                    hidden: root.faces-hidden;
+                    changed has-focus => { root.faces-focus = self.has-focus; }
+                    clicked => { root.toggle-faces(); }
                 }
                 leave := BarBtn {
                     icon: @image-url("icons/window.svg");
