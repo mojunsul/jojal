@@ -25,6 +25,8 @@ export global Theme {
     // 떠 있는 작은 창
     out property <color> pop: dark ? #303032 : #FCFCFC;
     out property <color> edge: dark ? #09090A : #BBBBBD;
+    // 공유 화면 위에 떠 있는 버튼들의 바탕. 아래 화면이 아주 조금 비친다.
+    out property <color> float: bar.with-alpha(96%);
     // 큰 창을 띄울 때 뒤를 가리는 색
     out property <color> shade: dark ? #00000080 : #0F0F1075;
     // 공유 화면의 남는 자리

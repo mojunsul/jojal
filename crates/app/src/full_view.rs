@@ -1,0 +1,234 @@
+//! 친구 화면을 전체 화면으로 보기 (이슈 #208).
+//!
+//! 모양과 들어가고 나오는 일은 `ui/app.slint`과 `ui/full.slint`이 한다. 여기서는 전화가 왔을 때
+//! 앱 안에 띄울지 작은 창([`crate::toast`])을 띄울지만 맞춘다.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use slint::winit_030::WinitWindowAccessor;
+use slint::ComponentHandle;
+
+use crate::{notify, toast, AppWindow};
+
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(target_os = "windows")]
+mod windows;
+
+/// 창을 만들면 바로 부른다.
+pub fn wire(window: &AppWindow) {
+    #[cfg(target_os = "macos")]
+    mac::wire(window);
+    let weak = window.as_weak();
+    window.on_full_view_changed(move || {
+        if let Some(w) = weak.upgrade() {
+            #[cfg(target_os = "macos")]
+            if w.get_full_view() {
+                mac::remember(&w);
+            }
+            #[cfg(target_os = "windows")]
+            if w.get_full_view() {
+                windows::enter(&w);
+            } else {
+                windows::leave(&w);
+            }
+            toast::sync(&w);
+            watch_the_window(&w);
+        }
+    });
+    let weak = window.as_weak();
+    window.on_hide_pointer(move |hide| {
+        if let Some(w) = weak.upgrade() {
+            w.window()
+                .with_winit_window(|win| win.set_cursor_visible(!hide));
+        }
+    });
+}
+
+thread_local! {
+    static WATCH: slint::Timer = slint::Timer::default();
+}
+
+/// 전체 화면인 동안 창이 저절로 줄어들었는지 가끔 본다. Mac의 초록 버튼으로 나오면
+/// 창이 다 줄어든 뒤에야 상태가 바뀌어서 창 크기 알림만으로는 알 수 없다.
+fn watch_the_window(w: &AppWindow) {
+    let weak = w.as_weak();
+    let look = move || {
+        if let Some(w) = weak.upgrade() {
+            let full = w
+                .window()
+                .with_winit_window(|win| win.fullscreen().is_some());
+            leave_if_shrunk(&w, full);
+        }
+    };
+    WATCH.with(|t| {
+        if w.get_full_view() {
+            t.start(slint::TimerMode::Repeated, Duration::from_millis(500), look);
+        } else {
+            t.stop();
+        }
+    });
+}
+
+/// `full`은 창이 정말 전체 화면인지. 창을 아직 볼 수 없으면 `None`.
+fn leave_if_shrunk(w: &AppWindow, full: Option<bool>) {
+    if full == Some(false) {
+        w.invoke_close_full();
+    }
+}
+
+/// 창이 앞으로 오거나 뒤로 갔을 때 부른다.
+pub fn focus_changed(w: &AppWindow) {
+    if w.get_full_view() {
+        toast::sync(w);
+    }
+}
+
+/// 전화를 앱 안에 보여 줄지. 전체 화면을 보고 있을 때만 그렇다.
+/// 다른 앱을 쓰고 있으면 이 창이 안 보일 수 있으므로 작은 창이 뜬다.
+pub fn shows_calls(w: &AppWindow) -> bool {
+    w.get_full_view() && notify::is_focused(w)
+}
+
+/// 재는 모드에서 친구 화면을 보는 것처럼 꾸미고, 전체 화면에 들어갔다 나온 것을 적는다.
+pub struct Visit {
+    full: bool,
+    before: Rc<Cell<Option<Frame>>>,
+}
+
+/// 창 안쪽의 자리와 크기 (왼쪽, 위, 폭, 높이), 최대화했는지.
+/// 바깥쪽으로 재면 Windows에서 최대화한 창의 안 보이는 테두리(8픽셀)까지 들어간다.
+type Frame = (i32, i32, u32, u32, bool);
+
+#[derive(Debug, serde::Serialize)]
+pub struct Visited {
+    monitor: Option<(u32, u32)>,
+    before: Option<Frame>,
+    /// 보통 창에서, 최대화한 창에서 들어갔을 때
+    during: [Option<Frame>; 2],
+    after: Option<Frame>,
+    entered: bool,
+    buttons_hidden: bool,
+    left: bool,
+    /// 최대화한 창에서 들어가기 전과, 버튼으로 나온 뒤
+    maximized: [Option<Frame>; 2],
+    /// 다시 들어간 뒤 운영체제가 창을 줄였을 때 앱도 나왔는지
+    followed_the_system: bool,
+    /// 그때의 창
+    after_system: Option<Frame>,
+}
+
+/// 창이 뜨거나 바뀐 뒤 자리잡을 때까지. Mac은 전체 화면으로 바뀌는 데 1초쯤 걸린다.
+const SETTLE: Duration = Duration::from_secs(1);
+
+fn frame(w: &AppWindow) -> Option<Frame> {
+    let size = w.window().size();
+    w.window()
+        .with_winit_window(|win| Some((win.inner_position().ok()?, win.is_maximized())))
+        .flatten()
+        .map(|(at, maximized)| (at.x, at.y, size.width, size.height, maximized))
+}
+
+/// 화면보다 큰 창은 운영체제가 줄여 두므로, 먼저 화면 안에 넉넉히 들어오게 한다.
+fn fit_the_monitor(w: &AppWindow) {
+    let Some(Some(monitor)) = w.window().with_winit_window(|win| win.current_monitor()) else {
+        return;
+    };
+    let size = w.window().size();
+    let room = monitor.size();
+    let (width, height) = (room.width * 4 / 5, room.height * 3 / 4);
+    if size.width > width || size.height > height {
+        w.window().set_size(slint::PhysicalSize::new(
+            size.width.min(width),
+            size.height.min(height),
+        ));
+    }
+}
+
+fn is_out(w: &AppWindow) -> bool {
+    !w.get_full_view() && !w.window().is_fullscreen()
+}
+
+/// 바꾼 창이 자리잡을 때까지 화면을 돌린다.
+fn settle() -> Result<(), slint::PlatformError> {
+    slint::Timer::single_shot(SETTLE * 2, || {
+        let _ = slint::quit_event_loop();
+    });
+    slint::run_event_loop_until_quit()
+}
+
+impl Visit {
+    pub fn start(w: &AppWindow, full: bool) -> Self {
+        w.set_call_phase("in-call".into());
+        crate::call::upsert_peer(w, "시험", "", true);
+        w.set_remote_sharing(true);
+        let before = Rc::new(Cell::new(None));
+        let (weak, seen) = (w.as_weak(), before.clone());
+        slint::Timer::single_shot(SETTLE, move || {
+            if let Some(w) = weak.upgrade() {
+                fit_the_monitor(&w);
+            }
+            // 창이 늦게 떠도 크기를 바꾼 다음에 들어가도록 이어서 센다.
+            slint::Timer::single_shot(SETTLE, move || {
+                if let Some(w) = weak.upgrade() {
+                    seen.set(frame(&w));
+                    if full {
+                        w.invoke_open_full();
+                    }
+                }
+            });
+        });
+        Self { full, before }
+    }
+
+    /// 다 잰 뒤에 부른다. 창으로 나와서 자리잡을 때까지 기다린다.
+    pub fn finish(self, w: &AppWindow) -> Result<Visited, slint::PlatformError> {
+        let monitor = w.window().with_winit_window(|win| {
+            let size = win.current_monitor()?.size();
+            Some((size.width, size.height))
+        });
+        let is_full = || w.get_full_view() && w.window().is_fullscreen();
+        let from_window = frame(w);
+        let (entered, buttons_hidden) = (is_full() == self.full, w.get_pointer_hidden());
+        w.invoke_close_full();
+        settle()?;
+        let (after, left) = (frame(w), is_out(w));
+        // 화면이 도는 중에 바꿔야 새 크기를 듣는다.
+        let weak = w.as_weak();
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let Some(w) = weak.upgrade() {
+                w.window().set_maximized(true);
+            }
+        });
+        settle()?;
+        let largest = frame(w);
+        w.invoke_open_full();
+        settle()?;
+        let from_maximized = frame(w);
+        w.invoke_close_full();
+        settle()?;
+        let maximized = [largest, frame(w)];
+        w.invoke_open_full();
+        settle()?;
+        let again = w.get_full_view();
+        w.window().with_winit_window(|win| win.set_fullscreen(None));
+        settle()?;
+        Ok(Visited {
+            monitor: monitor.flatten(),
+            before: self.before.get(),
+            during: [from_window, from_maximized],
+            after,
+            entered,
+            buttons_hidden,
+            left,
+            maximized,
+            after_system: frame(w),
+            followed_the_system: again && is_out(w),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

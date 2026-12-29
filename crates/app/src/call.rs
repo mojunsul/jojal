@@ -1126,6 +1126,9 @@ pub fn push_chat(w: &AppWindow, who: &str, text: &str, mine: bool) {
         });
         if !w.get_chat_open() && !mine {
             w.set_chat_unread(true);
+            if let Some(line) = model.iter().last() {
+                w.invoke_say(line);
+            }
         }
         w.invoke_scroll_chat_to_bottom();
     }
