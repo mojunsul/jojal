@@ -1256,7 +1256,8 @@ async fn sharing_is_announced_and_cleaned_up() {
     s.e.on_share_changed(false, None);
     assert!(s.control().is_empty() && s.log().is_empty());
     s.e.on_share_changed(true, None);
-    assert_eq!(s.control(), [(a, control_share(true))]);
+    let told = [(a, control_sound(false)), (a, control_share(true))];
+    assert_eq!(s.control(), told);
     assert!(s.e.share_started.is_some());
     s.e.probed.insert(a);
     s.e.probing = Some((a, Instant::now()));
@@ -2324,4 +2325,114 @@ async fn a_stuck_frame_limit_is_restarted_without_changing_size() {
         a.control().is_empty() && a.events().is_empty(),
         "안내는 없음"
     );
+}
+
+fn control_sound(on: bool) -> ControlMessage {
+    ControlMessage::ShareSound { on }
+}
+
+/// 시험 영상을 공유한다. 소리는 시험음이다.
+fn test_share(s: &Side, audio: bool) {
+    let config = CaptureConfig {
+        target: crate::capture::CaptureTarget::TestPattern {
+            width: 64,
+            height: 64,
+        },
+        audio,
+        ..CaptureConfig::default()
+    };
+    s.e.share.start(config, |_| {}, |_| {}).unwrap();
+}
+
+/// 공유 소리 크기 4 (이슈 #209)
+#[tokio::test]
+async fn watchers_are_told_whether_a_share_has_sound() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    for on in [true, false] {
+        test_share(&s, on);
+        s.e.on_share_changed(true, None);
+        // 소리가 있는지를 먼저 알려야 받는 쪽 버튼이 깜빡이지 않는다.
+        assert_eq!(
+            s.control(),
+            [(a, control_sound(on)), (a, control_share(true))]
+        );
+        // 나중에 들어온 사람에게도 같은 차례로 알린다.
+        s.e.on_pc_event(a, PcEvent::ControlOpen).await;
+        let told: Vec<_> = s.control().into_iter().map(|(_, m)| m).collect();
+        assert!(
+            told.ends_with(&[control_sound(on), control_share(true)]),
+            "{told:?}"
+        );
+        s.e.share.stop();
+        s.e.on_share_changed(false, None);
+        assert_eq!(s.control(), [(a, control_share(false))]);
+    }
+}
+
+/// 공유 소리 크기 4: 공유를 멈추지 않고 소리만 켜거나 끄고, 녹음이 도중에 멈춘다.
+#[tokio::test]
+async fn a_change_of_sound_is_told_once() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    test_share(&s, false);
+    s.e.on_share_changed(true, None);
+    s.control();
+    test_share(&s, true);
+    s.e.on_share_changed(true, None);
+    assert_eq!(s.control(), [(a, control_sound(true))]);
+    s.e.on_share_changed(true, None);
+    assert_eq!(s.control(), []);
+    s.e.on_share_audio_problem("장치가 빠졌어요".into());
+    assert_eq!(s.control(), [(a, control_sound(false))]);
+    assert_eq!(s.log().len(), 1, "까닭은 나에게만 알린다");
+    // 다시 공유하면 다시 켜진 것으로 알린다.
+    test_share(&s, true);
+    s.e.on_share_changed(true, None);
+    assert_eq!(s.control(), [(a, control_sound(true))]);
+}
+
+/// 공유 소리 크기 4
+#[tokio::test]
+async fn a_friends_share_says_whether_it_has_sound() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    let on = r#"RemoteShareSound { name: "가", on: true }"#;
+    let off = r#"RemoteShareSound { name: "가", on: false }"#;
+    let shares = r#"RemoteShare { name: "가", sharing: true }"#;
+    s.hear(a, control_sound(false)).await;
+    assert!(s.log().is_empty(), "공유하기 전에는 기억만 한다");
+    s.hear(a, control_share(true)).await;
+    assert_eq!(s.log(), [off, shares]);
+    s.hear(a, control_sound(true)).await;
+    assert_eq!(s.log(), [on]);
+    // 옛 앱은 알려 주지 않는다. 앞 공유의 것을 이어 쓰지도 않는다.
+    s.hear(a, control_share(false)).await;
+    s.log();
+    s.hear(a, control_share(true)).await;
+    assert_eq!(s.log(), [shares]);
+    s.hear(a, control_sound(false)).await;
+    s.e.teardown(&a);
+    s.log();
+    s.session(a, true);
+    s.hear(a, control_share(true)).await;
+    assert_eq!(s.log(), [shares], "나갔다 온 사람도 새로 시작한다");
+}
+
+/// 공유 소리 크기 1
+#[tokio::test]
+async fn share_volume_stays_in_range() {
+    let mut s = Side::new();
+    assert_eq!(s.e.share_volume, 1.0);
+    for (asked, got) in [
+        (0.35, 0.35),
+        (-1.0, 0.0),
+        (9.0, 2.0),
+        (f32::NAN, 2.0),
+        (f32::INFINITY, 2.0),
+        (0.0, 0.0),
+    ] {
+        s.e.set_share_volume(asked);
+        assert_eq!(s.e.share_volume, got, "{asked}");
+    }
 }

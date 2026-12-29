@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use jojal_core::audio::{estimate_hz, peak};
+use jojal_core::audio::{estimate_hz, peak, ToneGenerator};
 use jojal_core::call::{
     start_call, AudioMode, CallConfig, CallEvent, CallHandle, RemoteAudio, RemoteVideo,
 };
@@ -788,6 +788,143 @@ async fn reshare_does_not_start_from_a_low_estimate() {
         first / 1e6,
         start / 1e6
     );
+    a.handle.hang_up().await;
+    b.handle.hang_up().await;
+}
+
+/// `secs`초 동안 `who`에게서 들린 (목소리, 공유 소리)의 크기. 크기를 바꾼 뒤에 잰다.
+async fn heard(me: &Peer, who: &str, secs: u64) -> (f64, f64) {
+    let read = || async {
+        let all = me.handle.stats().await.unwrap();
+        all.into_iter().find(|p| p.name == who).unwrap().stats
+    };
+    // 바꾼 크기가 이미 받아 둔 소리에 닿을 때까지 조금 기다린다.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    read().await;
+    tokio::time::sleep(Duration::from_secs(secs)).await;
+    let s = read().await;
+    let heard = (s.voice_level.unwrap(), s.share_level.unwrap());
+    println!("{who}: 목소리 {:.3}, 공유 소리 {:.3}", heard.0, heard.1);
+    heard
+}
+
+/// 끊지 않고 내는 목소리. 버리면 멈춘다.
+struct Voice(tokio::task::JoinHandle<()>);
+
+impl Voice {
+    fn of(p: &Peer) -> Self {
+        let mic = p.handle.local_audio().unwrap();
+        Self(tokio::spawn(async move {
+            let mut tone = ToneGenerator::new(440.0, 0.2);
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            loop {
+                tick.tick().await;
+                if mic.push(&tone.next_frame()).await.is_err() {
+                    break;
+                }
+            }
+        }))
+    }
+}
+
+impl Drop for Voice {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn near(got: f64, want: f64) -> bool {
+    (got - want).abs() <= want * 0.2 + 0.004
+}
+
+/// 공유 소리 크기 1, 2, 3 (이슈 #209): 공유 소리만 정한 만큼 커지고 작아지며, 공유를 다시 시작해도,
+/// 다른 사람이 공유해도, 나갔다 들어온 사람이 공유해도 그 크기로 들린다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_share_sound_follows_the_volume() {
+    let url = start_server().await;
+    let [me, ga, na] = [0; 3].map(|_| Arc::new(Identity::generate().unwrap()));
+    let join = |id: &Arc<Identity>, others: [(&str, &Arc<Identity>); 2]| {
+        let mut friends = Friends::default();
+        for (name, key) in others {
+            friends.add(name, key.public_key()).unwrap();
+        }
+        let mut c = config(&url, "volume-room");
+        c.share.codec = flow_codec();
+        let id = id.clone();
+        async move {
+            let (handle, events) = start_call(id, friends, c).await.unwrap();
+            Peer {
+                handle,
+                events,
+                video: None,
+                share_audio: None,
+                log: vec![],
+            }
+        }
+    };
+    let is_ready = |name: &'static str| move |e: &CallEvent| matches!(e, CallEvent::ChatReady { name: n } if n == name);
+    let started = |e: &CallEvent| matches!(e, CallEvent::RemoteShare { sharing: true, .. });
+    let stopped = |e: &CallEvent| matches!(e, CallEvent::RemoteShare { sharing: false, .. });
+    let with_sound = || CaptureConfig {
+        audio: true,
+        ..pattern(320, 180, 10)
+    };
+
+    let mut b = join(&me, [("가", &ga), ("나", &na)]).await;
+    let a = join(&ga, [("비", &me), ("나", &na)]).await;
+    b.wait("가 연결", 20, is_ready("가")).await;
+    let mut c = join(&na, [("비", &me), ("가", &ga)]).await;
+    b.wait("나 연결", 20, is_ready("나")).await;
+    c.wait("나와 가 연결", 20, is_ready("가")).await;
+    let _voices = [Voice::of(&a), Voice::of(&c)];
+
+    a.handle.start_share(with_sound()).unwrap();
+    b.wait("가 공유", 10, started).await;
+    c.wait("가 공유 (나에게도)", 10, started).await;
+    let (voice, share) = heard(&b, "가", 2).await;
+    assert!(near(voice, 0.2) && near(share, 0.3), "보낸 그대로");
+    for volume in [0.5, 2.0, 0.0] {
+        b.handle.set_share_volume(volume).unwrap();
+        let (v, s) = heard(&b, "가", 1).await;
+        let want = share * f64::from(volume);
+        assert!(near(s, want), "공유 소리 {s:.3}, {want:.3}이어야 함");
+        assert!(near(v, voice), "목소리는 그대로: {v:.3}");
+    }
+    assert!(heard(&b, "가", 1).await.1 < 0.0005, "0이면 안 들린다");
+    let (_, theirs) = heard(&c, "가", 1).await;
+    assert!(near(theirs, share), "다른 사람에게는 그대로: {theirs:.3}");
+
+    // 공유를 다시 시작해도
+    b.handle.set_share_volume(0.5).unwrap();
+    a.handle.stop_share();
+    b.wait("가 공유 끝", 10, stopped).await;
+    a.handle.start_share(with_sound()).unwrap();
+    b.wait("가 다시 공유", 10, started).await;
+    let (_, s) = heard(&b, "가", 1).await;
+    assert!(near(s, share / 2.0), "다시 시작한 공유 {s:.3}");
+    a.handle.stop_share();
+    b.wait("가 공유 끝", 10, stopped).await;
+
+    // 다른 사람이 공유해도
+    c.handle.start_share(with_sound()).unwrap();
+    b.wait("나 공유", 10, started).await;
+    let (_, s) = heard(&b, "나", 1).await;
+    assert!(near(s, share / 2.0), "다른 사람의 공유 {s:.3}");
+    c.handle.hang_up().await;
+    b.wait("나 나감", 10, |e| {
+        matches!(e, CallEvent::PeerLeft { .. })
+    })
+    .await;
+
+    // 나갔다 들어온 사람이 공유해도 (새로 이은 연결)
+    let c = join(&na, [("비", &me), ("가", &ga)]).await;
+    b.wait("나 다시 연결", 20, is_ready("나")).await;
+    c.handle.start_share(with_sound()).unwrap();
+    b.wait("나 다시 공유", 10, started).await;
+    let (_, s) = heard(&b, "나", 1).await;
+    assert!(near(s, share / 2.0), "다시 들어온 사람의 공유 {s:.3}");
+
+    c.handle.hang_up().await;
     a.handle.hang_up().await;
     b.handle.hang_up().await;
 }
