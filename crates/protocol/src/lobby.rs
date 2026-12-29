@@ -40,6 +40,10 @@ pub enum LobbyBody {
         nickname: String,
         online: bool,
         reply: bool,
+        /// 통화 밖에서 보낸 말([`Self::Chat`])을 받을 수 있는지. 이 기능이 없는 옛 앱은 보내지 않고,
+        /// 받아도 무시한다.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        chat: bool,
     },
     /// 친구가 되고 싶음
     FriendRequest { nickname: String },
@@ -61,6 +65,9 @@ pub enum LobbyBody {
     RingReply { call: String, answer: RingAnswer },
     /// 같은 통화에 있는 내 친구를 소개함. 받은 쪽이 원할 때만 친구 요청으로 이어진다.
     Introduce { key: PublicKey, nickname: String },
+    /// 보낼 말이 있으니 이 방에서 직접 이어 달라. 말의 내용은 여기 넣지 않는다.
+    /// `Presence`에서 `chat`이라고 알린 친구에게만 보낸다 (옛 앱은 이 메시지를 읽지 못한다).
+    Chat { room: String },
 }
 
 /// 서명되는 로비 메시지 전체.
@@ -295,6 +302,36 @@ mod tests {
     }
 
     #[test]
+    fn old_apps_still_understand_our_presence() {
+        /// 통화 밖 대화가 없던 앱이 아는 모양
+        #[derive(Debug, PartialEq, Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum Old {
+            Presence {
+                nickname: String,
+                online: bool,
+                reply: bool,
+            },
+        }
+        let ours = LobbyBody::Presence {
+            nickname: "가".into(),
+            online: true,
+            reply: true,
+            chat: true,
+        };
+        let read: Old = serde_json::from_str(&serde_json::to_string(&ours).unwrap()).unwrap();
+        let (nickname, online, reply) = ("가".to_owned(), true, true);
+        assert_eq!(
+            read,
+            Old::Presence {
+                nickname,
+                online,
+                reply
+            }
+        );
+    }
+
+    #[test]
     fn lobby_messages_keep_their_json_names() {
         let key = Identity::generate().unwrap().public_key();
         let n = || "가".to_owned();
@@ -304,8 +341,22 @@ mod tests {
                     nickname: n(),
                     online: true,
                     reply: false,
+                    chat: false,
                 },
                 serde_json::json!({"kind": "presence", "nickname": "가", "online": true, "reply": false}),
+            ),
+            (
+                LobbyBody::Presence {
+                    nickname: n(),
+                    online: true,
+                    reply: false,
+                    chat: true,
+                },
+                serde_json::json!({"kind": "presence", "nickname": "가", "online": true, "reply": false, "chat": true}),
+            ),
+            (
+                LobbyBody::Chat { room: "r".into() },
+                serde_json::json!({"kind": "chat", "room": "r"}),
             ),
             (
                 LobbyBody::FriendRequest { nickname: n() },
