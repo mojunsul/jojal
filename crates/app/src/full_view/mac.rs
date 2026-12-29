@@ -1,6 +1,8 @@
 //! Mac은 전체 화면에서 나온 창을 들어가기 전이 아니라 처음 떴을 때의 자리와 크기로 되돌린다.
 //! 그래서 들어가기 전 모습을 적어 두었다가, 다 나온 뒤에 다시 맞춘다.
 
+#![allow(unsafe_code)]
+
 use std::cell::Cell;
 use std::ptr::NonNull;
 use std::time::Duration;
