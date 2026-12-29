@@ -49,6 +49,16 @@ pub enum Sample {
     Pick,
     /// 친구 신호가 약해서 낮춰 받는 화면 보기
     WatchWeak,
+    /// 전체 화면으로 보기: 조작 버튼이 떠 있음
+    Full,
+    /// 전체 화면으로 어두운 화면 보기
+    FullDark,
+    /// 전체 화면에서 가만히 있을 때 (5초 뒤)
+    FullQuiet,
+    /// 전체 화면에서 채팅을 엶
+    FullChat,
+    /// 전체 화면에서 말과 전화가 옴
+    FullCall,
     /// 내 신호가 약해서 낮춰 보내며 공유
     ShareWeak,
     /// 전화가 옴 (작은 창은 4초 뒤에 뜬다)
@@ -71,12 +81,24 @@ impl Sample {
             | Self::WatchAll
             | Self::Pick
             | Self::WatchWeak
+            | Self::Full
+            | Self::FullDark
+            | Self::FullQuiet
+            | Self::FullChat
+            | Self::FullCall
             | Self::ShareWeak => &["지우", "harin", "민재", "도윤"],
             Self::CallOne => &["지우"],
             Self::TalkInCall => &["harin", "민재"],
             Self::CallSeven => &["지우", "harin", "민재", "도윤", "yuna", "서준"],
             _ => &[],
         }
+    }
+
+    fn full(self) -> bool {
+        matches!(
+            self,
+            Self::Full | Self::FullDark | Self::FullQuiet | Self::FullChat | Self::FullCall
+        )
     }
 }
 
@@ -145,18 +167,32 @@ fn model<T: Clone + 'static>(items: Vec<T>) -> ModelRc<T> {
     Rc::new(VecModel::from(items)).into()
 }
 
+fn ringing_friend(name: &str, bird: i32) -> NoticeItem {
+    NoticeItem {
+        kind: "call".into(),
+        id: "1".into(),
+        name: name.into(),
+        bird,
+        detail: "전화 왔어요".into(),
+    }
+}
+
 /// 친구가 공유한 편집기처럼 보이는 그림.
-fn screen_picture() -> Result<Image> {
+fn screen_picture(dark: bool) -> Result<Image> {
+    let [page, side, ink] = if dark {
+        ["#1E1F22", "#2B2D30", "#8C9096"]
+    } else {
+        ["#FBFAF6", "#EFEEEA", "#8A8F8C"]
+    };
     let mut lines = String::new();
     for i in 0..26 {
         let (x, width) = (300 + i * 7 % 4 * 40, 180 + i * 53 % 420);
         let y = 70 + i * 24;
-        lines += &format!(
-            r##"<rect x="{x}" y="{y}" width="{width}" height="9" rx="3" fill="#8A8F8C"/>"##
-        );
+        lines +=
+            &format!(r##"<rect x="{x}" y="{y}" width="{width}" height="9" rx="3" fill="{ink}"/>"##);
     }
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720"><rect width="1280" height="720" fill="#FBFAF6"/><rect width="240" height="720" fill="#EFEEEA"/>{lines}</svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1280 720"><rect width="1280" height="720" fill="{page}"/><rect width="240" height="720" fill="{side}"/>{lines}</svg>"##
     );
     Image::load_from_svg_data(svg.as_bytes()).context("견본 그림을 만들지 못했어요")
 }
@@ -197,13 +233,7 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
     w.set_show_about(sample == Sample::About);
     same_birds_as_the_design(w);
     if sample == Sample::Ring {
-        w.set_notices(model(vec![NoticeItem {
-            kind: "call".into(),
-            id: "1".into(),
-            name: "지우".into(),
-            bird: 1,
-            detail: "전화 왔어요".into(),
-        }]));
+        w.set_notices(model(vec![ringing_friend("지우", 1)]));
         w.set_call_notices(1);
         // 그사이 다른 앱을 앞에 두고, 그 앱의 입력을 빼앗지 않는지 볼 수 있게 조금 뒤에 띄운다.
         let weak = w.as_weak();
@@ -248,10 +278,10 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
             w.set_share_audio(false);
             w.set_share_picker_open(true);
         }
-        if matches!(sample, Sample::Watch | Sample::WatchAll | Sample::WatchWeak) {
+        if sample.full() || matches!(sample, Sample::Watch | Sample::WatchAll | Sample::WatchWeak) {
             call::set_peer_sharing(w, "지우", true);
-            w.set_remote_frame(screen_picture()?);
-            w.set_share_stats("1280×720 60fps".into());
+            w.set_remote_frame(screen_picture(sample == Sample::FullDark)?);
+            w.set_share_stats("1920×1080 60fps".into());
             w.set_remote_sharing(true);
         }
         if sample == Sample::WatchWeak {
@@ -261,6 +291,20 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
             w.set_sharing(true);
             w.set_share_stats("1280×720 60fps".into());
             w.set_send_weak("신호가 약해서 화질을 낮췄어요".into());
+        }
+        if sample.full() {
+            // 화면을 보기 시작한 뒤에 들어간다.
+            let weak = w.as_weak();
+            slint::Timer::single_shot(Duration::from_millis(100), move || {
+                if let Some(w) = weak.upgrade() {
+                    w.invoke_open_full();
+                    w.set_chat_open(sample == Sample::FullChat);
+                    if sample == Sample::FullCall {
+                        call::push_chat(&w, "harin", "오 통과", false);
+                        w.set_calls_here(model(vec![ringing_friend("yuna", 5)]));
+                    }
+                }
+            });
         }
         if sample == Sample::WatchAll {
             w.set_sharing(true);
@@ -370,7 +414,11 @@ pub fn run(sample: Sample, dark: bool, snapshot: Option<&Path>, seconds: u64) ->
             eprintln!("견본을 채우지 못했어요: {e:#}");
         }
     });
-    let wait = Duration::from_secs(if snapshot.is_some() { 1 } else { seconds });
+    let wait = Duration::from_secs(match (snapshot, sample) {
+        (Some(_), Sample::FullQuiet) => 5,
+        (Some(_), _) => 1,
+        (None, _) => seconds,
+    });
     slint::Timer::single_shot(wait, || {
         let _ = slint::quit_event_loop();
     });

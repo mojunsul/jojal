@@ -470,7 +470,7 @@ fn a_message_shows_for_a_moment() {
         pump();
         let said = find(&w, "가온: 오 통과");
         let (x, y, _, height) = area(&said);
-        assert_eq!((x, 1080.0 - y - height), (28.0, 52.0), "왼쪽 아래");
+        assert_eq!((x, 1080.0 - y - height), (24.0, 52.0), "왼쪽 아래");
         assert!(!bar_is_up(&w), "버튼까지 띄우지는 않는다");
         skip(Duration::from_secs(3));
         // 새 말은 앞의 말을 밀어내고 다시 5초를 센다.

@@ -153,6 +153,16 @@ jobs:
         run: |
           run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
           run cargo test -p jojal-app --test gpu_video -- --nocapture --test-threads=1
+      # 친구 화면의 전체 화면 보기에 실제 창으로 들어갔다 나온다. 모니터를 다 채우고, 나오면 크기와 자리가 돌아오는지 본다.
+      - name: 전체 화면에 들어갔다 나오는 시험
+        if: needs.changes.outputs.app == 'true'
+        timeout-minutes: 3
+        shell: bash
+        env:
+          JOJAL_WINDOW_TEST: "1"
+        run: |
+          run() { if [ "$RUNNER_OS" = Linux ]; then xvfb-run -a -s "-screen 0 1920x1080x24" "$@"; else "$@"; fi; }
+          run cargo test -p jojal-app --test full_view -- --nocapture
       # 시스템 알림(전화, 친구 요청)을 실제로 띄워 본다. 러너의 알림 설정에 따라 실패할 수 있어 참고용이다.
       # Mac은 앱 묶음이라야 띄울 수 있어서 앱 묶기의 packaging/mac/test-app.sh가 본다.
       - name: 시스템 알림 시험 (Windows, 참고용)

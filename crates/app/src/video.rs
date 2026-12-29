@@ -18,6 +18,7 @@ use crate::AppWindow;
 
 /// 화면에 보낼 프레임이 기다리는 자리 (한 칸).
 pub struct FrameSlot {
+    place: Place,
     pending: Mutex<Option<(Picture, FrameMeta)>>,
     scheduled: AtomicBool,
     /// 다음 프레임을 색을 바꾸지 않고 넘겨도 되는지 (화면 스레드가 알려 준다)
@@ -27,8 +28,9 @@ pub struct FrameSlot {
 }
 
 impl FrameSlot {
-    pub fn new(window: Weak<AppWindow>, stats: Arc<VideoStats>) -> Arc<Self> {
+    pub fn new(window: Weak<AppWindow>, place: Place, stats: Arc<VideoStats>) -> Arc<Self> {
         Arc::new(Self {
+            place,
             pending: Mutex::new(None),
             scheduled: AtomicBool::new(false),
             gpu: AtomicBool::new(false),
@@ -65,7 +67,7 @@ impl FrameSlot {
                     .unwrap_or_else(|e| e.into_inner())
                     .take();
                 if let Some((picture, meta)) = taken {
-                    let gpu = gpu_video::show(&w, Place::Test, picture);
+                    let gpu = gpu_video::show(&w, slot.place, picture);
                     slot.gpu.store(gpu, Ordering::Release);
                     slot.stats.on_shown(meta);
                 }
@@ -264,7 +266,7 @@ mod tests {
         on_ui(|| {
             let w = window();
             let stats = Arc::new(VideoStats::new());
-            let slot = FrameSlot::new(w.as_weak(), stats.clone());
+            let slot = FrameSlot::new(w.as_weak(), Place::Test, stats.clone());
             for (id, width) in [(0, 2), (1, 4), (2, 6)] {
                 slot.submit(SharedPixelBuffer::new(width, 2), meta(id));
             }
@@ -283,7 +285,7 @@ mod tests {
         on_ui(move || {
             let (w, rt) = (window(), runtime());
             let stats = Arc::new(VideoStats::new());
-            let slot = FrameSlot::new(w.as_weak(), stats.clone());
+            let slot = FrameSlot::new(w.as_weak(), Place::Test, stats.clone());
             let config = VideoConfig {
                 source,
                 width: 640,
