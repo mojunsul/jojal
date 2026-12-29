@@ -218,9 +218,9 @@ fn escape_and_the_system_both_lead_out() {
         key(&w, Key::Escape);
         assert!(!is_full(&w));
 
-        // 채팅을 접은 뒤에도 나온다.
+        // 채팅을 열어 쓰다가 접은 뒤에도 나온다 (앞에서 연 채팅이 그대로 있다).
         press_button(&w, "전체 화면");
-        for _ in 0..2 {
+        for _ in 0..3 {
             press_button(&w, "채팅");
         }
         assert!(find_all(&w, "메시지").is_empty());
