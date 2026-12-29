@@ -236,6 +236,15 @@ export component AppWindow inherits Window {
     private property <bool> awake;
     private property <bool> bar-hover;
     private property <bool> bar-focus;
+    private property <length> bar-width;
+    // 버튼 막대가 얼마나 올라왔는지: 0이면 화면 밑, 1이면 제자리 (이슈 #214)
+    private property <float> bar-rise: root.full-view && root.awake ? 1 : 0;
+    animate bar-rise {
+        duration: !root.full-view ? 0ms : root.awake ? 220ms : 180ms;
+        easing: root.awake ? ease-out : ease-in;
+    }
+    // 창으로 보는 동안에도 값을 따라가게 한다. 그래야 다시 들어갈 때 밑에서 시작한다.
+    changed bar-rise => { }
     private property <ChatLine> said;
     private property <bool> said-shown;
 
@@ -281,7 +290,7 @@ export component AppWindow inherits Window {
         interval: 3s;
         running: false;
         triggered => {
-            if !root.bar-hover && !root.share-picker-open {
+            if !root.bar-hover && !over.on-bar && !root.share-picker-open {
                 // 사라진 버튼에 키보드가 남아 있지 않게 한다.
                 if root.bar-focus { keys.focus(); }
                 root.bar-focus = false;
@@ -517,6 +526,10 @@ export component AppWindow inherits Window {
                 // 화면을 두 번 누르거나 마우스를 움직이는 것을 안다. 위에 뜬 버튼과 채팅은 먼저 받는다.
                 over := TouchArea {
                     enabled: root.remote-sharing;
+                    // 막대가 멈춰 있는 마우스 밑으로 올라왔는지. 그때는 막대가 마우스를 아직 모른다.
+                    property <bool> on-bar: self.has-hover
+                        && abs(self.mouse-x - self.width / 2) <= root.bar-width / 2
+                        && self.mouse-y >= self.height - 118px && self.mouse-y <= self.height - 52px;
                     double-clicked => {
                         if root.full-view { root.close-full(); } else { root.open-full(); }
                     }
@@ -667,9 +680,14 @@ export component AppWindow inherits Window {
                             calls: root.calls-here;
                             answer(id, yes) => { root.answer-call(id, yes); }
                         }
-                        if root.full-view && root.awake: FullBar {
+                        if root.full-view && (root.awake || root.bar-rise > 0): FullBar {
                             x: (parent.width - self.width) / 2;
-                            y: parent.height - self.height - 52px;
+                            // 다 내려가면 위로 번지는 그림자까지 화면 밖이다.
+                            y: parent.height + 24px - (self.height + 76px) * root.bar-rise;
+                            live: root.awake;
+                            touched => { root.wake(); }
+                            init => { root.bar-width = self.width; }
+                            changed width => { root.bar-width = self.width; }
                             muted: root.muted;
                             sharing: root.sharing;
                             in-call: root.call-phase == "in-call";
