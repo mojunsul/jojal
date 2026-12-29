@@ -186,6 +186,7 @@ fn faces_share_the_room_evenly() {
                     all[0]
                 );
                 assert!((w.get_face_drawn() - all[0].3).abs() < 0.5);
+                w.hide().unwrap();
             }
         }
     });
@@ -220,6 +221,7 @@ fn birds_stay_on_a_low_wire_below_the_faces() {
                     "{f}+{b}: 내 얼굴 {me:?}과 {other:?} 겹침"
                 );
             }
+            w.hide().unwrap();
         }
     });
 }
@@ -344,6 +346,7 @@ fn faces_float_over_the_full_view() {
             button(&w, "얼굴 숨기기");
             assert!(no_tiles(&w));
             assert_eq!(w.get_face_drawn(), 0.0);
+            w.hide().unwrap();
         }
     });
 }
@@ -374,6 +377,7 @@ fn the_bar_fits_with_every_button() {
                 assert!(all_apart(&all), "{wide} {open}: {all:?}");
                 let from = if open { 293.0 } else { 0.0 };
                 assert!(all.iter().all(|b| b.0 >= from && right(*b) <= wide));
+                w.hide().unwrap();
             }
         }
         // 카메라를 켠 사람이 없으면 단추도 없다

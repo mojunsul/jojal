@@ -190,14 +190,27 @@ struct Rig {
     w: AppWindow,
     commands: UnboundedReceiver<UiCommand>,
     dir: TempDir,
+    faces: Arc<Faces>,
 }
 
 fn rig(source: Source) -> Rig {
     let (w, faces) = call(&["가온"]);
     let (tx, commands) = unbounded_channel();
     let dir = TempDir::new();
-    wire_source(&w, &tx, faces, &dir.0, source);
-    Rig { w, commands, dir }
+    wire_source(&w, &tx, faces.clone(), &dir.0, source);
+    Rig {
+        w,
+        commands,
+        dir,
+        faces,
+    }
+}
+
+/// 보이는 창은 Slint가 붙잡고 있으니 닫아 준다. 그러지 않으면 카메라가 다음 시험까지 돈다.
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.w.hide().unwrap();
+    }
 }
 
 impl Rig {
@@ -432,6 +445,19 @@ fn without_a_camera_the_sheet_says_so() {
         r.w.set_call_phase("idle".into());
         pump();
         assert!(!r.w.get_camera_sheet_open());
+    });
+}
+
+#[test]
+fn closing_the_window_turns_the_camera_off() {
+    on_ui(|| {
+        let r = rig(FAKE);
+        r.w.invoke_toggle_camera();
+        r.ready();
+        // 켜진 카메라는 얼굴 자리를 붙잡고 있다.
+        let faces = Arc::downgrade(&r.faces);
+        drop(r);
+        wait_until("카메라 놓음", || faces.strong_count() == 0);
     });
 }
 

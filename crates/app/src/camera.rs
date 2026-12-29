@@ -408,11 +408,12 @@ impl Desk {
                     if most == 0 {
                         return;
                     }
-                    let desk = mine.clone();
+                    // 그리지 못하고 남은 장이 카메라 자리를 붙잡지 않게 한다.
+                    let desk = Arc::downgrade(&mine);
                     mine.faces.submit(
                         0,
                         |gpu| Picture::new(Box::new(mirrored(&mut picture, most)), gpu),
-                        move |w| desk.shows_me(w, number),
+                        move |w| desk.upgrade().is_some_and(|d| d.shows_me(w, number)),
                     );
                 },
                 move |problem| stopped.failed(number, problem),
@@ -482,6 +483,19 @@ pub fn wire(
 struct Hand {
     desk: Arc<Desk>,
     jobs: RefCell<Option<mpsc::Sender<Job>>>,
+}
+
+/// 창이 닫히면 보던 카메라도 놓는다. 여는 중이던 것은 번호가 달라져 열리자마자 놓인다.
+impl Drop for Hand {
+    fn drop(&mut self) {
+        let mut look = lock(&self.desk.look);
+        look.number += 1;
+        let camera = look.camera.take();
+        drop(look);
+        if let Some(camera) = camera {
+            self.send(Job::Close(camera));
+        }
+    }
 }
 
 impl Hand {

@@ -774,6 +774,9 @@ impl Rig {
         self.start(room);
         let friend = self.friend_joins(room);
         self.wait("연결", |w| w.get_peer_connected() && w.get_chat_ready());
+        // 진짜 창처럼 한 번 그린다. 그려야 얼굴 칸의 크기가 정해지고, 0이면 얼굴을 받지 않는다.
+        needs_drawing(&self.w);
+        pump();
         friend
     }
 
@@ -996,7 +999,6 @@ fn hidden_faces_are_not_received() {
         friend.handle.start_camera(camera).unwrap();
         r.wait("친구 얼굴", |w| w.get_faces().row_count() == 1);
         let sent = || {
-            // 화면을 그려야 얼굴 칸의 크기가 정해진다.
             needs_drawing(&r.w);
             let all = r.rt.block_on(friend.handle.stats()).unwrap();
             all[0].stats.camera_send.as_ref().map_or(0.0, |s| s.fps)
