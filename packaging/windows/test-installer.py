@@ -100,9 +100,20 @@ def close(pid):
     wait_until("앱이 꺼짐", lambda: not running())
 
 
+def open_for_a_while():
+    """창이 뜬 뒤에 신원과 저장한 대화를 여는 일까지 끝나게 잠깐 두었다가 끈다."""
+    pid = open_from_start_menu()
+    time.sleep(3)
+    close(pid)
+
+
 def my_info():
-    """신원, 친구 목록, 설정 파일의 내용 (로그는 뺀다)"""
-    return {p.name: p.read_bytes() for p in config.iterdir() if p.is_file()}
+    """신원, 친구 목록, 설정, 저장한 대화의 내용(로그는 뺀다)과 자격 증명 관리자에 든 대화 열쇠의 이름"""
+    files = {str(p.relative_to(config)): p.read_bytes() for p in config.rglob("*") if p.is_file() and "logs" not in p.parts}
+    # 화면 글이 어느 나라 말이든 열쇠의 이름은 그대로 나온다.
+    out = subprocess.run(["cmdkey", "/list"], capture_output=True, check=True).stdout.decode("ascii", "ignore")
+    keys = sorted(line.strip() for line in out.splitlines() if "io.github.mojunsul.jojal" in line)
+    return {**files, "대화 열쇠": keys}
 
 
 work = Path(tempfile.mkdtemp())
@@ -123,6 +134,7 @@ print("앱 목록:", {k: entry.get(k) for k in ("DisplayName", "DisplayVersion",
 assert entry["DisplayName"] == "Jojal", "앱 목록에 나오는 이름이 다름"
 pid = open_from_start_menu()
 wait_until("신원이 만들어짐", (config / "identity.key").exists)
+wait_until("대화를 저장할 곳이 만들어짐", (config / "chats/check").exists)
 wait_until("알림에 쓸 이름과 아이콘이 등록됨", lambda: icon.exists() and has_key(NOTIFY))
 ok("설치하면 시작 메뉴에서 열림")
 
@@ -151,6 +163,9 @@ ok("다른 폴더에서 켠 Jojal도 알아봄")
 (config / "friends.json").write_text("시험용 친구 목록", "utf-8")
 mine = my_info()
 assert len(mine["identity.key"]) > 0
+# 열쇠는 신원마다 하나다. 위에서 다른 폴더로 켠 앱의 것도 함께 나온다.
+assert mine["chats\\check"] and mine["대화 열쇠"], f"저장한 대화가 시험에 들어 있지 않음: {list(mine)}, {mine['대화 열쇠']}"
+print("대화 열쇠:", mine["대화 열쇠"])
 with exe.open("ab") as f:
     f.write(b"old build")
 assert install() == 0, "덮어 설치하지 못함"
@@ -158,9 +173,18 @@ assert digest(exe) == digest(built), "덮어 설치했는데 옛 앱이 남음"
 assert len(app_list()) == 1, "앱 목록에 둘이 나옴"
 assert my_info() == mine, "덮어 설치하니 내 정보가 바뀜"
 (config / "friends.json").unlink()
-key = (config / "identity.key").read_bytes()
-close(open_from_start_menu())
-assert (config / "identity.key").read_bytes() == key, "새 판을 켜니 신원이 바뀜"
+
+
+
+def same_person():
+    """신원과, 저장한 대화를 열 수 있는지 보는 파일. 열쇠를 잃으면 앱이 둘 다 새로 만든다."""
+    now = my_info()
+    return now["identity.key"], now["chats\\check"], now["대화 열쇠"]
+
+
+me = same_person()
+open_for_a_while()
+assert same_person() == me, "새 판을 켜니 신원이나 대화가 바뀜"
 ok("새 판을 덮어 설치해도 내 정보는 그대로")
 
 # 완료 조건 4, 5: 지우면 앱이 남긴 것도 지워지고, 내 정보만 남는다.
@@ -179,6 +203,6 @@ ok("지우면 내 정보만 남음")
 # 다시 설치하면 이어서 쓴다.
 (config / "friends.json").unlink()
 assert install() == 0, "다시 설치하지 못함"
-close(open_from_start_menu())
-assert (config / "identity.key").read_bytes() == key, "다시 설치하니 신원이 바뀜"
-ok("다시 설치하면 같은 신원으로 이어짐")
+open_for_a_while()
+assert same_person() == me, "다시 설치하니 신원이나 대화가 바뀜"
+ok("다시 설치하면 같은 신원과 대화로 이어짐")

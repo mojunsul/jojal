@@ -3,7 +3,7 @@
 ; target\zip\Jojal에 Jojal.exe와 THIRD-PARTY-LICENSES.txt를 넣어 두고 돌리면 저장소 맨 위에 생긴다.
 ;
 ; 지금 로그인한 사람에게만 설치해서 관리자 확인 창이 뜨지 않는다.
-; 신원과 친구 목록(%APPDATA%\jojal)은 만들지도 지우지도 않는다. 새 판을 설치하거나 지웠다 다시 설치해도 이어진다.
+; 신원, 친구 목록, 대화(%APPDATA%\jojal)와 대화 열쇠(자격 증명 관리자)는 만들지도 지우지도 않는다. 새 판을 설치하거나 지웠다 다시 설치해도 이어진다.
 
 #define Source "..\..\target\zip\Jojal"
 #define Exe Source + "\Jojal.exe"
@@ -51,13 +51,13 @@ Name: "ko"; MessagesFile: "compiler:Languages\Korean.isl"
 [Messages]
 ; 기본 글은 "Jojal을(를)"처럼 나와서, 눈에 띄는 것만 바꿔 쓴다.
 ReadyLabel1=Jojal을 이 컴퓨터에 설치할게요.
-ReadyLabel2b=쓰던 Jojal이 있으면 새 판으로 바뀌고, 친구 목록과 신원은 그대로 남습니다. 설치를 눌러 주세요.
+ReadyLabel2b=쓰던 Jojal이 있으면 새 판으로 바뀌고, 친구 목록과 대화는 그대로 남습니다. 설치를 눌러 주세요.
 FinishedHeadingLabel=설치가 끝났어요
 FinishedLabel=Jojal을 설치했어요. 다음부터는 시작 메뉴에서 열 수 있습니다.
 ClickFinish=마침을 누르면 창이 닫힙니다.
 FinishedLabelNoIcons=Jojal을 설치했어요.
-UninstalledAll=Jojal을 지웠어요. 친구 목록과 신원은 남아 있습니다.
-ConfirmUninstall=Jojal을 지울까요?%n%n친구 목록과 신원은 이 컴퓨터에 남아서, 다시 설치하면 그대로 이어집니다.
+UninstalledAll=Jojal을 지웠어요. 친구 목록과 대화는 남아 있습니다.
+ConfirmUninstall=Jojal을 지울까요?%n%n친구 목록과 대화는 이 컴퓨터에 남아서, 다시 설치하면 그대로 이어집니다.
 
 [Files]
 ; ignoreversion: 판 번호(0.1.0)가 같아도 늘 새 파일로 바꾼다.
