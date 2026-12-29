@@ -595,7 +595,7 @@ async fn a_still_screen_becomes_sharp() {
     let video = b.video.as_mut().unwrap();
     let mut best = 0.0_f64;
     // 고친 뒤에는 2초 안에 되지만, 느린 CI 기기에서는 대역폭 추정이 늦게 오른다.
-    while best < STILL_DB && started.elapsed() < Duration::from_secs(30) {
+    while started.elapsed() < Duration::from_secs(20) {
         if let Ok(Some(frame)) = timeout(Duration::from_secs(5), video.next_frame()).await {
             if (frame.buffer.width(), frame.buffer.height()) == (width, height) {
                 best = best.max(likeness(&sent, &frame.buffer.to_i420()));

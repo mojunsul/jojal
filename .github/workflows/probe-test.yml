@@ -10,7 +10,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: |
           cargo test -p jojal-core --test screen_share --no-run 2>&1 | grep -E "^error|warning: unused|\.mm|Finished" | head -40
-          for b in none nolow,noprofile nolow noprofile refuse none; do
+          for b in none nolow noprofile none nolow noprofile nolow,noprofile; do
           echo "## $b"; JOJAL_BREAK=$b cargo test -p jojal-core --test screen_share a_still -- --nocapture 2>&1 | grep -E "dB|^test |LOWLAT" | sort | uniq -c || true
           done
-          JOJAL_BREAK=refuse cargo test -p jojal-core --test screen_share -- --test-threads=1 2>&1 | grep -E "^test " || true
