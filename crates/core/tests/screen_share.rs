@@ -905,7 +905,10 @@ async fn only_the_share_sound_follows_the_volume() {
     a.handle.stop_share();
     b.wait("가 공유 끝", 10, stopped).await;
 
-    // 다른 사람이 공유해도
+    // 다른 사람이 공유해도. 한 번에 한 사람만 공유하므로 (이슈 #215) 앞사람이 끝난 것을 안 뒤에 시작한다.
+    c.wait("가 공유 끝 (나에게도)", 10, stopped).await;
+    c.wait("가 다시 공유 (나에게도)", 10, started).await;
+    c.wait("가 공유 끝 (나에게도)", 10, stopped).await;
     c.handle.start_share(with_sound()).unwrap();
     b.wait("나 공유", 10, started).await;
     let (_, s) = heard(&b, "나", 1).await;
