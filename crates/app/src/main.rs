@@ -690,7 +690,10 @@ fn run_bench(
     // 잴 때마다, 화면을 바꾼 뒤에도 같은 크기로 잰다.
     window
         .window()
-        .set_size(slint::LogicalSize::new(1280.0, 780.0));
+        .set_size({
+            let (x, y) = full_view::probe("P_START").unwrap_or((1280, 780));
+            slint::LogicalSize::new(x as f32, y as f32)
+        });
     window.show().context("창을 띄우지 못했어요")?;
     let visit = args
         .view

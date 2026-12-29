@@ -117,6 +117,17 @@ fn fit_the_monitor(w: &AppWindow) {
     let Some(Some(monitor)) = w.window().with_winit_window(|win| win.current_monitor()) else {
         return;
     };
+    if std::env::var_os("P_KEEP").is_some() {
+        return;
+    }
+    if let Some((x, y)) = probe("P_SET") {
+        w.window().set_size(slint::PhysicalSize::new(x, y));
+        if let Some((x, y)) = probe("P_MOVE") {
+            w.window()
+                .set_position(slint::PhysicalPosition::new(x as i32, y as i32));
+        }
+        return;
+    }
     let size = w.window().size();
     let room = monitor.size();
     let (width, height) = (room.width * 4 / 5, room.height * 3 / 4);
@@ -126,6 +137,42 @@ fn fit_the_monitor(w: &AppWindow) {
             size.height.min(height),
         ));
     }
+}
+
+pub fn probe(name: &str) -> Option<(u32, u32)> {
+    let v = std::env::var(name).ok()?;
+    let (a, b) = v.split_once('x')?;
+    Some((a.parse().ok()?, b.parse().ok()?))
+}
+
+fn trace(w: &AppWindow) {
+    let weak = w.as_weak();
+    let t0 = std::time::Instant::now();
+    let last = Rc::new(std::cell::RefCell::new(String::new()));
+    let timer = Box::leak(Box::new(slint::Timer::default()));
+    timer.start(slint::TimerMode::Repeated, Duration::from_millis(30), move || {
+        let Some(w) = weak.upgrade() else { return };
+        let s = w.window().size();
+        let line = w
+            .window()
+            .with_winit_window(|win| {
+                format!(
+                    "pos {:?} outer {:?} inner {:?} slint {}x{} zoomed {} fs {} full_view {}",
+                    win.outer_position().map(|p| (p.x, p.y)).ok(),
+                    <(u32, u32)>::from(win.outer_size()),
+                    <(u32, u32)>::from(win.inner_size()),
+                    s.width, s.height,
+                    win.is_maximized(),
+                    win.fullscreen().is_some(),
+                    w.get_full_view(),
+                )
+            })
+            .unwrap_or_default();
+        if *last.borrow() != line {
+            println!("TRACE {:>6} {line}", t0.elapsed().as_millis());
+            *last.borrow_mut() = line;
+        }
+    });
 }
 
 fn is_out(w: &AppWindow) -> bool {
@@ -142,6 +189,7 @@ fn settle() -> Result<(), slint::PlatformError> {
 
 impl Visit {
     pub fn start(w: &AppWindow, full: bool) -> Self {
+        trace(w);
         w.set_call_phase("in-call".into());
         crate::call::upsert_peer(w, "시험", "", true);
         w.set_remote_sharing(true);
