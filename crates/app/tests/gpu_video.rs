@@ -45,18 +45,19 @@ fn has_opengl(report: &Value) -> bool {
     report["renderer"].as_str().unwrap().starts_with("GPU")
 }
 
-/// GPU에서 색을 바꾼 그림이 CPU에서 바꾼 것과 같다.
+/// GPU에서 색과 크기를 바꾼 그림이 같은 식으로 CPU에서 만든 것과 같다 (#219).
 fn gpu_colors_match(source: &str) {
     let Some((r, text)) = bench(source, &["--source", source, "--frames", "gpu"]) else {
         return;
     };
     if has_opengl(&r) {
         assert_eq!(r["frames"], "gpu");
-        let diff = r["color_diff"].as_u64().expect("색을 비교하지 못함");
-        assert!(diff <= 2, "색이 다름: 255 중 {diff}");
-        // 다 잰 뒤 색 비교용 그림(1280x720)을 그리기 전까지는 영상 크기가 그대로다
+        let diff = r["color_diff"].as_u64().expect("그림을 견주지 못함");
+        // 그래픽 카드마다 반올림이 조금 다르다. 식이 틀리면 11부터 벌어졌다.
+        assert!(diff <= 6, "그림이 다름: 255 중 {diff}");
+        // 다 잰 뒤 견줄 그림(2560x1440)을 그리기 전까지는 영상 크기가 그대로다
         let made = "영상 텍스처를 만듦";
-        let (playing, _) = text.split_once(&format!("{made} (1280x720)")).unwrap();
+        let (playing, _) = text.split_once(&format!("{made} (2560x1440)")).unwrap();
         let count = playing.matches(made).count();
         assert!(
             count == 1 || (SLOW_OPENGL && count == 0),

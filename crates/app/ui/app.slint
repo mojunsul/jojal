@@ -45,6 +45,9 @@ export component AppWindow inherits Window {
     default-font-size: Theme.body;
 
     out property <length> list-width: 292px;
+    // 받은 화면이 놓이는 자리. GPU가 이 크기에 맞춰 그린다 (src/gpu_video.rs).
+    out property <length> stage-width: body.width - body.side;
+    out property <length> stage-height: body.height;
     // 오른쪽 칸을 쓰는 중인지: 통화 중이거나 영상 시험 중
     out property <bool> busy: root.call-phase != "idle" || root.video-on;
     // 설정에서 테마를 골랐다 (src/theme.rs)

@@ -1,8 +1,10 @@
 //! I420 프레임을 OpenGL 셰이더로 RGBA 텍스처에 옮긴다.
 //!
-//! 색 공식은 CPU 변환(libyuv의 `I420ToABGR`)과 같은 BT.601 영상 범위이고, 색 판은 두 칸씩 그대로
-//! 늘린다. 규격의 파랑 계수는 2.017이지만 libyuv는 2.0을 쓰므로 여기서도 2.0을 쓴다. 그래서 어느
-//! 쪽으로 바꿔도 픽셀이 같다(반올림 차이만 있음).
+//! 색 공식은 CPU 변환(libyuv의 `I420ToABGR`)과 같은 BT.601 영상 범위이다. 규격의 파랑 계수는
+//! 2.017이지만 libyuv는 2.0을 쓰므로 여기서도 2.0을 쓴다. 절반 크기인 색 판은 둘레를 이어 가며
+//! 늘려서 색 있는 글자가 계단지지 않게 한다.
+//!
+//! 보이는 자리와 크기가 다르면 가로, 세로 차례로 한 번씩 더 그려 크기를 맞춘다([`super::scale`]).
 
 // OpenGL 함수는 모두 unsafe다. 여기 있는 함수는 Slint의 그리기 알림 안에서만, 즉 이 창의 OpenGL이
 // 지금 스레드에 잡혀 있을 때만 부른다.
@@ -14,6 +16,7 @@ use glow::{HasContext, PixelUnpackData};
 use jojal_core::video::{I420Buffer, VideoBuffer};
 use slint::{BorrowedOpenGLTextureBuilder, Image};
 
+use super::scale::{fitted, SHARPNESS};
 use super::{Converter, Place};
 
 const VERTEX: &str = "
@@ -32,11 +35,44 @@ uniform vec2 chroma_size;
 out vec4 color;
 void main() {
     vec2 at = gl_FragCoord.xy;
-    vec2 half_at = (floor(floor(at) * 0.5) + 0.5) / chroma_size;
+    vec2 half_at = at * 0.5 / chroma_size;
     float y = 1.164383 * (texture(luma, at / luma_size).r - 16.0 / 255.0);
     float u = texture(chroma_u, half_at).r - 128.0 / 255.0;
     float v = texture(chroma_v, half_at).r - 128.0 / 255.0;
     color = vec4(y + 1.596027 * v, y - 0.391762 * u - 0.812968 * v, y + 2.0 * u, 1.0);
+}
+";
+
+/// 한 방향(`along`)으로만 크기를 바꾼다. [`super::scale::weight`]와 같은 식이다.
+const RESIZE: &str = "
+uniform sampler2D source;
+uniform ivec2 along;
+uniform float ratio;
+uniform float sharpness;
+out vec4 color;
+float weight(float x) {
+    float c = sharpness;
+    if (x < 1.0) return ((2.0 - c) * x + (c - 3.0)) * x * x + 1.0;
+    if (x < 2.0) return ((-c * x + 5.0 * c) * x - 8.0 * c) * x + 4.0 * c;
+    return 0.0;
+}
+void main() {
+    ivec2 at = ivec2(gl_FragCoord.xy);
+    ivec2 across = at * (ivec2(1) - along);
+    ivec2 spread = at * along;
+    ivec2 room = textureSize(source, 0) * along;
+    int end = room.x + room.y - 1;
+    float center = (float(spread.x + spread.y) + 0.5) * ratio - 0.5;
+    float wide = max(1.0, ratio);
+    int last = int(floor(center + 2.0 * wide));
+    vec3 sum = vec3(0.0);
+    float total = 0.0;
+    for (int i = int(ceil(center - 2.0 * wide)); i <= last; i++) {
+        float share = weight(abs(float(i) - center) / wide);
+        sum += share * texelFetch(source, across + along * clamp(i, 0, end), 0).rgb;
+        total += share;
+    }
+    color = vec4(sum / total, 1.0);
 }
 ";
 
@@ -69,6 +105,9 @@ pub struct GlConverter {
     program: glow::Program,
     luma_size: Option<glow::UniformLocation>,
     chroma_size: Option<glow::UniformLocation>,
+    resize: glow::Program,
+    along: Option<glow::UniformLocation>,
+    ratio: Option<glow::UniformLocation>,
     vertices: glow::VertexArray,
     corners: glow::Buffer,
     textures: [Option<Textures>; Place::ALL.len()],
@@ -79,7 +118,16 @@ struct Textures {
     size: (u32, u32),
     /// 밝기, 색 U, 색 V
     planes: [glow::Texture; 3],
-    rgba: glow::Texture,
+    /// 색을 바꾼 그림 (받은 크기 그대로)
+    rgba: Canvas,
+    /// 가로만 맞춘 그림과 다 맞춘 그림. 받은 크기 그대로 보이면 없다.
+    resized: Option<[Canvas; 2]>,
+}
+
+/// 그려 넣을 수 있는 RGBA 텍스처.
+struct Canvas {
+    size: (u32, u32),
+    texture: glow::Texture,
     target: glow::Framebuffer,
 }
 
@@ -104,11 +152,14 @@ impl GlConverter {
             let state = State::save(&gl);
             let made = Self::with_context(&gl, header);
             state.restore(&gl);
-            let (program, vertices, corners) = made?;
+            let ([program, resize], vertices, corners) = made?;
             let converter = Self {
                 luma_size: gl.get_uniform_location(program, "luma_size"),
                 chroma_size: gl.get_uniform_location(program, "chroma_size"),
+                along: gl.get_uniform_location(resize, "along"),
+                ratio: gl.get_uniform_location(resize, "ratio"),
                 program,
+                resize,
                 vertices,
                 corners,
                 textures: Default::default(),
@@ -121,8 +172,13 @@ impl GlConverter {
     unsafe fn with_context(
         gl: &glow::Context,
         header: &str,
-    ) -> Result<(glow::Program, glow::VertexArray, glow::Buffer), String> {
-        let program = build_program(gl, header)?;
+    ) -> Result<([glow::Program; 2], glow::VertexArray, glow::Buffer), String> {
+        let resize = build_program(gl, header, RESIZE)?;
+        gl.use_program(Some(resize));
+        gl.uniform_1_i32(gl.get_uniform_location(resize, "source").as_ref(), 0);
+        let sharpness = gl.get_uniform_location(resize, "sharpness");
+        gl.uniform_1_f32(sharpness.as_ref(), SHARPNESS);
+        let program = build_program(gl, header, FRAGMENT)?;
         gl.use_program(Some(program));
         for (unit, name) in ["luma", "chroma_u", "chroma_v"].iter().enumerate() {
             gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), unit as i32);
@@ -135,11 +191,11 @@ impl GlConverter {
         gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STATIC_DRAW);
         gl.enable_vertex_attrib_array(0);
         gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 0, 0);
-        Ok((program, vertices, corners))
+        Ok(([program, resize], vertices, corners))
     }
 
     /// 프레임을 올리고 색을 바꿔 그린다. 부르는 쪽이 OpenGL 상태를 되돌린다.
-    unsafe fn draw(&mut self, place: Place, frame: &I420Buffer) -> Result<Image, String> {
+    unsafe fn draw(&mut self, place: Place, frame: &I420Buffer) -> Result<(), String> {
         let gl = &self.gl;
         let slot = &mut self.textures[place as usize];
         let size = (frame.width(), frame.height());
@@ -153,7 +209,9 @@ impl GlConverter {
             *slot = Some(Textures::new(gl, size)?);
             log::info!("영상 텍스처를 만듦 ({}x{})", size.0, size.1);
         }
-        let textures = slot.as_ref().expect("바로 위에서 만듦");
+        let textures = self.textures[place as usize]
+            .as_ref()
+            .expect("바로 위에서 만듦");
 
         let (y, u, v) = frame.data();
         let (stride_y, stride_u, stride_v) = frame.strides();
@@ -187,46 +245,116 @@ impl GlConverter {
             );
         }
 
+        gl.use_program(Some(self.program));
+        gl.uniform_2_f32(self.luma_size.as_ref(), size.0 as f32, size.1 as f32);
+        gl.uniform_2_f32(self.chroma_size.as_ref(), half.0 as f32, half.1 as f32);
+        self.fill(&textures.rgba);
+
+        if fresh {
+            // 매번 묻지 않는다: 같은 크기면 처음에 된 일이 그대로 된다.
+            check(gl, size)?;
+        }
+        Ok(())
+    }
+
+    /// 지금 고른 셰이더로 `canvas`를 다 채운다.
+    unsafe fn fill(&self, canvas: &Canvas) {
+        let gl = &self.gl;
         for c in State::SWITCHES {
             gl.disable(c);
         }
         gl.color_mask(true, true, true, true);
-        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(textures.target));
-        gl.viewport(0, 0, size.0 as i32, size.1 as i32);
-        gl.use_program(Some(self.program));
-        gl.uniform_2_f32(self.luma_size.as_ref(), size.0 as f32, size.1 as f32);
-        gl.uniform_2_f32(self.chroma_size.as_ref(), half.0 as f32, half.1 as f32);
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(canvas.target));
+        gl.viewport(0, 0, canvas.size.0 as i32, canvas.size.1 as i32);
         gl.bind_vertex_array(Some(self.vertices));
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
+    }
 
-        if fresh {
-            // 매번 묻지 않는다: 같은 크기면 처음에 된 일이 그대로 된다.
-            if let Some(code) = gl_error(gl) {
-                return Err(format!("OpenGL 오류 0x{code:x} ({}x{})", size.0, size.1));
+    /// 색을 바꾼 그림을 `area`에 맞춰 줄이거나 키운다. 크기가 같으면 그대로 쓴다.
+    unsafe fn fit(&mut self, place: Place, area: (u32, u32)) -> Result<Image, String> {
+        let gl = &self.gl;
+        let textures = self.textures[place as usize]
+            .as_mut()
+            .ok_or("맞출 그림이 없음")?;
+        let (from, to) = (textures.size, fitted(textures.size, area));
+        let sizes = [(to.0, from.1), to];
+        let fits = |c: &[Canvas; 2]| [c[0].size, c[1].size] == sizes;
+        let fresh = from != to && !textures.resized.as_ref().is_some_and(fits);
+        if from == to || fresh {
+            for old in textures.resized.take().into_iter().flatten() {
+                old.delete(gl);
             }
         }
-        // 첫 줄부터 차례로 그렸으므로 Slint의 기본값(왼쪽 위가 처음)과 맞는다.
-        Ok(BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(
-            textures.rgba.0,
-            [size.0, size.1].into(),
-        )
-        .build())
+        if fresh {
+            let _ = gl_error(gl);
+            let across = Canvas::new(gl, sizes[0])?;
+            match Canvas::new(gl, sizes[1]) {
+                Ok(whole) => textures.resized = Some([across, whole]),
+                Err(why) => {
+                    across.delete(gl);
+                    return Err(why);
+                }
+            }
+        }
+        let textures = self.textures[place as usize].as_ref().expect("위에서 봄");
+        let Some([across, whole]) = &textures.resized else {
+            return Ok(textures.rgba.image());
+        };
+        gl.use_program(Some(self.resize));
+        gl.active_texture(glow::TEXTURE0);
+        for (source, canvas, along, ratio) in [
+            (&textures.rgba, across, (1, 0), from.0 as f32 / to.0 as f32),
+            (across, whole, (0, 1), from.1 as f32 / to.1 as f32),
+        ] {
+            gl.bind_texture(glow::TEXTURE_2D, Some(source.texture));
+            gl.uniform_2_i32(self.along.as_ref(), along.0, along.1);
+            gl.uniform_1_f32(self.ratio.as_ref(), ratio);
+            self.fill(canvas);
+        }
+        if fresh {
+            check(gl, to)?;
+        }
+        Ok(whole.image())
+    }
+
+    /// `work`를 하고 OpenGL 상태를 되돌린다.
+    unsafe fn borrowing_state<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        let state = State::save(&self.gl);
+        let done = work(self);
+        state.restore(&self.gl);
+        debug_assert_eq!(state, State::save(&self.gl), "상태를 돌려놓지 않음");
+        done
+    }
+
+    /// 지금 보여 주는 그림의 크기.
+    fn shown(&self, place: Place) -> Option<(u32, u32)> {
+        let textures = self.textures[place as usize].as_ref()?;
+        let whole = textures.resized.as_ref().map(|[_, whole]| whole);
+        Some(whole.unwrap_or(&textures.rgba).size)
     }
 }
 
 impl Converter for GlConverter {
-    fn convert(&mut self, place: Place, frame: &I420Buffer) -> Result<Image, String> {
+    fn convert(
+        &mut self,
+        place: Place,
+        frame: &I420Buffer,
+        area: (u32, u32),
+    ) -> Result<Image, String> {
         if frame.width() == 0 || frame.height() == 0 {
             return Err("빈 프레임".into());
         }
         // SAFETY: 그리기 알림 안에서만 부른다 (위 설명).
-        unsafe {
-            let state = State::save(&self.gl);
-            let image = self.draw(place, frame);
-            state.restore(&self.gl);
-            debug_assert_eq!(state, State::save(&self.gl), "상태를 돌려놓지 않음");
-            image
+        unsafe { self.borrowing_state(|c| c.draw(place, frame).and_then(|()| c.fit(place, area))) }
+    }
+
+    fn refit(&mut self, place: Place, area: (u32, u32)) -> Option<Result<Image, String>> {
+        let from = self.textures[place as usize].as_ref()?.size;
+        if self.shown(place) == Some(fitted(from, area)) {
+            return None;
         }
+        // SAFETY: 그리기 알림 안에서만 부른다 (위 설명).
+        unsafe { Some(self.borrowing_state(|c| c.fit(place, area))) }
     }
 
     fn free(&mut self) {
@@ -236,6 +364,7 @@ impl Converter for GlConverter {
                 textures.delete(&self.gl);
             }
             self.gl.delete_program(self.program);
+            self.gl.delete_program(self.resize);
             self.gl.delete_vertex_array(self.vertices);
             self.gl.delete_buffer(self.corners);
         }
@@ -245,23 +374,46 @@ impl Converter for GlConverter {
 impl Textures {
     unsafe fn new(gl: &glow::Context, size: (u32, u32)) -> Result<Self, String> {
         let half = (size.0.div_ceil(2), size.1.div_ceil(2));
-        let plane = |size| texture(gl, size, glow::R8, glow::RED, glow::NEAREST);
-        let planes = [plane(size)?, plane(half)?, plane(half)?];
-        // Slint가 창 크기에 맞춰 줄이거나 늘릴 때는 예전처럼 부드럽게 잇는다.
-        let rgba = texture(gl, size, glow::RGBA8, glow::RGBA, glow::LINEAR)?;
+        let plane = |size, filter| texture(gl, size, glow::R8, glow::RED, filter);
+        let planes = [
+            plane(size, glow::NEAREST)?,
+            plane(half, glow::LINEAR)?,
+            plane(half, glow::LINEAR)?,
+        ];
+        Ok(Self {
+            size,
+            planes,
+            rgba: Canvas::new(gl, size)?,
+            resized: None,
+        })
+    }
+
+    unsafe fn delete(self, gl: &glow::Context) {
+        for t in self.planes {
+            gl.delete_texture(t);
+        }
+        for c in self.resized.into_iter().flatten().chain([self.rgba]) {
+            c.delete(gl);
+        }
+    }
+}
+
+impl Canvas {
+    unsafe fn new(gl: &glow::Context, size: (u32, u32)) -> Result<Self, String> {
+        // 창 크기가 막 바뀐 동안에는 Slint가 잠깐 늘리거나 줄이므로 부드럽게 잇는다.
+        let texture = texture(gl, size, glow::RGBA8, glow::RGBA, glow::LINEAR)?;
         let target = gl.create_framebuffer()?;
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(target));
         gl.framebuffer_texture_2d(
             glow::DRAW_FRAMEBUFFER,
             glow::COLOR_ATTACHMENT0,
             glow::TEXTURE_2D,
-            Some(rgba),
+            Some(texture),
             0,
         );
         let made = Self {
             size,
-            planes,
-            rgba,
+            texture,
             target,
         };
         match gl.check_framebuffer_status(glow::DRAW_FRAMEBUFFER) {
@@ -278,9 +430,13 @@ impl Textures {
 
     unsafe fn delete(self, gl: &glow::Context) {
         gl.delete_framebuffer(self.target);
-        for t in self.planes.into_iter().chain([self.rgba]) {
-            gl.delete_texture(t);
-        }
+        gl.delete_texture(self.texture);
+    }
+
+    /// 첫 줄부터 차례로 그렸으므로 Slint의 기본값(왼쪽 위가 처음)과 맞는다.
+    unsafe fn image(&self) -> Image {
+        let size = [self.size.0, self.size.1].into();
+        BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(self.texture.0, size).build()
     }
 }
 
@@ -315,12 +471,16 @@ unsafe fn texture(
     Ok(texture)
 }
 
-unsafe fn build_program(gl: &glow::Context, header: &str) -> Result<glow::Program, String> {
+unsafe fn build_program(
+    gl: &glow::Context,
+    header: &str,
+    fragment: &str,
+) -> Result<glow::Program, String> {
     let program = gl.create_program()?;
     let mut failed = None;
     for (kind, body) in [
         (glow::VERTEX_SHADER, VERTEX),
-        (glow::FRAGMENT_SHADER, FRAGMENT),
+        (glow::FRAGMENT_SHADER, fragment),
     ] {
         let shader = gl.create_shader(kind)?;
         gl.shader_source(shader, &format!("{header}{body}"));
@@ -345,6 +505,14 @@ unsafe fn build_program(gl: &glow::Context, header: &str) -> Result<glow::Progra
         "셰이더를 만들지 못함: {}",
         failed.unwrap_or_default().trim()
     ))
+}
+
+/// 새 텍스처에 처음 그린 뒤 오류가 났는지 본다.
+unsafe fn check(gl: &glow::Context, (w, h): (u32, u32)) -> Result<(), String> {
+    match gl_error(gl) {
+        Some(code) => Err(format!("OpenGL 오류 0x{code:x} ({w}x{h})")),
+        None => Ok(()),
+    }
 }
 
 /// 쌓인 오류를 비우고 첫 번째 것을 준다.
