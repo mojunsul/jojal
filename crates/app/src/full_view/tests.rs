@@ -14,6 +14,8 @@ use crate::call::{push_chat, set_peer_sharing, upsert_peer};
 use crate::testing::{find, find_all, log, on_ui, pump, shows, skip, window};
 use crate::{NoticeItem, Theme};
 
+mod volume;
+
 const IDLE: Duration = Duration::from_millis(3100);
 const NUMBERS: &str = "1920×1080 60fps";
 const BAR: [&str; 5] = ["음소거", "화면 공유", "끊기", "채팅", "창으로 보기"];
@@ -103,6 +105,23 @@ fn by_id(w: &AppWindow, id: &str) -> ElementHandle {
     let mut all: Vec<_> = ElementHandle::find_by_element_id(w, id).collect();
     assert_eq!(all.len(), 1, "{id}이(가) {}개", all.len());
     all.remove(0)
+}
+
+/// 이름이 이렇게 시작하는 버튼 하나.
+fn by_label_start(w: &AppWindow, start: &str) -> ElementHandle {
+    let all = [start.to_owned(), format!("{start}, 꺼짐")];
+    let mut found: Vec<_> = all.iter().flat_map(|l| find_all(w, l)).collect();
+    assert_eq!(found.len(), 1, "{start}");
+    found.remove(0)
+}
+
+/// 창의 한 부분을 그린 그림.
+fn pixels(w: &AppWindow, x: f32, y: f32, width: usize, height: usize) -> Vec<Rgba8Pixel> {
+    let shot = w.window().take_snapshot().unwrap();
+    let rows = shot.as_slice().chunks(shot.width() as usize);
+    let rows = rows.skip(y as usize).take(height);
+    rows.flat_map(|r| r[x as usize..x as usize + width].to_vec())
+        .collect()
 }
 
 fn bar_is_up(w: &AppWindow) -> bool {

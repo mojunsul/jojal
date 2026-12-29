@@ -666,6 +666,10 @@ fn wire_call(
         let _ = tx.send(UiCommand::SetMuted(m));
     });
     let tx = commands.clone();
+    window.on_set_share_volume(move |percent| {
+        let _ = tx.send(UiCommand::SetShareVolume(percent));
+    });
+    let tx = commands.clone();
     window.on_send_chat(move |text| {
         let text = text.trim().to_owned();
         if !text.is_empty() {
@@ -1052,6 +1056,11 @@ mod tests {
             assert!(matches!(commands.try_recv(), Ok(UiCommand::HangUp)));
             w.invoke_set_muted(true);
             assert!(matches!(commands.try_recv(), Ok(UiCommand::SetMuted(true))));
+            w.invoke_set_share_volume(35);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(UiCommand::SetShareVolume(35))
+            ));
             w.invoke_send_chat("  ".into());
             assert!(commands.try_recv().is_err(), "빈 채팅은 보내지 않음");
             w.invoke_send_chat(" 안녕 ".into());

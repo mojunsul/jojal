@@ -569,6 +569,7 @@ fn print_event(ev: CallEvent) -> Option<Result<()>> {
         CallEvent::Chat { name, text } => println!("[{name}] {text}"),
         CallEvent::RemoteAudio { .. }
         | CallEvent::RemoteShareAudio { .. }
+        | CallEvent::RemoteShareSound { .. }
         | CallEvent::RemoteVideo { .. }
         | CallEvent::RemoteCameraVideo { .. } => {}
         CallEvent::RemoteCamera { name, on: true } => println!("📷 {name} 님이 카메라를 켰어요"),
