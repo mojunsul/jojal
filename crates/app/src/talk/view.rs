@@ -310,6 +310,85 @@ fn a_friend_who_is_on_can_be_called_from_the_talk() {
     });
 }
 
+#[test]
+fn a_call_between_two_uses_their_talk_as_its_chat() {
+    on_ui(|| {
+        let mut b = Bench::with_past(1, 0);
+        b.w.set_call_phase("in-call".into());
+        pump();
+        in_call_with(&b.w, Some(b.gaon));
+        b.wait("지난 대화가 보임", |w| shows(w, "옛말 1"));
+        let back = "통화 채팅으로 돌아가기";
+        assert!(find_all(&b.w, back).is_empty());
+
+        // 다른 친구의 대화를 보다가 닫으면 통화하는 친구의 대화로 돌아온다
+        b.open("나래");
+        find(&b.w, back).invoke_accessible_default_action();
+        b.wait("돌아옴", |w| {
+            w.get_talking() == "가온" && shows(w, "옛말 1")
+        });
+
+        // 접어 둔 동안 온 말은 채팅 단추에 점으로 보인다
+        b.w.set_chat_open(false);
+        b.hear(2, "보고 있어?");
+        assert!(b.w.get_chat_unread());
+        b.w.set_chat_open(true);
+        pump();
+        assert!(!b.w.get_chat_unread() && shows(&b.w, "보고 있어?"));
+        b.hear(3, "응");
+        assert!(!b.w.get_chat_unread());
+
+        // 셋째가 들어오면 통화 채팅이 보인다. 다른 친구를 보던 중이면 그대로 둔다
+        in_call_with(&b.w, None);
+        assert_eq!(b.w.get_talking(), "");
+        in_call_with(&b.w, Some(b.gaon));
+        b.open("나래");
+        in_call_with(&b.w, None);
+        assert_eq!(b.w.get_talking(), "나래");
+        b.w.set_chat_open(false);
+        b.hear(4, "안 보이는 말");
+        assert!(!b.w.get_chat_unread(), "통화 채팅의 새 말이 아니다");
+        b.w.set_call_phase("idle".into());
+    });
+}
+
+#[test]
+fn a_talk_that_opens_by_itself_does_not_take_the_keyboard() {
+    on_ui(|| {
+        let mut b = Bench::new();
+        let typed = |b: &Bench| {
+            let text = slint::SharedString::from("a");
+            b.w.window().dispatch_event(SlintEvent::KeyPressed { text });
+            pump();
+            let field = find(&b.w, "메시지");
+            field.accessible_value().unwrap().to_string()
+        };
+        b.open("나래");
+        assert_eq!(typed(&b), "a", "눌러서 열면 바로 쓸 수 있다");
+        b.w.set_call_phase("in-call".into());
+        settle(&b.w);
+        in_call_with(&b.w, Some(b.gaon));
+        b.wait("가온과의 대화", |w| w.get_talking() == "가온");
+        assert_eq!(typed(&b), "");
+        b.w.set_call_phase("idle".into());
+    });
+}
+
+#[test]
+fn being_told_again_who_is_on_the_call_changes_nothing() {
+    on_ui(|| {
+        let mut b = Bench::with_past(1, 0);
+        b.w.set_call_phase("in-call".into());
+        pump();
+        in_call_with(&b.w, Some(b.gaon));
+        b.open("나래");
+        // 친구 상태가 바뀔 때마다 다시 불린다
+        in_call_with(&b.w, Some(b.gaon));
+        assert_eq!(b.w.get_talking(), "나래");
+        b.w.set_call_phase("idle".into());
+    });
+}
+
 // ── 보내기 ──
 
 #[test]

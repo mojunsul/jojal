@@ -442,6 +442,8 @@ fn phone() -> PhoneRig {
             server_lost: false,
             view: CallView::default(),
             joining: vec![],
+            group_chat: false,
+            talk: None,
         },
         w,
         _lobby: events,
@@ -554,6 +556,76 @@ fn only_friends_who_are_on_can_be_called() {
             0,
             "상태를 받기 전에는 그리지 않음"
         );
+    });
+}
+
+/// 통화 채팅을 남길 대화의 주인. `None`이면 남기지 않는다.
+fn kept_for(rig: &mut PhoneRig) -> Option<String> {
+    pump();
+    let key = rig.phone.talk?;
+    let friends = &rig.phone.state.as_ref().unwrap().friends;
+    friends
+        .iter()
+        .find(|f| f.key == key)
+        .map(|f| f.name.clone())
+}
+
+#[test]
+fn the_chat_of_two_is_kept_and_that_of_more_is_not() {
+    on_ui(|| {
+        let mut rig = phone();
+        rig.phone.render();
+        assert_eq!(kept_for(&mut rig), None, "통화하지 않음");
+        rig.phone.started("방".into());
+        assert_eq!(kept_for(&mut rig), None, "아직 아무도 없음");
+        rig.phone.connected("가");
+        assert_eq!(kept_for(&mut rig).unwrap(), "가");
+        // 잠깐 끊겼다 다시 이어져도 대화가 사라지지 않는다
+        rig.phone.left("가");
+        assert_eq!(kept_for(&mut rig).unwrap(), "가");
+        rig.phone.connected("가");
+        assert_eq!(kept_for(&mut rig).unwrap(), "가");
+        rig.phone.connected("나");
+        assert_eq!(kept_for(&mut rig), None, "셋이면 남기지 않는다");
+        rig.phone.left("나");
+        assert_eq!(
+            kept_for(&mut rig),
+            None,
+            "다시 둘이 돼도 셋이 쓰던 채팅에서 이어 간다"
+        );
+        rig.phone.ended();
+        rig.phone.started("다음".into());
+        rig.phone.connected("가");
+        assert_eq!(kept_for(&mut rig).unwrap(), "가", "다음 통화는 새로 정한다");
+        rig.phone.ended();
+        assert_eq!(kept_for(&mut rig), None);
+    });
+}
+
+#[test]
+fn the_chat_is_not_kept_when_it_could_not_arrive() {
+    on_ui(|| {
+        let change = |f: fn(&mut LobbyState)| {
+            let mut rig = phone();
+            f(rig.phone.state.as_mut().unwrap());
+            rig.phone.started("방".into());
+            rig.phone.connected("가");
+            kept_for(&mut rig)
+        };
+        assert_eq!(change(|_| ()).unwrap(), "가");
+        assert_eq!(change(|s| s.friends[0].chat = false), None, "옛 앱");
+        assert_eq!(change(|s| s.friends[0].online = false), None);
+        assert_eq!(change(|s| s.connected = false), None, "서버가 꺼짐");
+        assert_eq!(change(|s| s.friends.clear()), None, "소개받은 사람");
+
+        // 상대가 통화 채팅으로 말하면 거기서 이어 간다
+        let mut rig = phone();
+        rig.phone.started("방".into());
+        rig.phone.connected("가");
+        rig.phone.chat_in_call();
+        assert_eq!(kept_for(&mut rig), None);
+        rig.phone.connected("가");
+        assert_eq!(kept_for(&mut rig), None);
     });
 }
 
@@ -1371,4 +1443,41 @@ fn share_numbers_on_screen_are_only_size_and_fps() {
             assert!(!text.contains(detail), "{text}");
         }
     }
+}
+
+#[test]
+fn what_two_people_say_in_a_call_stays_in_their_talk() {
+    on_ui(|| {
+        let rig = Rig::new();
+        let mut friend = rig.talking("둘");
+        rig.wait("대화가 채팅 자리에 뜸", |w| {
+            w.get_talking() == "나래"
+        });
+        assert!(rig.w.get_chat_open());
+        assert!(crate::testing::shows(
+            &rig.w,
+            "대화는 이 컴퓨터에만 저장돼요."
+        ));
+        assert!(
+            crate::testing::find_all(&rig.w, "통화 채팅으로 돌아가기").is_empty(),
+            "이 대화가 곧 통화 채팅이다"
+        );
+        // 상대가 통화 채팅으로 말하면 통화 채팅으로 바뀐다. 상대 쪽 채팅이 열리기 전에 쓴 말은 가지 않는다.
+        friend.wait("상대도 채팅할 수 있음", |ev| {
+            matches!(ev, CallEvent::ChatReady { .. })
+        });
+        friend.handle.send_text("셋째가 왔어").unwrap();
+        rig.wait("통화 채팅", |w| {
+            w.get_talking() == "" && w.get_chat().row_count() == 1
+        });
+        rig.send(UiCommand::SendChat("그래".into()));
+        friend.wait(
+            "답",
+            |ev| matches!(ev, CallEvent::Chat { text, .. } if text == "그래"),
+        );
+        rig.send(UiCommand::HangUp);
+        rig.idle();
+        assert_eq!(rig.w.get_talking(), "");
+        rig.quit();
+    });
 }
