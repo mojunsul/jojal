@@ -1,0 +1,154 @@
+// 공유 소리 크기: 친구 화면과 함께 오는 소리를 나만 크게 또는 작게 듣는다 (이슈 #209).
+
+import { Theme } from "theme.slint";
+import { FocusRing, IconBtn } from "widgets.slint";
+import { Float } from "full.slint";
+
+component VolumeSlider inherits Rectangle {
+    in property <int> value;
+    out property <bool> pressed: area.pressed;
+    // 끌기 시작하거나 한 칸 바꾸기 바로 전
+    callback grabbed();
+    callback picked(int);
+    private property <length> knob: 14px;
+    private property <length> way: root.width - root.knob;
+    // 키보드로 옮겨 왔을 때만 테두리를 두른다.
+    private property <bool> by-keyboard;
+
+    public function step(by: int) {
+        root.grabbed();
+        root.picked(root.value + by);
+    }
+    function follow(x: length) {
+        let to = round((x - root.knob / 2) / root.way * 200);
+        root.picked(abs(to - 100) <= 4 ? 100 : to);
+    }
+
+    height: 28px;
+    accessible-role: slider;
+    accessible-label: "공유 소리 크기";
+    accessible-value: root.value;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 200;
+    accessible-value-step: 5;
+    accessible-action-set-value(v) => {
+        if v.is-float() {
+            root.grabbed();
+            root.picked(v.to-float());
+        }
+    }
+    accessible-action-increment => { root.step(5); }
+    accessible-action-decrement => { root.step(-5); }
+    forward-focus: keys;
+
+    line := Rectangle {
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.field-line;
+        Rectangle {
+            x: 0px;
+            width: handle.x + root.knob / 2;
+            border-radius: 2px;
+            background: root.value == 0 ? transparent : Theme.ink;
+        }
+    }
+    // 보낸 그대로인 자리
+    Rectangle {
+        y: root.height / 2 + 6px;
+        width: 1px;
+        height: 4px;
+        background: Theme.sub;
+    }
+    handle := Rectangle {
+        x: root.way * root.value / 200;
+        width: root.knob;
+        height: root.knob;
+        border-radius: root.knob / 2;
+        background: root.value == 0 ? Theme.sub : Theme.ink;
+    }
+    if root.by-keyboard && keys.has-focus: FocusRing { }
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-gained(why) => { root.by-keyboard = why == FocusReason.tab-navigation; }
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow || e.text == Key.DownArrow {
+                root.step(-5);
+            } else if e.text == Key.RightArrow || e.text == Key.UpArrow {
+                root.step(5);
+            } else if e.text == Key.Home {
+                root.step(-200);
+            } else if e.text == Key.End {
+                root.step(200);
+            } else {
+                return reject;
+            }
+            accept
+        }
+        area := TouchArea {
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                    root.grabbed();
+                    root.follow(self.mouse-x);
+                }
+            }
+            moved => { root.follow(self.mouse-x); }
+        }
+    }
+}
+
+export component VolumePanel inherits Float {
+    in property <int> value;
+    // 마우스가 여기 있거나 막대를 끄는 중인지
+    out property <bool> busy: hover.has-hover || slider.pressed;
+    callback picked(int);
+    // 껐다가 돌아올 크기
+    in-out property <int> kept;
+    // 굴린 만큼. 마우스 휠 한 칸이 60이고 터치패드는 조금씩 온다.
+    private property <length> rolled;
+
+    width: 232px;
+    height: 44px;
+    forward-focus: slider;
+    hover := TouchArea {
+        scroll-event(e) => {
+            root.rolled += e.delta-y;
+            let steps = root.rolled >= 0px ? floor(root.rolled / 60px) : ceil(root.rolled / 60px);
+            if steps != 0 {
+                root.rolled -= steps * 60px;
+                slider.step(steps * 5);
+            }
+            accept
+        }
+        HorizontalLayout {
+            padding: 8px;
+            padding-right: 14px;
+            spacing: 10px;
+            IconBtn {
+                icon: root.value == 0 ? @image-url("icons/sound-off.svg") : @image-url("icons/sound.svg");
+                label: root.value == 0 ? "공유 소리 켜기" : "공유 소리 끄기";
+                clicked => {
+                    if root.value == 0 {
+                        root.picked(root.kept);
+                    } else {
+                        root.kept = root.value;
+                        root.picked(0);
+                    }
+                }
+            }
+            slider := VolumeSlider {
+                value: root.value;
+                horizontal-stretch: 1;
+                grabbed => { if root.value > 0 { root.kept = root.value; } }
+                picked(v) => { root.picked(v); }
+            }
+            Text {
+                width: 36px;
+                text: root.value + "%";
+                color: Theme.ink;
+                font-size: Theme.button;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
