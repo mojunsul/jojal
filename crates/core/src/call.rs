@@ -2331,7 +2331,7 @@ impl Engine {
             return;
         };
         // 이어진 사람의 공유는 내가 직접 안다. 친구가 멈춘 것을 아직 모르고 알려 줬을 수 있다.
-        let known = self.sessions.get(&winner).is_some_and(|s| s.connected);
+        let known = winner == self.me || self.sessions.get(&winner).is_some_and(|s| s.connected);
         if !known && self.turn.loses_to(since, winner) {
             self.give_way(winner);
         }

@@ -203,7 +203,9 @@ async fn a_viewer_tells_the_later_sharer_about_the_first() {
     s.hear(a, began(100)).await;
     s.hear(b, began(200)).await;
     assert_eq!(s.control(), [(b, busy(&a, 100))]);
+    // 여전히 공유한다고 하면 모르는 것이니 다시 알린다
     s.hear(b, began(200)).await;
+    assert_eq!(s.control(), [(b, busy(&a, 100))]);
     s.hear(b, control_share(false)).await;
     // 옛 앱은 알아듣지 못하니 알리지 않는다
     s.hear(b, control_share(true)).await;
