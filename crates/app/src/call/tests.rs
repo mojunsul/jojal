@@ -1319,6 +1319,8 @@ fn share_numbers_on_screen_are_only_size_and_fps() {
             hardware: true,
             limited_by: "대역폭".into(),
             codec: "video/H264".into(),
+            encode_ms: Some(5.0),
+            qp: Some(30.0),
         }),
         available_outgoing_bps: Some(4e6),
         rtt_ms: Some(20.0),

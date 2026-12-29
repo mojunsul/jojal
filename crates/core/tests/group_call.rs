@@ -327,6 +327,70 @@ async fn four_friends_form_a_full_mesh() {
     }
 }
 
+/// 보는 사람이 줄어 보내는 코덱이 바뀌어도(H.264 → VP9) 남은 사람은 화면을 이어서 받는다 (#199).
+///
+/// CI의 Windows, Linux 러너는 CPU 스레드가 4개라 두 명이 볼 때는 H.264, 한 명이 볼 때는 VP9다.
+#[cfg(not(target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_picture_goes_on_when_the_codec_changes() {
+    let threads = std::thread::available_parallelism().unwrap().get();
+    let mut m = group("codec-room", 3, |_, _| true).await;
+    for member in m.iter_mut() {
+        member.wait_connected(2, 40).await;
+        while member.video.len() < 2 {
+            member
+                .wait("영상 자리", 10, |e| {
+                    matches!(e, CallEvent::RemoteVideo { .. })
+                })
+                .await;
+        }
+    }
+    m[0].handle
+        .start_share(CaptureConfig {
+            target: CaptureTarget::TestPattern {
+                width: 640,
+                height: 360,
+            },
+            fps: 15,
+            max_size: (1920, 1080),
+            include_cursor: false,
+            audio: false,
+        })
+        .unwrap();
+    for viewers in [2, 1] {
+        if viewers == 1 {
+            m.pop().unwrap().handle.hang_up().await;
+            m[0].wait("다 나감", 10, |e| {
+                matches!(e, CallEvent::PeerLeft { .. })
+            })
+            .await;
+        }
+        // 1초마다 다시 정하므로 조금 기다린 뒤 3초 동안 받은 장을 센다
+        let video = m[1].video.get_mut("가").unwrap();
+        let start = tokio::time::Instant::now();
+        let mut got = 0;
+        while start.elapsed() < Duration::from_secs(6) {
+            if let Ok(Some(_)) = timeout(Duration::from_secs(1), video.next_frame()).await {
+                got += usize::from(start.elapsed() > Duration::from_secs(3));
+            }
+        }
+        let stats = m[0].handle.stats().await.unwrap();
+        let send = stats.iter().find(|p| p.name == "나").unwrap();
+        let codec = send.stats.video_send.as_ref().unwrap().codec.clone();
+        println!("보는 사람 {viewers}명: {codec}, 3초 동안 {got}장");
+        assert!(got >= 5, "보는 사람 {viewers}명, {codec}: {got}장");
+        let expected = if threads >= viewers * 3 {
+            "VP9"
+        } else {
+            "H264"
+        };
+        assert!(codec.contains(expected), "{codec}, 스레드 {threads}개");
+    }
+    for member in m {
+        member.handle.hang_up().await;
+    }
+}
+
 /// 친구가 아닌 사람끼리는 연결하지 않는다 (가-나, 가-다는 친구, 나-다는 서로 모름).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_friends_connect_in_a_group() {

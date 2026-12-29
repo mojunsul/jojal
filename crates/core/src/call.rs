@@ -42,7 +42,7 @@ use libwebrtc::peer_connection_factory::native::PeerConnectionFactoryExt;
 use libwebrtc::peer_connection_factory::{
     IceServer, IceTransportsType, PeerConnectionFactory, RtcConfiguration,
 };
-use libwebrtc::rtp_parameters::DegradationPreference;
+use libwebrtc::rtp_parameters::{DegradationPreference, RtpParameters};
 use libwebrtc::rtp_sender::RtpSender;
 use libwebrtc::session_description::{SdpType, SessionDescription};
 use tokio::sync::{mpsc, oneshot};
@@ -732,6 +732,11 @@ struct Session {
     tap: Option<libwebrtc::native::encoded_tap::EncodedTap>,
     /// 포워딩(공유하는 사람 쪽): 이 시청자에게는 포워더가 대신 보내서 직접 보내기를 멈춤
     direct_paused: bool,
+    /// 협상한 첫 코덱의 페이로드 번호. 한 번 다른 코덱으로 보내면 libwebrtc가 그 코덱을 목록 맨 앞에
+    /// 두고 "정하지 않음"으로는 돌아가지 않아서, 되돌릴 코덱을 기억해 둔다.
+    first_codec: Option<u8>,
+    /// 상대가 화면 공유 코덱을 직접 골랐는지 (그러면 나도 그 코덱으로 보낸다)
+    codec_by_hand: bool,
     /// 포워딩(포워더 쪽): 이 시청자에게 받은 화면을 넘기는 중
     forwarding_to: bool,
     /// 포워딩(시청자 쪽): 이 친구(포워더)를 거쳐 받는 화면의 주인
@@ -793,6 +798,8 @@ struct Engine {
     share_fps: u32,
     share_settings: ShareSettings,
     encoders: EncoderInfo,
+    /// 이 컴퓨터의 CPU 스레드 수 (보는 사람 수에 맞춰 보낼 코덱을 고를 때 쓴다)
+    threads: usize,
     /// 내 업로드 재기
     uplink: UplinkMeter,
     /// 마지막으로 알린 내 업로드와 시각
@@ -913,6 +920,7 @@ impl Engine {
             share_fps: crate::capture::DEFAULT_FPS,
             share_settings: config.share.clone(),
             encoders: parts.encoders,
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get()),
             uplink: UplinkMeter::new(config.share.upload_bps),
             announced_uplink: None,
             peer_uplinks: HashMap::new(),
@@ -1587,6 +1595,7 @@ impl Engine {
                 pc.set_local_description(answer.clone())
                     .await
                     .map_err(|e| anyhow!("내 SDP 설정 실패: {e:?}"))?;
+                self.remember_codec(&from, prefer.is_some());
                 self.apply_video_params(&from);
                 self.apply_share_audio_params(&from);
                 self.attach_cryptors(&from);
@@ -1612,6 +1621,7 @@ impl Engine {
                     .await
                     .map_err(|e| anyhow!("원격 SDP 설정 실패: {e:?}"))?;
                 self.set_remote_session(&from, &session);
+                self.remember_codec(&from, false);
                 self.apply_video_params(&from);
                 self.apply_share_audio_params(&from);
                 self.flush_pending(&from).await;
@@ -1820,7 +1830,9 @@ impl Engine {
             Some(h) if h > 0 => (height / h as f64).max(1.0),
             _ => 1.0,
         };
+        let codec = session.and_then(|s| self.wanted_codec(s, &params));
         for enc in &mut params.encodings {
+            enc.codec_payload_type = codec;
             enc.max_bitrate = Some(max_bitrate);
             enc.max_framerate = Some(self.share_fps as f64);
             enc.scale_resolution_down_by = Some(scale);
@@ -1887,6 +1899,7 @@ impl Engine {
 
     /// 공유 중 1초마다: 친구 연결마다 숫자를 읽어 해상도 단계를 맞춘다.
     async fn check_share_links(&mut self) {
+        self.refresh_share_codec();
         // 화면에서 새로 찍힌 장 수 (화면이 거의 안 바뀌면 적다)
         let now = Instant::now();
         let captured_fps = self.share.counters().and_then(|c| {
@@ -2058,6 +2071,69 @@ impl Engine {
         } else {
             height
         })
+    }
+
+    /// 협상이 끝나면 부른다: 협상한 첫 코덱과, 상대가 코덱을 직접 골랐는지 기억한다.
+    fn remember_codec(&mut self, peer: &PublicKey, by_hand: bool) {
+        if let Some(s) = self.sessions.get_mut(peer) {
+            s.first_codec = s
+                .video_sender
+                .as_ref()
+                .and_then(|v| v.parameters().codecs.first().map(|c| c.payload_type));
+            s.codec_by_hand = by_hand;
+        }
+    }
+
+    /// 이 연결로 내 화면을 보낼 코덱의 페이로드 번호 (`None`이면 협상한 첫 코덱).
+    ///
+    /// 누가 내 화면을 대신 넘기는 동안에는 지금 코덱을 지킨다. 포워더는 첫 키프레임의 코덱으로
+    /// 시청자 자리를 끼우므로 도중에 바뀌면 넘기지 못한다.
+    fn wanted_codec(&self, s: &Session, params: &RtpParameters) -> Option<u8> {
+        let now = params.encodings.first()?.codec_payload_type;
+        let forwarded = self
+            .planner
+            .current()
+            .is_some_and(|(_, plan)| plan.forwarder().is_some());
+        if forwarded {
+            return now;
+        }
+        // 한 번 바꾼 뒤에는 첫 코덱도 번호로 정해야 돌아간다.
+        let back = now.and(s.first_codec);
+        if s.codec_by_hand {
+            return back;
+        }
+        let viewers = self.sessions.values().filter(|s| s.connected).count();
+        crate::quality::sending_codec(
+            self.share_settings.codec,
+            &self.encoders,
+            &params.codecs,
+            viewers,
+            self.threads,
+        )
+        .or(back)
+    }
+
+    /// 보는 사람 수가 바뀌어 보낼 코덱이 달라졌으면 다시 정한다.
+    fn refresh_share_codec(&self) {
+        for (peer, s) in &self.sessions {
+            let Some(sender) = s.video_sender.as_ref().filter(|_| !s.forwarding_to) else {
+                continue;
+            };
+            let params = sender.parameters();
+            let Some(now) = params.encodings.first().map(|e| e.codec_payload_type) else {
+                continue;
+            };
+            let wanted = self.wanted_codec(s, &params);
+            if now != wanted {
+                let codec = params
+                    .codecs
+                    .iter()
+                    .find(|c| wanted.is_none_or(|pt| pt == c.payload_type))
+                    .map_or("?", |c| c.mime_type.as_str());
+                log::info!("{}에게 화면을 보내는 코덱을 바꿈: {codec}", self.name(peer));
+                self.apply_video_params(peer);
+            }
+        }
     }
 
     fn apply_video_params_all(&self) {
@@ -2266,6 +2342,8 @@ impl Engine {
                 screen_track: None,
                 tap: None,
                 direct_paused: false,
+                first_codec: None,
+                codec_by_hand: false,
                 forwarding_to: false,
                 receiving_via: None,
                 retired_cryptors: Vec::new(),

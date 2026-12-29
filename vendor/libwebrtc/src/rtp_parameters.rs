@@ -164,7 +164,8 @@ pub struct RtpCodecParameters {
     pub(crate) has_ptime: bool,
     pub(crate) ptime: i32,
     pub(crate) rtcp_feedback: Vec<CodecFeedback>,
-    pub(crate) parameters: Vec<(String, String)>,
+    /// Format parameters (`a=fmtp`), e.g. `("profile-id", "0")`.
+    pub parameters: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -187,6 +188,10 @@ pub struct RtpEncodingParameters {
     /// RTP scalability mode (e.g. "L3T3_KEY"). Required to enable true
     /// SVC for codecs that support it (VP9, AV1).
     pub scalability_mode: Option<String>,
+    /// Payload type of the negotiated codec to send with, taken from
+    /// [`RtpParameters::codecs`]. `None` sends with the first negotiated codec.
+    /// Changing it takes effect without renegotiation.
+    pub codec_payload_type: Option<u8>,
     /// Preserved for round-trip fidelity with WebRTC's getParameters/setParameters.
     pub has_ssrc: bool,
     pub ssrc: u32,
@@ -222,6 +227,7 @@ impl Default for RtpEncodingParameters {
             rid: String::default(),
             scale_resolution_down_by: None,
             scalability_mode: None,
+            codec_payload_type: None,
             has_ssrc: false,
             ssrc: 0,
         }
