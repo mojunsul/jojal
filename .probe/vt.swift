@@ -24,6 +24,8 @@ var bad: [String] = []
 func set(_ k: CFString, _ v: Any) { let r = VTSessionSetProperty(ses, key: k, value: v as CFTypeRef); if r != 0 { bad.append("\(k)=\(r)") } }
 set(kVTCompressionPropertyKey_RealTime, true)
 if on("hevc") { set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel) }
+else if on("h52") { set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_5_2) }
+else if on("b31") { set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_3_1) }
 else if on("high") { set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedHigh_AutoLevel) }
 else { set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel) }
 set(kVTCompressionPropertyKey_AllowFrameReordering, false)
@@ -31,6 +33,7 @@ if on("cbr") { set(kVTCompressionPropertyKey_ConstantBitRate, bps) }
 else if on("vbr") { set(kVTCompressionPropertyKey_VariableBitRate, bps) }
 else { set(kVTCompressionPropertyKey_AverageBitRate, bps)
   if !on("nolimit") { let f = on("lim3") ? 3.0 : 1.5; set(kVTCompressionPropertyKey_DataRateLimits, [Int64(bps * f / 8), 1] as CFArray) } }
+if on("e15") { set(kVTCompressionPropertyKey_ExpectedFrameRate, 15) }
 if on("fps") { set(kVTCompressionPropertyKey_ExpectedFrameRate, 60) }
 if let r = mode.range(of: "maxqp") { set(kVTCompressionPropertyKey_MaxAllowedFrameQP, Int(mode[r.upperBound...].prefix(2))!) }
 if on("noaq") { set(kVTCompressionPropertyKey_SpatialAdaptiveQPLevel, kVTQPModulationLevel_Disable) }

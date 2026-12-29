@@ -2,18 +2,31 @@ name: probe-quality
 on: { push: { branches: ["probe/share-quality*"] } }
 permissions: { contents: read }
 jobs:
-  vt:
+  path:
     runs-on: macos-latest
-    timeout-minutes: 25
-    strategy: { fail-fast: false, matrix: { scene: [code, web, video] } }
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - run: |
-          sysctl -n machdep.cpu.brand_string; sw_vers
+          (cargo build --release -p jojal-cli > build.log 2>&1 || { grep -A15 "error" build.log | tail -80; exit 1; }) &
+          B=$!
           python3 -m venv v; . v/bin/activate; pip -q install numpy pillow scikit-image sk-video
           which ffmpeg || brew install -q ffmpeg >/dev/null 2>&1 || true
-          export CODE=$PWD/crates/core/src/capture.rs ONLY=${{ matrix.scene }}
-          python .probe/scenes.py s mac && python .probe/toyuv.py s/mac-${{ matrix.scene }} f.nv12 && rm -rf s
+          export CODE=$PWD/crates/core/src/capture.rs
+          sed -i '' 's/range(n)/range(0,n)/' .probe/scenes.py
+          python .probe/scenes.py s mac
+          for k in code web video; do python .probe/toyuv.py s/mac-$k $k.nv12; done
           swiftc -O .probe/vt.swift -o vt
-          for m in base high base-nolimit base-lim3 base-maxqp30 high-maxqp28 low low-high low-high-maxqp30 base-cbr base-noaq high-quality hevc hevc-low; do ./vt f.nv12 $m 6 still:3,move:4,still:3; done
-          for m in base high low-high high-maxqp28 hevc; do ./vt f.nv12 $m 3 still:3,move:4,still:3; done
+          wait $B
+          for k in web code video; do
+            for m in b31e15 lowh52fps; do ./vt $k.nv12 $m 6 still:3,move:4,still:3 2>/dev/null; done
+            ./vt $k.nv12 lowh52fps 10 still:3,move:4 2>/dev/null; ./vt $k.nv12 lowh52fps 15 still:3,move:4 2>/dev/null
+          done
+          for k in web code video; do for old in "" 1; do
+            echo "#### 전체 길 $k ${old:+예전}"
+            [ -n "$old" ] && export JOJAL_OLD_VT=1 || unset JOJAL_OLD_VT
+            JOJAL_LAB=$PWD/s/mac-$k JOJAL_LAB_OUT=$PWD/r JOJAL_LAB_PLAN=still:8,move:6,still:6 ./target/release/jojal share-bench --share-source test --seconds 20 > r.log 2>&1 || tail -5 r.log
+            grep -E "LOWLAT|보내기|^CPU|^코덱" r.log | cut -c1-200
+            awk -F, 'NF>3{t=int($1); n[t]++; s[t]+=$5; if(!(t in m)||$5<m[t])m[t]=$5} END{for(t=0;t<60;t++) if(n[t]) printf "%ds:%d %.1f/%.1f  ",t,n[t],s[t]/n[t],m[t]; print ""}' r.csv
+          done; done
