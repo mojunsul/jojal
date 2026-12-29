@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# CI: 받은 사람처럼 Jojal-mac.zip을 풀어, 터미널이 아니라 앱으로 열리는지 본다.
-#   packaging/mac/test-app.sh <Jojal-mac.zip>
+# CI: 받은 사람처럼 Jojal-mac.zip을 풀거나 이미 설치한 Jojal.app으로, 터미널이 아니라 앱으로 열리는지 본다.
+#   packaging/mac/test-app.sh <Jojal-mac.zip 또는 Jojal.app>
 set -euo pipefail
 work=$(mktemp -d)
-ditto -x -k "$1" "$work"
-app=$work/Jojal.app
+case "$1" in
+  *.app) app=$1 ;;
+  *) ditto -x -k "$1" "$work"; app=$work/Jojal.app ;;
+esac
 home=$work/home
 
 codesign --verify --strict --verbose=2 "$app"
