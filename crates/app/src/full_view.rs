@@ -12,11 +12,20 @@ use slint::ComponentHandle;
 
 use crate::{notify, toast, AppWindow};
 
+#[cfg(target_os = "macos")]
+mod mac;
+
 /// 창을 만들면 바로 부른다.
 pub fn wire(window: &AppWindow) {
+    #[cfg(target_os = "macos")]
+    mac::wire(window);
     let weak = window.as_weak();
     window.on_full_view_changed(move || {
         if let Some(w) = weak.upgrade() {
+            #[cfg(target_os = "macos")]
+            if w.get_full_view() {
+                mac::remember(&w);
+            }
             toast::sync(&w);
             watch_the_window(&w);
         }
@@ -112,7 +121,7 @@ fn frame(w: &AppWindow) -> Option<Frame> {
         .map(|at| (at.x, at.y, size.width, size.height))
 }
 
-/// 화면보다 큰 창은 운영체제가 줄여 두었다가 되돌리므로, 먼저 화면 안에 넉넉히 들어오게 한다.
+/// 화면보다 큰 창은 운영체제가 줄여 두므로, 먼저 화면 안에 넉넉히 들어오게 한다.
 fn fit_the_monitor(w: &AppWindow) {
     let Some(Some(monitor)) = w.window().with_winit_window(|win| win.current_monitor()) else {
         return;
@@ -147,19 +156,19 @@ impl Visit {
         w.set_remote_sharing(true);
         let before = Rc::new(Cell::new(None));
         let (weak, seen) = (w.as_weak(), before.clone());
-        let first = w.as_weak();
         slint::Timer::single_shot(SETTLE, move || {
-            if let Some(w) = first.upgrade() {
+            if let Some(w) = weak.upgrade() {
                 fit_the_monitor(&w);
             }
-        });
-        slint::Timer::single_shot(SETTLE * 2, move || {
-            if let Some(w) = weak.upgrade() {
-                seen.set(frame(&w));
-                if full {
-                    w.invoke_open_full();
+            // 창이 늦게 떠도 크기를 바꾼 다음에 들어가도록 이어서 센다.
+            slint::Timer::single_shot(SETTLE, move || {
+                if let Some(w) = weak.upgrade() {
+                    seen.set(frame(&w));
+                    if full {
+                        w.invoke_open_full();
+                    }
                 }
-            }
+            });
         });
         Self { full, before }
     }
@@ -176,7 +185,13 @@ impl Visit {
         w.invoke_close_full();
         settle()?;
         let (after, left) = (frame(w), is_out(w));
-        w.window().set_maximized(true);
+        // 화면이 도는 중에 바꿔야 새 크기를 듣는다.
+        let weak = w.as_weak();
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let Some(w) = weak.upgrade() {
+                w.window().set_maximized(true);
+            }
+        });
         settle()?;
         let largest = frame(w);
         w.invoke_open_full();
