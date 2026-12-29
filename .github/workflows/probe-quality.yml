@@ -16,12 +16,10 @@ jobs:
           export CODE=$PWD/crates/core/src/capture.rs
           python .probe/scenes.py s mac
           wait $B
-          for k in code web video; do for old in 1 ""; do
-            echo "#### 전체 길 $k ${old:+예전}"
-            [ -n "$old" ] && export JOJAL_OLD_VT=1 || unset JOJAL_OLD_VT
-            rm -f r-*.yuv; JOJAL_LAB=$PWD/s/mac-$k JOJAL_LAB_OUT=$PWD/r JOJAL_LAB_PLAN=still:3,move:7,still:4 ./target/release/jojal share-bench --share-source test --share-fps 30 --share-max-kbps 3000 --seconds 30 > r.log 2>&1 || tail -5 r.log
+          for k in web code; do for old in none nolow noprofile; do
+            echo "#### 전체 길 $k $old"
+            export JOJAL_BREAK=$old
+            rm -f r-*.yuv; JOJAL_LAB=$PWD/s/mac-$k JOJAL_LAB_OUT=$PWD/r JOJAL_LAB_PLAN=still:2,move:10,still:2 ./target/release/jojal share-bench --share-source test --share-fps 30 --share-max-kbps 3000 --seconds 30 > r.log 2>&1 || tail -5 r.log
             grep -E "보내기|^CPU" r.log | cut -c1-160
             awk -F, 'NF>3{t=int($1); n[t]++; s[t]+=$5; c[t]=$4; if(!(t in m)||$5<m[t])m[t]=$5} END{for(t=0;t<60;t++) if(n[t]) printf "%ds:%d #%d %.1f/%.1f  ",t,n[t],c[t],s[t]/n[t],m[t]; print ""}' r.csv
-            case $k in code) c=230,60,420,150;; web) c=180,40,420,150;; video) c=200,120,420,150;; esac
-            python .probe/crop.py $k-${old:-0} 5,12,14,16,29 $c
           done; done

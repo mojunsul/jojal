@@ -31,6 +31,7 @@
 #include <dlfcn.h>
 
 namespace {
+bool Broken(const char* how) { const char* b = getenv("JOJAL_BREAK"); return b && strstr(b, how); }
 
 // Smaller sessions keep the default rate control; libwebrtc itself only counts
 // on hardware encoding above 360p.
@@ -69,7 +70,7 @@ extern "C" OSStatus VTCompressionSessionCreate(
   if (!create) {
     return kVTCouldNotFindVideoEncoderErr;
   }
-  if (!getenv("JOJAL_OLD_VT") && codec == kCMVideoCodecType_H264 &&
+  if (!Broken("nolow") && codec == kCMVideoCodecType_H264 &&
       width * height >= kLowLatencyMinPixels) {
     NSMutableDictionary* low_latency = [NSMutableDictionary
         dictionaryWithDictionary:(__bridge NSDictionary*)specification];
@@ -102,7 +103,7 @@ extern "C" OSStatus VTCompressionSessionCreate(
 
 - (id<RTC_OBJC_TYPE(RTCVideoEncoder)>)createEncoder:
     (RTC_OBJC_TYPE(RTCVideoCodecInfo) *)info {
-  if (!getenv("JOJAL_OLD_VT") && [info.name isEqualToString:@"H264"]) {
+  if (!Broken("noprofile") && [info.name isEqualToString:@"H264"]) {
     NSMutableDictionary* parameters =
         [NSMutableDictionary dictionaryWithDictionary:info.parameters];
     parameters[@"profile-level-id"] = @"640c34";
