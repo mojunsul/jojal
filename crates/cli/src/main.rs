@@ -560,6 +560,7 @@ fn print_event(ev: CallEvent) -> Option<Result<()>> {
         CallEvent::Chat { name, text } => println!("[{name}] {text}"),
         CallEvent::RemoteAudio { .. }
         | CallEvent::RemoteShareAudio { .. }
+        | CallEvent::RemoteShareSound { .. }
         | CallEvent::RemoteVideo { .. } => {}
         CallEvent::RemoteShare { name, sharing } => {
             if sharing {
