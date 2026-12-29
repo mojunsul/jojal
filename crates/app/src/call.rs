@@ -16,6 +16,7 @@ use jojal_core::media_key::MediaEncryption;
 use jojal_core::profile::Profile;
 use jojal_core::quality::CallStats;
 use jojal_core::Identity;
+use jojal_core::PublicKey;
 use slint::{Model, VecModel, Weak};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -23,6 +24,7 @@ use tokio::task::JoinHandle;
 use crate::friends::{self, CallView};
 use crate::notify;
 use crate::share::{show_remote, RemoteSlot};
+use crate::talk;
 use crate::toast;
 use crate::{AppWindow, ChatLine, PeerItem};
 
@@ -105,6 +107,10 @@ struct Phone {
     view: CallView,
     /// 전화를 받아(또는 상대가 받아) 연결을 기다리는 친구와 그만 기다릴 시각
     joining: Vec<(String, Instant)>,
+    /// 이 통화에서 통화 채팅을 썼거나 셋 이상이 모인 적이 있는지. 한 통화의 채팅은 한곳에서 이어 간다.
+    group_chat: bool,
+    /// 이 통화의 채팅을 남길 대화 (둘이 하는 통화일 때)
+    talk: Option<PublicKey>,
 }
 
 impl Phone {
@@ -137,13 +143,39 @@ impl Phone {
         true
     }
 
-    fn render(&self) {
+    /// 통화 채팅으로 말이 오갔다. 이제부터 이 통화의 채팅은 남기지 않는다.
+    fn chat_in_call(&mut self) {
+        self.group_chat = true;
+        self.render();
+    }
+
+    /// 둘이 하는 통화면 채팅을 그 친구와의 대화에 남긴다.
+    ///
+    /// 친구의 앱이 대화를 모르거나 서버가 꺼져 대화가 못 갈 때는, 늘 가는 통화 채팅을 그대로 쓴다.
+    fn choose_chat(&mut self, state: &LobbyState) {
+        self.group_chat |= self.view.members.len() > 1;
+        let friend = |name: &String| {
+            let found = state.friends.iter().find(|f| f.name == *name)?;
+            (state.connected && found.online && found.chat).then_some(found.key)
+        };
+        self.talk = match self.view.members.as_slice() {
+            _ if self.group_chat => None,
+            // 잠깐 끊긴 동안에도 보던 대화를 둔다.
+            [] => self.talk,
+            [one, ..] => friend(one),
+        };
+    }
+
+    fn render(&mut self) {
         let Some(state) = self.state.clone() else {
             return;
         };
-        let (view, incoming) = (self.view.clone(), self.incoming.clone());
+        self.choose_chat(&state);
+        let (view, incoming, talk) = (self.view.clone(), self.incoming.clone(), self.talk);
         ui(&self.window, move |w| {
             friends::render(w, &state, &view, &incoming);
+            talk::friends_changed(w, &state);
+            talk::in_call_with(w, talk);
             show_ringing(w, &view.ringing);
             toast::sync(w);
         });
@@ -153,6 +185,7 @@ impl Phone {
     fn started(&mut self, room: String) {
         self.room = Some(room);
         self.server_lost = false;
+        (self.group_chat, self.talk) = (false, None);
         self.view = CallView {
             in_call: true,
             ..CallView::default()
@@ -163,12 +196,13 @@ impl Phone {
     fn ended(&mut self) {
         self.room = None;
         self.joining.clear();
+        (self.group_chat, self.talk) = (false, None);
         self.view = CallView::default();
         self.lobby.set_call(None);
         self.render();
     }
 
-    fn tell_lobby(&self) {
+    fn tell_lobby(&mut self) {
         if let Some(room) = &self.room {
             self.lobby.set_call(Some(CallPlace {
                 room: room.clone(),
@@ -247,6 +281,8 @@ async fn run(
         server_lost: false,
         view: CallView::default(),
         joining: vec![],
+        group_chat: false,
+        talk: None,
     };
     // 마지막으로 쓴 소리 설정 (동시에 전화를 걸어 상대 방으로 옮겨 갈 때 다시 쓴다)
     let mut last_audio: Option<(AudioMode, bool)> = None;
@@ -392,6 +428,7 @@ async fn run(
                     UiCommand::SendChat(text) => {
                         if let Some((handle, _)) = &call {
                             if handle.send_text(text.clone()).is_ok() {
+                                phone.chat_in_call();
                                 ui(&window, move |w| push_chat(w, &w.get_my_nickname(), &text, true));
                             }
                         }
@@ -476,6 +513,7 @@ async fn run(
                     LobbyEvent::Introduced(p) => {
                         notify::show(&window, "같은 통화에 있는 사람", format!("{} 님과 친구가 되면 서로 들려요", p.handle));
                     }
+                    LobbyEvent::Chat(ev) => ui(&window, move |w| talk::on_event(w, ev)),
                     LobbyEvent::Notice(text) => say(&window, text),
                 }
             }
@@ -566,6 +604,7 @@ async fn run(
                         }
                         match &ev {
                             CallEvent::Connected { name, .. } => phone.connected(name),
+                            CallEvent::Chat { .. } => phone.chat_in_call(),
                             CallEvent::ServerLost => phone.server_lost(),
                             CallEvent::ConnectionLost { name, .. } => phone.left(name),
                             CallEvent::PeerLeft { name }
@@ -946,7 +985,7 @@ pub fn upsert_peer(w: &AppWindow, name: &str, state: &str, connected: bool) {
 }
 
 /// 친구 목록에 있는 그 친구의 새 번호.
-fn bird_of(w: &AppWindow, name: &str) -> Option<i32> {
+pub fn bird_of(w: &AppWindow, name: &str) -> Option<i32> {
     let friends = w.get_friends();
     let found = friends.iter().find(|f| f.name == name);
     found.map(|f| f.bird)
@@ -1079,6 +1118,7 @@ pub fn push_chat(w: &AppWindow, who: &str, text: &str, mine: bool) {
             text: text.into(),
             mine,
             first: !same,
+            ..ChatLine::default()
         });
         if !w.get_chat_open() && !mine {
             w.set_chat_unread(true);

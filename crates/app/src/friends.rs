@@ -11,6 +11,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::birds;
 use crate::call::UiCommand;
+use crate::talk;
 use crate::{AppWindow, FriendItem, NoticeItem, SentItem};
 
 /// 화면에 보여 줄 통화 상황 (친구 옆 단추를 정할 때 쓴다).
@@ -88,6 +89,7 @@ pub fn render(w: &AppWindow, state: &LobbyState, call: &CallView, incoming: &[In
                 format!("#{}", f.tag).into()
             },
             action: action(f.online, &f.name, call).into(),
+            unread: talk::unread(&f.key),
         })
         .collect();
     friends.sort_by_key(|f| f.action == "offline");
@@ -285,6 +287,7 @@ mod tests {
             key,
             tag: Tag::of(&key),
             online,
+            chat: true,
         }
     }
 

@@ -14,6 +14,13 @@ export struct ChatLine {
     mine: bool,
     // 앞의 말과 다른 사람의 첫 말인지 (이름과 새 그림을 보인다)
     first: bool,
+    // 아래 셋은 통화 밖의 대화에서만 쓴다.
+    // 날이 바뀌었으면 위에 보일 날짜 ("12월 28일 월요일")
+    day: string,
+    // 이름 옆에 보일 시각 ("오후 10:29")
+    time: string,
+    // 아직 못 보낸 말인지
+    waiting: bool,
 }
 
 // 통화 중인 친구 한 명 (그룹 통화 칸)
@@ -37,6 +44,8 @@ export struct FriendItem {
     // 옆에 보일 단추: "call"(통화) "invite"(지금 통화로 초대) "ringing"(전화 거는 중)
     // "in-call"(통화 중) "offline"(앱이 꺼져 있음)
     action: string,
+    // 아직 읽지 않은 말의 수
+    unread: int,
 }
 
 // 보낸 친구 요청

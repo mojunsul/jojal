@@ -85,6 +85,24 @@ export component Btn inherits Rectangle {
     }
 }
 
+// 안 읽은 말의 수
+export component Badge inherits Rectangle {
+    in property <int> count;
+    width: max(18px, number.preferred-width + 10px);
+    height: 18px;
+    border-radius: 9px;
+    background: Theme.stop;
+    accessible-role: text;
+    accessible-label: "안 읽은 말 " + root.count + "개";
+    number := Text {
+        text: root.count > 99 ? "99+" : root.count;
+        color: Theme.on-color;
+        font-size: Theme.small;
+        font-weight: 600;
+        accessible-role: none;
+    }
+}
+
 // 그림만 있는 28px 단추. 화면을 읽어 주는 기능은 label을 읽는다.
 export component IconBtn inherits Rectangle {
     in property <image> icon;
