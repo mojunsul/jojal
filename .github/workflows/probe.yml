@@ -21,4 +21,4 @@ jobs:
       - if: always()
         env:
           JOJAL_WINDOW_TEST: "1"
-        run: cargo test -p jojal-app --test full_view -- --nocapture 2>&1 | grep -E "test |panicked|left:|right:|assert|TRACE"
+        run: for i in 1 2 3 4; do cargo test -p jojal-app --test full_view -- --nocapture 2>&1 | grep -E "test |panicked|left:|right:|assert|TRACE" || true; done

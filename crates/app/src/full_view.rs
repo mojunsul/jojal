@@ -204,19 +204,19 @@ impl Visit {
         w.set_remote_sharing(true);
         let before = Rc::new(Cell::new(None));
         let (weak, seen) = (w.as_weak(), before.clone());
-        let first = w.as_weak();
         slint::Timer::single_shot(SETTLE, move || {
-            if let Some(w) = first.upgrade() {
+            if let Some(w) = weak.upgrade() {
                 fit_the_monitor(&w);
             }
-        });
-        slint::Timer::single_shot(SETTLE * 2, move || {
-            if let Some(w) = weak.upgrade() {
-                seen.set(frame(&w));
-                if full {
-                    w.invoke_open_full();
+            // 창이 늦게 떠도 크기를 바꾼 다음에 들어가도록 이어서 센다.
+            slint::Timer::single_shot(SETTLE, move || {
+                if let Some(w) = weak.upgrade() {
+                    seen.set(frame(&w));
+                    if full {
+                        w.invoke_open_full();
+                    }
                 }
-            }
+            });
         });
         Self { full, before }
     }
