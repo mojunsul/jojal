@@ -235,6 +235,7 @@ fn sharing_my_screen_is_always_said() {
         assert!(shows(&w, "내 화면을 공유하고 있어요") && shows(&w, "다솜 님이 나갔어요"));
         find(&w, "공유 멈추기");
         watch(&w, true);
+        find(&w, "공유 멈추기");
         assert!(shows(&w, "내 화면을 공유하고 있어요"));
     });
 }

@@ -327,6 +327,13 @@ fn the_buttons_are_in_one_row_at_the_bottom() {
         press_button(&w, SHARE);
         press_button(&w, "끊기");
         assert_eq!(*done.borrow(), ["끊기"]);
+        // 키보드로도 막힌 버튼은 건너뛴다.
+        key(&w, Key::Tab);
+        key(&w, " ");
+        assert!(w.get_muted());
+        key(&w, Key::Tab);
+        key(&w, " ");
+        assert_eq!(*done.borrow(), ["끊기", "끊기"]);
         // 가리키면 누가 공유하는지 보이고, 그동안 버튼들이 사라지지 않는다.
         let (x, y) = center(&find(&w, SHARE));
         move_to(&w, x, y);
