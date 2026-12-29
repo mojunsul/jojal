@@ -49,6 +49,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::audio::Beeper;
+use crate::camera::{Camera, CameraProblem};
 use crate::capture::{CaptureConfig, CaptureEvent, CaptureSnapshot, CaptureTarget};
 use crate::media_key::{encode_hex, MediaEncryption, MediaKeys};
 use crate::profile::{Friend, Friends};
@@ -57,8 +58,14 @@ use crate::quality::{
     EncoderInfo, ShareQuality, ShareSettings, StatsHistory,
 };
 use crate::weak_signal::{Ladder, Sample};
+mod camera;
 mod forward;
 mod probe;
+
+pub(crate) use camera::CAMERA_TRACK;
+
+/// 화면 공유 트랙의 이름.
+const SCREEN_TRACK: &str = "jojal-screen";
 
 use crate::relay::{Planner, RelayPlan, Uplink, UplinkMeter, Viewer};
 use crate::share::{ControlMessage, LocalShare, CONTROL_CHANNEL_ID, CONTROL_LABEL};
@@ -168,6 +175,12 @@ pub enum CallEvent {
     /// 친구 화면 공유 영상이 들어올 자리가 생김 (연결마다 한 번).
     /// 친구가 공유를 켜야 프레임이 온다.
     RemoteVideo { name: String, video: RemoteVideo },
+    /// 친구 카메라 영상이 들어올 자리가 생김 (연결마다 한 번). 친구가 카메라를 켜야 프레임이 온다.
+    RemoteCameraVideo { name: String, video: RemoteVideo },
+    /// 친구가 카메라를 켜거나 끔
+    RemoteCamera { name: String, on: bool },
+    /// 내 카메라가 꺼짐. 내가 껐으면 `problem`이 없다.
+    CameraStopped { problem: Option<CameraProblem> },
     /// 친구가 화면 공유를 켜거나 끔. 한 통화에서 한 사람만 공유하므로, 켠 사람은 늘 한 명뿐이다.
     RemoteShare { name: String, sharing: bool },
     /// 친구가 화면과 함께 소리를 보내는지. 공유가 시작될 때는 [`CallEvent::RemoteShare`]보다 먼저 온다.
@@ -263,6 +276,7 @@ pub struct CallHandle {
     commands: mpsc::UnboundedSender<Command>,
     local_audio: Option<LocalAudio>,
     share: Arc<LocalShare>,
+    camera: Arc<camera::LocalCamera>,
     encoders: EncoderInfo,
     task: Option<JoinHandle<()>>,
 }
@@ -284,6 +298,14 @@ enum Command {
         fps: Option<u32>,
         reason: Option<String>,
     },
+    /// 내 카메라를 켬
+    CameraOn,
+    /// 내 카메라를 끔
+    CameraOff,
+    /// 몇 번째로 켠 카메라가 스스로 멈춤 (뽑힘 등)
+    CameraFailed(u64, CameraProblem),
+    /// 이 친구의 카메라를 이 세로 크기로 보고 있음 (0이면 보지 않음)
+    CameraView(PublicKey, u32),
     /// 통계 읽기
     Stats(oneshot::Sender<Vec<PeerStats>>),
     /// 참가자별 업로드 읽기
@@ -417,6 +439,40 @@ impl CallHandle {
         }
     }
 
+    /// 켜 둔 카메라를 통화에 이어 친구들에게 보낸다. 이미 보내던 카메라가 있으면 바꾼다.
+    ///
+    /// 연결 전에 불러도 되고, 연결되면 상대에게 바로 보인다.
+    pub fn start_camera(&self, camera: Camera) -> Result<()> {
+        let tx = self.commands.clone();
+        self.camera.start(camera, move |number, problem| {
+            let _ = tx.send(Command::CameraFailed(number, problem));
+        });
+        self.commands
+            .send(Command::CameraOn)
+            .map_err(|_| anyhow!("통화가 이미 끝남"))
+    }
+
+    /// 카메라를 끈다 (카메라를 놓고, 친구들에게 알린다). 꺼져 있으면 아무 일도 하지 않는다.
+    pub fn stop_camera(&self) {
+        if self.camera.stop() {
+            let _ = self.commands.send(Command::CameraOff);
+        }
+    }
+
+    /// 지금 내 카메라를 보내고 있는지.
+    pub fn is_camera_on(&self) -> bool {
+        self.camera.is_on()
+    }
+
+    /// 이 친구의 카메라를 화면에 몇 픽셀 높이로 그리는지 알려 준다. 친구는 그만큼만 보낸다.
+    /// 0이면 보지 않는 것이라 보내지 않는다. 알려 주지 않으면 360p로 부탁한다.
+    pub fn set_camera_view(&self, friend: PublicKey, pixels: u32) {
+        let _ = self.commands.send(Command::CameraView(
+            friend,
+            crate::camera::plan::view_for(pixels),
+        ));
+    }
+
     /// 친구별 화면 공유 숫자 (해상도, fps, 비트레이트, 인코더, 업로드 여유). 이름 순.
     /// 연결이 없으면 빈 목록. 비트레이트는 지난번에 부른 뒤로의 평균이다.
     pub async fn stats(&self) -> Result<Vec<PeerStats>> {
@@ -460,6 +516,7 @@ impl CallHandle {
     /// 상대에게 종료를 알리고 통화를 끝낸다.
     pub async fn hang_up(mut self) {
         self.share.stop();
+        self.camera.stop();
         let _ = self.commands.send(Command::HangUp);
         if let Some(task) = self.task.take() {
             let _ = task.await;
@@ -469,8 +526,9 @@ impl CallHandle {
 
 impl Drop for CallHandle {
     fn drop(&mut self) {
-        // 손잡이를 버리면 캡처 스레드도 멈춘다.
+        // 손잡이를 버리면 캡처 스레드와 카메라도 멈춘다.
         self.share.stop();
+        self.camera.stop();
     }
 }
 
@@ -649,6 +707,7 @@ pub async fn start_call(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (pc_tx, pc_rx) = mpsc::unbounded_channel();
     let share = LocalShare::new();
+    let camera = camera::LocalCamera::new();
     let encoders = encoder_info_from(&factory);
     log::info!("영상 인코더: {encoders:?}");
     let engine = Engine::new(
@@ -660,6 +719,7 @@ pub async fn start_call(
             audio,
             signaling: joined.client,
             share: share.clone(),
+            camera: camera.clone(),
             encoders: encoders.clone(),
             tone_task,
             pc_tx,
@@ -672,6 +732,7 @@ pub async fn start_call(
             commands: cmd_tx,
             local_audio,
             share,
+            camera,
             encoders,
             task: Some(task),
         },
@@ -715,6 +776,8 @@ enum PcEvent {
         track: MediaStreamTrack,
         /// 화면 공유 소리 트랙인지 ([`SHARE_AUDIO_STREAM`] 스트림에 속함)
         share: bool,
+        /// 카메라 트랙인지 ([`camera::STREAM`] 스트림에 속함)
+        camera: bool,
     },
 }
 
@@ -745,6 +808,20 @@ struct Session {
     local_track: Option<RtcAudioTrack>,
     /// 내 화면 공유 영상을 보내는 곳 (화질 설정에 쓴다)
     video_sender: Option<RtpSender>,
+    /// 내 카메라를 보내는 곳. 상대가 카메라를 모르는 옛 앱이면 없다.
+    camera_sender: Option<RtpSender>,
+    /// 카메라 영상 자리의 이름. 통계에서 화면과 구별하는 데 쓴다.
+    camera_mid: Option<String>,
+    /// 상대가 부탁한 내 카메라의 세로 크기. 부탁받기 전에는 보내지 않는다 (옛 앱은 부탁하지 않는다).
+    camera_want: Option<u32>,
+    /// 내가 이 친구에게 마지막으로 부탁한 카메라 크기
+    camera_asked: Option<u32>,
+    /// 이 연결에 마지막으로 정해 둔 내 카메라의 크기
+    camera_sending: Option<camera::Applied>,
+    /// 화면을 공유하는데 이 연결의 업로드 여유가 적은지
+    camera_tight: bool,
+    /// 상대 카메라 자리를 이미 UI에 넘겼는지
+    remote_camera_sent: bool,
     /// 화면 공유 소리를 보내는 자리 (비트레이트 상한을 정할 때 쓴다)
     share_audio_sender: Option<RtpSender>,
     /// 이 친구가 화면과 함께 보내는 소리 (들려줄 크기를 바꿀 때 쓴다)
@@ -837,6 +914,14 @@ struct Engine {
     muted: bool,
     /// 내 화면 공유 (캡처와 영상 소스)
     share: Arc<LocalShare>,
+    /// 내 카메라
+    camera: Arc<camera::LocalCamera>,
+    /// 상대들에게 알린 내 카메라 상태
+    camera_on: bool,
+    /// 친구 카메라를 내 화면에 그리는 크기 (알려 준 친구만)
+    camera_view: HashMap<PublicKey, u32>,
+    /// 카메라를 켠 친구
+    remote_camera: HashSet<PublicKey>,
     /// 상대들에게 알린 내 공유 상태
     sharing: bool,
     /// 상대들에게 알린, 내 공유가 소리와 함께 가는지 (공유 중이 아니면 `None`)
@@ -911,6 +996,9 @@ struct Engine {
     /// 프레임 제한을 새로 시작하게 한 연결 (시험용)
     #[cfg(test)]
     adaptation_resets: std::sync::Mutex<Vec<PublicKey>>,
+    /// 카메라를 시작하며 정한 비트레이트 (시험용)
+    #[cfg(test)]
+    camera_starts: std::sync::Mutex<Vec<(PublicKey, u64)>>,
 }
 
 /// 엔진이 쓰는 것 중 바깥에서 만들어 넘기는 것.
@@ -919,6 +1007,7 @@ struct EngineParts {
     audio: EngineAudio,
     signaling: SignalingClient,
     share: Arc<LocalShare>,
+    camera: Arc<camera::LocalCamera>,
     encoders: EncoderInfo,
     tone_task: Option<JoinHandle<()>>,
     pc_tx: mpsc::UnboundedSender<(u64, PcEvent)>,
@@ -973,6 +1062,10 @@ impl Engine {
             retry: HashMap::new(),
             muted: false,
             share: parts.share,
+            camera: parts.camera,
+            camera_on: false,
+            camera_view: HashMap::new(),
+            remote_camera: HashSet::new(),
             sharing: false,
             share_fps: crate::capture::DEFAULT_FPS,
             share_settings: config.share.clone(),
@@ -1010,6 +1103,8 @@ impl Engine {
             control_log: Default::default(),
             #[cfg(test)]
             adaptation_resets: Default::default(),
+            #[cfg(test)]
+            camera_starts: Default::default(),
             tone_task: parts.tone_task,
             pc_tx: parts.pc_tx,
             events: parts.events,
@@ -1092,6 +1187,14 @@ impl Engine {
                         }
                         Some(Command::ShareChanged { sharing: false, reason, .. }) => {
                             self.on_share_ended(reason)
+                        }
+                        Some(Command::CameraOn) => self.on_camera_on(),
+                        Some(Command::CameraOff) => self.on_camera_off(None),
+                        Some(Command::CameraFailed(number, problem)) => {
+                            self.on_camera_failed(number, problem)
+                        }
+                        Some(Command::CameraView(peer, height)) => {
+                            self.on_camera_view(peer, height)
                         }
                         Some(Command::Stats(reply)) => {
                             let stats = self.read_stats().await;
@@ -1498,15 +1601,22 @@ impl Engine {
         let mut receivers = Vec::new();
         let mut video_sender = None;
         let mut video_receiver = None;
+        let mut camera_mid = None;
         for t in s.pc.transceivers() {
             if let Some(track) = t.sender().track() {
-                if matches!(track, MediaStreamTrack::Video(_)) {
+                if track.id() == SCREEN_TRACK {
                     video_sender = Some(senders.len());
+                }
+                if track.id() == CAMERA_TRACK {
+                    camera_mid = t.mid();
                 }
                 senders.push(self.keys.sender_cryptor(&self.factory, t.sender()));
             }
             let receiver = t.receiver();
-            if matches!(receiver.track(), Some(MediaStreamTrack::Video(_))) {
+            // 첫 영상 자리가 화면이고, 그다음이 카메라다.
+            if video_receiver.is_none()
+                && matches!(receiver.track(), Some(MediaStreamTrack::Video(_)))
+            {
                 video_receiver = Some((receivers.len(), receiver.clone()));
             }
             receivers.push(
@@ -1519,6 +1629,7 @@ impl Engine {
             s.receiver_cryptors = receivers;
             s.video_sender_cryptor = video_sender;
             s.video_receiver = video_receiver;
+            s.camera_mid = camera_mid;
         }
     }
 
@@ -1638,6 +1749,7 @@ impl Engine {
                 // 응답하는 쪽은 상대 제안에 적힌 순서로 보낸다. 내가 화면 공유 코덱을 직접 골랐으면
                 // 제안에서 그 코덱을 맨 앞으로 옮겨 그 코덱으로 보내게 한다 (내 쪽에서만 바꾸는 사본).
                 let offered = crate::quality::sdp_video_codecs(&sdp);
+                let with_camera = camera::offers_camera(&sdp);
                 let sdp = match self.share_settings.codec.sdp_name() {
                     Some(mine) => crate::quality::move_video_codec_first(&sdp, mine),
                     None => sdp,
@@ -1651,6 +1763,9 @@ impl Engine {
                 self.add_audio_track(&from, &pc)?;
                 self.add_screen_track(&from, &pc, Some((prefer.as_deref(), &offered)))?;
                 self.add_share_audio_track(&from, &pc)?;
+                if with_camera {
+                    self.add_camera_track(&from, &pc)?;
+                }
                 self.open_control_channel(&from, &pc)?;
                 let answer = pc
                     .create_answer(Default::default())
@@ -1662,6 +1777,7 @@ impl Engine {
                 self.remember_codec(&from, prefer.is_some());
                 self.apply_video_params(&from);
                 self.apply_share_audio_params(&from);
+                self.apply_camera_params_all();
                 self.attach_cryptors(&from);
                 self.signaling.send(
                     from,
@@ -1688,6 +1804,7 @@ impl Engine {
                 self.remember_codec(&from, false);
                 self.apply_video_params(&from);
                 self.apply_share_audio_params(&from);
+                self.apply_camera_params_all();
                 self.flush_pending(&from).await;
             }
             SignalBody::Candidate {
@@ -1778,7 +1895,7 @@ impl Engine {
     ) -> Result<()> {
         let track = self
             .factory
-            .create_video_track("jojal-screen", self.share.source.clone());
+            .create_video_track(SCREEN_TRACK, self.share.source.clone());
         let track_for_restore = track.clone();
         let track_id = track.id();
         let sender = pc
@@ -1988,7 +2105,7 @@ impl Engine {
             let Some(s) = self.sessions.get_mut(&peer) else {
                 continue;
             };
-            let stats = summarize(&raw, &mut s.ladder_history);
+            let stats = summarize(&raw, s.camera_mid.as_deref(), &mut s.ladder_history);
             self.on_share_link(peer, &stats, captured_fps, Instant::now());
         }
     }
@@ -2003,7 +2120,13 @@ impl Engine {
         captured_fps: Option<f64>,
         now: Instant,
     ) {
-        if !self.sharing || self.share_settings.quality == ShareQuality::Sharp {
+        if !self.sharing {
+            return;
+        }
+        if let Some(room) = stats.available_outgoing_bps {
+            self.on_camera_room(peer, room);
+        }
+        if self.share_settings.quality == ShareQuality::Sharp {
             return;
         }
         let cap = self.link_cap(&peer) as f64;
@@ -2013,6 +2136,10 @@ impl Engine {
             return;
         };
         sample.captured_fps = captured_fps;
+        if let Some(room) = &mut sample.headroom_bps {
+            // 화면이 쓸 수 있는 것은 카메라 몫을 뺀 나머지다.
+            *room = (*room - self.camera_bps(&peer) as f64).max(0.0);
+        }
         let fps = self.share_fps as f64;
         let name = self.name(&peer);
         let Some(s) = self.sessions.get_mut(&peer) else {
@@ -2219,7 +2346,8 @@ impl Engine {
                 Ok(raw) => match self.sessions.get_mut(&peer) {
                     Some(s) => {
                         let share = s.share_audio.as_ref().map(|t| t.id());
-                        let mut stats = summarize(&raw, &mut s.stats_history);
+                        let mut stats =
+                            summarize(&raw, s.camera_mid.as_deref(), &mut s.stats_history);
                         (stats.voice_level, stats.share_level) =
                             heard_levels(&raw, share.as_deref(), &mut s.stats_history);
                         stats
@@ -2261,6 +2389,10 @@ impl Engine {
         for s in self.sessions.values_mut() {
             s.ladder = None;
         }
+        for s in self.sessions.values_mut() {
+            s.camera_tight = false;
+        }
+        self.apply_camera_params_all();
         let msg = self.share_message();
         for peer in self.sessions.keys() {
             self.send_control(peer, &msg);
@@ -2549,12 +2681,14 @@ impl Engine {
         })));
         let tx = self.pc_tx.clone();
         pc.on_track(Some(Box::new(move |ev| {
-            let share = ev.streams.iter().any(|s| s.id() == SHARE_AUDIO_STREAM);
+            let of = |id: &str| ev.streams.iter().any(|s| s.id() == id);
+            let (share, camera) = (of(SHARE_AUDIO_STREAM), of(camera::STREAM));
             let _ = tx.send((
                 generation,
                 PcEvent::Track {
                     track: ev.track,
                     share,
+                    camera,
                 },
             ));
         })));
@@ -2573,6 +2707,13 @@ impl Engine {
                 probe_rx: None,
                 local_track: None,
                 video_sender: None,
+                camera_sender: None,
+                camera_mid: None,
+                camera_want: None,
+                camera_asked: None,
+                camera_sending: None,
+                camera_tight: false,
+                remote_camera_sent: false,
                 share_audio_sender: None,
                 share_audio: None,
                 remote_video_sent: false,
@@ -2606,6 +2747,7 @@ impl Engine {
         self.add_audio_track(&peer, &pc)?;
         self.add_screen_track(&peer, &pc, None)?;
         self.add_share_audio_track(&peer, &pc)?;
+        self.add_camera_track(&peer, &pc)?;
         let dc = pc
             .create_data_channel("jojal", DataChannelInit::default())
             .map_err(|e| anyhow!("데이터 채널 만들기 실패: {e:?}"))?;
@@ -2786,6 +2928,9 @@ impl Engine {
                     }
                     self.send_control(&peer, &self.share_message());
                 }
+                if self.camera_on {
+                    self.send_control(&peer, &ControlMessage::Camera { on: true });
+                }
                 if let Some((up, _)) = self.announced_uplink {
                     self.send_control(&peer, &uplink_message(&up, &self.announced_turn));
                 }
@@ -2845,6 +2990,8 @@ impl Engine {
                         });
                     }
                 }
+                Some(ControlMessage::Camera { on }) => self.on_remote_camera(peer, on),
+                Some(ControlMessage::CameraWant { height }) => self.on_camera_want(peer, height),
                 Some(ControlMessage::Forwarding { epoch, refused }) => {
                     self.on_forwarding_ack(peer, epoch, refused)
                 }
@@ -2877,7 +3024,11 @@ impl Engine {
                     text: String::from_utf8_lossy(&data).into_owned(),
                 });
             }
-            PcEvent::Track { track, share } => match track {
+            PcEvent::Track {
+                track,
+                share,
+                camera,
+            } => match track {
                 MediaStreamTrack::Audio(audio) => {
                     if share {
                         audio.set_volume(self.share_volume.into());
@@ -2900,6 +3051,9 @@ impl Engine {
                         });
                     }
                     // 장치 모드에서는 libwebrtc가 받은 소리를 섞어서 바로 스피커로 내보낸다.
+                }
+                MediaStreamTrack::Video(video) if camera => {
+                    self.on_remote_camera_track(peer, video)
                 }
                 MediaStreamTrack::Video(video) => {
                     if !remote_video_sent {
@@ -2958,6 +3112,7 @@ impl Engine {
             self.turn.stop(peer);
             self.remote_share_sound.remove(peer);
             self.remote_plans.remove(peer);
+            self.remote_camera.remove(peer);
             if let Some(dc) = &s.data_channel {
                 dc.close();
             }
@@ -2971,6 +3126,8 @@ impl Engine {
                 self.probing = None;
             }
             s.pc.close();
+            // 보는 사람이 줄었으니 남은 사람에게 나눌 몫이 는다.
+            self.apply_camera_params_all();
             // 포워더가 나갔으면 바로 다음 사람에게 넘긴다.
             self.replan();
             self.settle_share();
@@ -2991,7 +3148,7 @@ impl Engine {
             let Ok(raw) = pc.get_stats().await else {
                 continue;
             };
-            let mut route_changed = false;
+            let mut route = None;
             let max = self.share_max_bitrate();
             if let Some(s) = self.sessions.get_mut(&peer) {
                 let cap = if s.relayed {
@@ -2999,17 +3156,18 @@ impl Engine {
                 } else {
                     max
                 } as f64;
-                if let Some(sample) = crate::quality::link_sample(&raw, &mut s.uplink_history, cap)
-                {
-                    route_changed = s.relayed != sample.relayed;
-                    s.relayed = sample.relayed;
+                if let Some(sample) = crate::quality::link_sample(
+                    &raw,
+                    s.camera_mid.as_deref(),
+                    &mut s.uplink_history,
+                    cap,
+                ) {
+                    route = Some(sample.relayed).filter(|r| *r != s.relayed);
                     samples.push(sample);
                 }
             }
-            if route_changed {
-                // TURN으로 바뀌면 720p로 줄이고, 직접으로 바뀌면 되돌린다.
-                self.drop_stale_ladders();
-                self.apply_video_params(&peer);
+            if let Some(relayed) = route {
+                self.on_route_changed(peer, relayed);
             }
         }
         let turn: Vec<PublicKey> = {
@@ -3059,6 +3217,16 @@ impl Engine {
         self.replan();
     }
 
+    /// 이 친구와 TURN으로 이어졌거나, 직접으로 되돌아옴. 화면과 카메라의 크기를 다시 정한다.
+    fn on_route_changed(&mut self, peer: PublicKey, relayed: bool) {
+        if let Some(s) = self.sessions.get_mut(&peer) {
+            s.relayed = relayed;
+        }
+        self.drop_stale_ladders();
+        self.apply_video_params(&peer);
+        self.apply_camera_params_all();
+    }
+
     /// 내가 공유 중이면 포워딩 계획을 다시 본다. 바뀌면 모두에게 알린다.
     fn replan(&mut self) {
         if !self.sharing {
@@ -3090,6 +3258,7 @@ impl Engine {
             return;
         }
         let need = self.share_max_bitrate();
+        let cameras: u64 = self.sessions.keys().map(|p| self.camera_bps(p)).sum();
         // 업로드를 직접 정하지 않았으면, 실제로 대역폭이 모자라 화질을 낮추는 것이 몇 초 이어질 때만
         // 업로드가 모자라다고 본다. 혼잡 제어의 추정값은 보내는 양을 따라 올라가서, 넉넉한 회선에서도
         // 시청자 수만큼 넉넉하게 나오지 않기 때문이다. 한 번 그래서 포워딩을 쓰면 이번 공유 동안은 이어 간다.
@@ -3098,7 +3267,7 @@ impl Engine {
             .is_some_and(|t| now.duration_since(t) >= LIMITED_FOR);
         let me_bps =
             if me.basis == crate::relay::UplinkBasis::Set || evidence || self.capacity_forward {
-                me.bps
+                me.bps.saturating_sub(cameras)
             } else {
                 u64::MAX
             };

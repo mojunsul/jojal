@@ -10,6 +10,8 @@ use crate::relay::UplinkBasis;
 use jojal_protocol::wire::ClientMessage;
 use jojal_protocol::SignedSignal;
 
+#[path = "tests/camera.rs"]
+mod camera_share;
 mod turn;
 
 struct Side {
@@ -62,6 +64,7 @@ impl Side {
                 audio: EngineAudio::Synthetic(source),
                 signaling,
                 share: LocalShare::new(),
+                camera: camera::LocalCamera::new(),
                 encoders,
                 tone_task: None,
                 pc_tx,
@@ -284,6 +287,7 @@ fn handle() -> (CallHandle, mpsc::UnboundedReceiver<Command>) {
         commands,
         local_audio: None,
         share: LocalShare::new(),
+        camera: camera::LocalCamera::new(),
         encoders: EncoderInfo {
             software: vec!["VP8".into()],
             ..Default::default()
@@ -660,8 +664,8 @@ async fn offer_and_answer_set_up_everything() {
         let session = s.s(&other);
         assert!(session.remote_session.is_some());
         // 마이크 소리, 화면, 공유 소리 모두 암호화한다
-        assert_eq!(session.sender_cryptors.len(), 3);
-        assert_eq!(session.receiver_cryptors.len(), 3);
+        assert_eq!(session.sender_cryptors.len(), 4);
+        assert_eq!(session.receiver_cryptors.len(), 4);
         // 공유 소리는 음악이 뭉개지지 않게 목소리(32kbps)보다 넉넉히 보낸다
         let share_audio = session.share_audio_sender.clone().expect("공유 소리 자리");
         assert_eq!(
@@ -676,7 +680,7 @@ async fn offer_and_answer_set_up_everything() {
         assert!(session.local_track.is_some());
         assert!(session.control_channel.is_some() && session.probe_channel.is_some());
         s.e.attach_cryptors(&other);
-        assert_eq!(s.s(&other).sender_cryptors.len(), 3, "한 번만 붙인다");
+        assert_eq!(s.s(&other).sender_cryptors.len(), 4, "한 번만 붙인다");
     }
     assert!(a.s(&kb).offerer && !b.s(&ka).offerer);
     // 이미 응답을 받은 뒤에 온 응답은 무시한다
@@ -763,6 +767,7 @@ async fn pictures_wait_for_the_key_even_if_the_engine_is_late() {
                 PcEvent::State(PeerConnectionState::Connected) => *connected = true,
                 PcEvent::Track {
                     track: MediaStreamTrack::Video(v),
+                    camera: false,
                     ..
                 } => *video = Some(RemoteVideo::new(v)),
                 _ => {}

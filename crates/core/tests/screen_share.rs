@@ -116,9 +116,12 @@ async fn watch(video: &mut RemoteVideo, secs: u64) -> (usize, usize, (u32, u32))
 }
 
 /// 받은 공유 소리를 `secs`초 듣고 (소리 있는 10ms 조각 수, 주파수)를 돌려준다.
+///
+/// 주파수는 0.1초씩 잰 것의 가운데 값이다. 컴퓨터가 잠깐 얼면 libwebrtc가 빈 곳을 비슷한 소리로 메우는데,
+/// 한꺼번에 재면 그 이은 자국까지 세어 높게 나온다 (0.25초씩 얼리면 660Hz가 708Hz, CI의 Mac에서 690Hz).
 async fn listen(audio: &mut RemoteAudio, secs: u64) -> (usize, f32) {
     let mut loud = 0usize;
-    let mut tail: Vec<i16> = Vec::new();
+    let mut heard: Vec<i16> = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(secs);
     while tokio::time::Instant::now() < deadline {
         let Ok(Some(frame)) = timeout(Duration::from_secs(2), audio.next_frame()).await else {
@@ -126,13 +129,12 @@ async fn listen(audio: &mut RemoteAudio, secs: u64) -> (usize, f32) {
         };
         if peak(&frame) > 1000 {
             loud += 1;
-            tail.extend_from_slice(&frame);
-            if tail.len() > 48_000 {
-                tail.drain(..tail.len() - 48_000);
-            }
+            heard.extend_from_slice(&frame);
         }
     }
-    (loud, estimate_hz(&tail))
+    let mut hz: Vec<f32> = heard.chunks_exact(4_800).map(estimate_hz).collect();
+    hz.sort_by(f32::total_cmp);
+    (loud, hz.get(hz.len() / 2).copied().unwrap_or(0.0))
 }
 
 /// 영상 흐름(켜고 끄고 반대로) 시험에 쓸 코덱.

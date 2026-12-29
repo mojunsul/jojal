@@ -1,10 +1,11 @@
-//! `jojal group-bench`: 컴퓨터 한 대에서 그룹 통화(여러 명 음성 + 한 명 화면 공유)를 오래 돌려 본다.
+//! `jojal group-bench`: 컴퓨터 한 대에서 그룹 통화(여러 명 음성과 카메라 + 한 명 화면 공유)를 오래 돌려 본다.
 //!
 //! 이 프로세스 안에 시그널링 서버와 통화 N개를 띄운다. 모두가 서로 다른 높이의 시험음을 보내고,
-//! 첫 번째 사람이 화면을 공유한다. 일정 간격마다
+//! 첫 번째 사람이 화면을 공유한다. `--cameras`만큼은 카메라(시험 얼굴)도 켠다. 일정 간격마다
 //! - 공유자의 친구별 업로드(보내는 비트레이트, 혼잡 제어가 잰 여유)와 합계
 //! - 친구마다 받은 화면 fps, 멈춤 횟수
 //! - 친구마다 받은 소리 프레임 수(1초에 100개가 정상)와 가장 길게 끊긴 시간
+//! - 카메라를 켠 사람마다 카메라로 쓴 업로드, 받은 얼굴 fps
 //! - 이 프로세스의 CPU와 메모리
 //!
 //! 를 보여 주고, 끝나면 요약을 낸다. M4의 "공유자 업로드가 모자라는지"(#54)와
@@ -23,6 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use jojal_core::audio::ToneGenerator;
 use jojal_core::call::{start_call, AudioMode, CallConfig, CallEvent, CallHandle, PeerStats};
+use jojal_core::camera::{Camera, CameraTarget};
 use jojal_core::profile::Friends;
 use jojal_core::Identity;
 use serde::Serialize;
@@ -42,6 +44,14 @@ pub struct GroupBenchArgs {
     /// 화면 공유 없이 음성만
     #[arg(long)]
     pub no_share: bool,
+
+    /// 카메라를 켤 사람 수
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=8))]
+    pub cameras: u32,
+
+    /// 얼굴을 화면에 그리는 높이 (픽셀). 보내는 크기가 여기에 맞춰진다
+    #[arg(long, default_value_t = 360, value_parser = clap::value_parser!(u32).range(1..=720))]
+    pub face_height: u32,
 
     #[command(flatten)]
     pub share: ShareArgs,
@@ -75,6 +85,8 @@ struct AudioTrack {
 struct MemberLog {
     audio: Mutex<HashMap<String, Arc<AudioTrack>>>,
     video_frames: AtomicU64,
+    /// 친구마다 받은 얼굴 장 수
+    faces: Mutex<HashMap<String, Arc<AtomicU64>>>,
     connection_lost: AtomicU64,
     connected: Mutex<std::collections::HashSet<String>>,
 }
@@ -93,6 +105,12 @@ struct Report {
     min_viewer_fps: f64,
     /// 받는 쪽에서 센 화면 멈춤 합계
     video_freezes: u64,
+    /// 카메라를 켠 사람 수
+    cameras: u32,
+    /// 카메라를 켠 사람이 카메라로 보낸 업로드 평균 (Mbps)
+    camera_upload_avg_mbps: f64,
+    /// 받은 얼굴 fps 중 가장 낮은 평균
+    min_face_fps: f64,
     /// 소리 프레임/초 중 가장 낮은 값 (정상 100)
     min_audio_fps: f64,
     /// 소리가 가장 길게 끊긴 시간 (밀리초)
@@ -109,6 +127,10 @@ pub async fn group_bench(args: GroupBenchArgs) -> Result<()> {
     if args.seconds < 10 {
         bail!("10초 이상 돌려 주세요");
     }
+    if args.cameras > args.peers {
+        bail!("카메라는 사람 수({n}명)까지 켤 수 있어요");
+    }
+    let cameras = args.cameras as usize;
     let capture = args.share.to_config();
     let settings = args.quality.to_settings();
     println!(
@@ -179,6 +201,21 @@ pub async fn group_bench(args: GroupBenchArgs) -> Result<()> {
             .context("화면 공유를 시작하지 못했어요")?;
     }
 
+    for (i, handle) in handles.iter().enumerate() {
+        for id in &ids[..cameras] {
+            handle.set_camera_view(id.public_key(), args.face_height);
+        }
+        if i < cameras {
+            let target = CameraTarget::Pattern {
+                width: 1280,
+                height: 720,
+                person: i as u8,
+            };
+            let camera = Camera::open(target, |_| {}, |_| {}).context("카메라 켜기 실패")?;
+            handle.start_camera(camera)?;
+        }
+    }
+
     let mut probe = ProcessProbe::new();
     tokio::time::sleep(Duration::from_secs(4)).await; // 대역폭 추정이 올라가는 시간
     let mem_start = probe.sample().map(|(_, m)| m).unwrap_or(0.0);
@@ -195,6 +232,9 @@ pub async fn group_bench(args: GroupBenchArgs) -> Result<()> {
         .map(|l| l.video_frames.load(Ordering::Relaxed))
         .collect();
     let mut last_audio = audio_counts(&logs);
+    let mut faces = FaceMeter::default();
+    faces.add(face_counts(&logs), 1.0);
+    let mut camera_uploads = Vec::new();
     let mut fps_sum = vec![0f64; n];
     let mut fps_samples = 0u32;
     let mut min_audio_fps = f64::MAX;
@@ -267,6 +307,27 @@ pub async fn group_bench(args: GroupBenchArgs) -> Result<()> {
         }
         last_video = now_video;
 
+        if cameras > 0 {
+            for (i, h) in handles.iter().enumerate().take(cameras) {
+                let stats = h.stats().await.unwrap_or_default();
+                let sent: Vec<_> = stats
+                    .iter()
+                    .filter_map(|p| p.stats.camera_send.as_ref())
+                    .collect();
+                let bps: f64 = sent.iter().map(|v| v.bitrate_bps).sum();
+                camera_uploads.push(bps);
+                let heights: Vec<_> = sent.iter().map(|v| format!("{}p", v.height)).collect();
+                println!(
+                    "[{} 카메라] {:.2}Mbps, {}",
+                    NAMES[i],
+                    bps / 1e6,
+                    heights.join(" ")
+                );
+            }
+            let slowest = faces.add(face_counts(&logs), dt);
+            println!("[받은 얼굴] 가장 느린 줄 {slowest:.0}fps");
+        }
+
         let now_audio = audio_counts(&logs);
         let mut worst = f64::MAX;
         for (key, count) in &now_audio {
@@ -301,6 +362,9 @@ pub async fn group_bench(args: GroupBenchArgs) -> Result<()> {
         // 0번은 공유하는 사람이라 뺀다
         min_viewer_fps: lowest_average(&fps_sum[1..], fps_samples),
         video_freezes: freezes_by_viewer.values().sum(),
+        cameras: args.cameras,
+        camera_upload_avg_mbps: avg(&camera_uploads) / 1e6,
+        min_face_fps: faces.lowest_average(),
         min_audio_fps: if min_audio_fps == f64::MAX {
             0.0
         } else {
@@ -328,6 +392,12 @@ pub async fn group_bench(args: GroupBenchArgs) -> Result<()> {
         println!(
             "받은 화면: 가장 낮은 친구 평균 {:.1}fps, 멈춤 {}번",
             report.min_viewer_fps, report.video_freezes
+        );
+    }
+    if cameras > 0 {
+        println!(
+            "카메라 {cameras}대: 켠 사람마다 업로드 평균 {:.2}Mbps, 가장 느린 얼굴 평균 {:.1}fps",
+            report.camera_upload_avg_mbps, report.min_face_fps
         );
     }
     println!(
@@ -409,6 +479,58 @@ fn audio_counts(logs: &[Arc<MemberLog>]) -> HashMap<String, u64> {
     out
 }
 
+/// 모든 사람이 받는 얼굴마다 지금까지 받은 장 수. 켜지 않은 얼굴은 0이다.
+fn face_counts(logs: &[Arc<MemberLog>]) -> HashMap<String, u64> {
+    let mut out = HashMap::new();
+    for (i, l) in logs.iter().enumerate() {
+        if let Ok(faces) = l.faces.lock() {
+            for (from, n) in faces.iter() {
+                out.insert(format!("{}←{from}", NAMES[i]), n.load(Ordering::Relaxed));
+            }
+        }
+    }
+    out
+}
+
+/// 얼굴마다 받은 fps를 모은다.
+#[derive(Default)]
+struct FaceMeter {
+    last: HashMap<String, u64>,
+    /// 얼굴마다 fps 합과 잰 횟수
+    sums: HashMap<String, (f64, u32)>,
+}
+
+impl FaceMeter {
+    /// 이번에 센 장 수를 넣고, `secs`초 동안 가장 느렸던 얼굴의 fps를 돌려준다. 온 적이 없는 얼굴은
+    /// 켜지 않은 것으로 보고 뺀다.
+    fn add(&mut self, now: HashMap<String, u64>, secs: f64) -> f64 {
+        let mut slowest = f64::MAX;
+        for (key, count) in &now {
+            let Some(before) = self.last.get(key).filter(|_| *count > 0) else {
+                continue;
+            };
+            let fps = (count - before) as f64 / secs;
+            slowest = slowest.min(fps);
+            let sum = self.sums.entry(key.clone()).or_default();
+            *sum = (sum.0 + fps, sum.1 + 1);
+        }
+        self.last = now;
+        if slowest == f64::MAX {
+            0.0
+        } else {
+            slowest
+        }
+    }
+
+    fn lowest_average(&self) -> f64 {
+        self.sums
+            .values()
+            .map(|(sum, n)| sum / *n as f64)
+            .reduce(f64::min)
+            .unwrap_or(0.0)
+    }
+}
+
 /// 시험음을 계속 넣는다 (10ms마다 한 프레임).
 fn pump_tone(handle: &CallHandle, hz: f32) -> tokio::task::JoinHandle<()> {
     let input = handle.local_audio();
@@ -466,6 +588,17 @@ async fn follow(mut events: UnboundedReceiver<CallEvent>, log: Arc<MemberLog>) {
                     }
                 });
             }
+            CallEvent::RemoteCameraVideo { name, mut video } => {
+                let count = Arc::new(AtomicU64::new(0));
+                if let Ok(mut f) = log.faces.lock() {
+                    f.insert(name, count.clone());
+                }
+                tokio::spawn(async move {
+                    while video.next_frame().await.is_some() {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
             _ => {}
         }
     }
@@ -505,6 +638,30 @@ mod tests {
         );
         assert_eq!(longest_gap(&logs), 35);
         assert_eq!(longest_gap(&[]), 0);
+    }
+
+    #[test]
+    fn faces_are_averaged_and_missing_ones_are_left_out() {
+        let counts = |list: &[(&str, u64)]| list.iter().map(|(k, n)| (k.to_string(), *n)).collect();
+        let mut m = FaceMeter::default();
+        assert_eq!(
+            m.add(counts(&[("가", 10), ("나", 10), ("다", 0)]), 1.0),
+            0.0
+        );
+        assert_eq!(
+            m.add(counts(&[("가", 70), ("나", 50), ("다", 0)]), 2.0),
+            20.0
+        );
+        assert_eq!(
+            m.add(counts(&[("가", 90), ("나", 110), ("다", 0)]), 2.0),
+            10.0
+        );
+        assert_eq!(m.lowest_average(), 20.0, "가: (30 + 10) / 2");
+        assert_eq!(FaceMeter::default().lowest_average(), 0.0);
+        let log = MemberLog::default();
+        let seen = Arc::new(AtomicU64::new(4));
+        log.faces.lock().unwrap().insert("나".into(), seen);
+        assert_eq!(face_counts(&[Arc::new(log)]), counts(&[("가←나", 4)]));
     }
 
     #[tokio::test]
