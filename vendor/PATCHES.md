@@ -9,6 +9,8 @@ M5 화면 공유 포워딩에서 포워더가 받은 화면을 **풀지 않고**
 | webrtc-sys | 0.4.2 | `include/livekit/encoded_tap.h`, `src/encoded_tap.cpp`, `src/encoded_tap.rs` (새 파일), `include/livekit/frame_cryptor.h`와 `src/frame_cryptor.cpp`에 `FrameCryptor::set_receive_tap`, `build.rs`와 `src/lib.rs`에 새 파일 등록 |
 | webrtc-sys | 0.4.2 | `src/peer_connection.cpp`의 `~PeerConnection`에서 먼저 `Close()` |
 | webrtc-sys | 0.4.2 | `src/desktop_capturer.cpp`: Windows에서 캡처기를 처음 만들 때 `CoIncrementMTAUsage` |
+| webrtc-sys | 0.4.2 | `src/rtp_parameters.rs`, `src/rtp_parameters.cpp`: 인코딩마다 보낼 코덱(`codec_payload_type`) |
+| libwebrtc | 0.5.2 | `src/rtp_parameters.rs`, `src/native/rtp_parameters.rs`: 위 값을 `RtpEncodingParameters::codec_payload_type`으로, `RtpCodecParameters::parameters`를 공개 |
 | libwebrtc | 0.5.2 | `src/native/encoded_tap.rs` (새 파일), `src/native/mod.rs`, `src/lib.rs`의 `native` 모듈에 등록 |
 
 ## 무엇을 하나
@@ -27,6 +29,10 @@ M5 화면 공유 포워딩에서 포워더가 받은 화면을 **풀지 않고**
   소리 장치 목록을 동시에 읽어서 GitHub의 Windows에서 실제로 그랬다. 그래서 프로세스가 끝날 때까지 COM을 켜 둔다.
   `cargo test -p jojal-core --test source_list`가 지킨다.
 
+- `codec_payload_type`: 협상한 코덱 중 무엇으로 보낼지 보내는 쪽이 정한다 (`webrtc::RtpEncodingParameters::codec`).
+  다시 협상하지 않고 통화 중에도 바뀐다. 하드웨어 H.264 인코더가 없는 컴퓨터가 화면을 VP9로 보낼 때와(#199), 포워더가
+  받은 코덱 그대로 넘길 때 쓴다. 한 번 정하면 비워도 돌아가지 않으므로 첫 코덱으로 되돌릴 때도 번호로 정한다.
+
 보내는 쪽(인코더 없이 받은 프레임을 그대로 보내기)은 고치지 않았다. libwebrtc 0.5.2에 이미 있다:
 `NativeVideoSource::new_encoded`, `VideoEncoderBackend::PreEncoded`.
 
@@ -35,6 +41,6 @@ M5 화면 공유 포워딩에서 포워더가 받은 화면을 **풀지 않고**
 1. 새 판을 `~/.cargo/registry/src/*/` 에서 `vendor/`로 복사하고 `.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`를 지운다.
 2. 위 표의 파일을 옮기고 고친다 (새 파일 3+1개는 그대로 복사, 나머지는 몇 줄).
 3. 루트 `Cargo.toml`의 `[patch.crates-io]`와 `crates/core/Cargo.toml`의 `libwebrtc = "=..."` 판을 맞춘다.
-4. `cargo test -p jojal-core --test encoded_passthrough`로 VP8·H264 전달과 "키 없는 시청자는 0장"을 확인한다.
+4. `cargo test -p jojal-core codec`으로 보낼 코덱 정하기를, `cargo test -p jojal-core --test encoded_passthrough`로 VP8·H264 전달과 "키 없는 시청자는 0장"을 확인한다.
 
 LiveKit에 기능 제안으로 올려 받아들여지면 이 폴더는 지울 수 있다.

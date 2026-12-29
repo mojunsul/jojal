@@ -161,6 +161,10 @@ pub mod ffi {
         pub scale_resolution_down_by: f64,
         pub has_scalability_mode: bool,
         pub scalability_mode: String,
+        // Jojal: payload type of the negotiated codec to send with
+        // (webrtc::RtpEncodingParameters::codec). Must be in RtpParameters::codecs.
+        pub has_codec_payload_type: bool,
+        pub codec_payload_type: i32,
         pub active: bool,
         pub rid: String,
         pub adaptive_ptime: bool,
