@@ -1960,6 +1960,26 @@ async fn forwarder_passes_the_picture_on() {
     assert!(f.e.retired.is_empty());
 }
 
+/// 첫 키프레임을 만들어 달라는 부탁이나 그 프레임이 빠져도, 올 때까지 다시 부탁한다.
+#[tokio::test]
+async fn forwarder_keeps_asking_for_the_first_keyframe() {
+    let (sharer, mut f, viewer) = three().await;
+    let (ks, kf, kv) = (sharer.e.me, f.e.me, viewer.e.me);
+    f.hear(ks, control_share(true)).await;
+    f.hear(ks, forward_plan(1, Some(kf), &[kv])).await;
+    while f.pc.try_recv().is_ok() {}
+    let asked = |f: &mut Side| {
+        std::iter::from_fn(|| f.pc.try_recv().ok())
+            .filter(|(_, e)| matches!(e, PcEvent::ForwardKeyFrameWanted))
+            .count()
+    };
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(asked(&mut f), 2, "1초마다 한 번");
+    f.e.forward_sink.on_first_keyframe();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(asked(&mut f), 0, "받은 뒤에는 부탁하지 않는다");
+}
+
 #[tokio::test]
 async fn busy_forwarder_says_no() {
     let (sharer, mut f, viewer) = three().await;
