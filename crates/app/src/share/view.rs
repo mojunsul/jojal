@@ -2,8 +2,8 @@
 
 use i_slint_backend_testing::ElementHandle;
 use jojal_core::capture::CaptureTarget;
-use slint::platform::{Key, WindowEvent};
-use slint::{ComponentHandle, Global, Model};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, Global, LogicalPosition, Model};
 
 use super::*;
 use crate::call::{set_peer_sharing, upsert_peer};
@@ -23,6 +23,7 @@ fn in_call() -> AppWindow {
 
 fn watch(w: &AppWindow, on: bool) {
     set_peer_sharing(w, "가온", on);
+    w.set_remote_sharer(if on { "가온" } else { "" }.into());
     w.set_remote_sharing(on);
     pump();
 }
@@ -135,6 +136,77 @@ fn numbers_sit_in_the_top_right_corner() {
         w.set_show_share_stats(false);
         pump();
         assert!(!shows(&w, "1660×1080 60fps"));
+    });
+}
+
+const WHY_NOT: &str = "가온 님이 공유하고 있어요";
+
+/// 이슈 #215의 9, 10, 11: 친구가 공유하는 동안 버튼은 눌리지 않고, 가리키면 누가 공유하는지 보인다.
+#[test]
+fn the_share_button_says_who_is_sharing() {
+    on_ui(|| {
+        let w = in_call();
+        let (pressed, on_press) = log::<()>();
+        w.on_toggle_share(move || on_press(()));
+        let click = |x, y| {
+            let (position, button) = (LogicalPosition::new(x, y), PointerEventButton::Left);
+            for event in [
+                WindowEvent::PointerMoved { position },
+                WindowEvent::PointerPressed { position, button },
+                WindowEvent::PointerReleased { position, button },
+            ] {
+                w.window().dispatch_event(event);
+            }
+            pump();
+        };
+        let button = find(&w, "화면 공유");
+        let (at, size) = (button.absolute_position(), button.size());
+        let (x, y) = (at.x + size.width / 2.0, at.y + size.height / 2.0);
+        click(x, y);
+        assert_eq!(pressed.borrow().len(), 1);
+        assert!(!shows(&w, WHY_NOT));
+
+        watch(&w, true);
+        let blocked = find(&w, &format!("화면 공유, {WHY_NOT}"));
+        assert_eq!(blocked.accessible_enabled(), Some(false));
+        click(x, y);
+        blocked.invoke_accessible_default_action();
+        assert_eq!(pressed.borrow().len(), 1, "눌리지 않는다");
+        assert!(shows(&w, WHY_NOT));
+        let words = ElementHandle::find_by_accessible_label(&w, WHY_NOT)
+            .next()
+            .unwrap();
+        let (left, width) = (words.absolute_position().x, words.size().width);
+        assert!((left + width / 2.0 - x).abs() <= 1.0, "버튼 가운데 위");
+        assert!(words.absolute_position().y + words.size().height < at.y);
+        // 마우스가 떠나면 사라진다.
+        let position = LogicalPosition::new(300.0, 300.0);
+        w.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        pump();
+        assert!(!shows(&w, WHY_NOT));
+
+        // 끝나면 바로 돌아온다. 내가 공유하는 동안에는 멈출 수 있다.
+        watch(&w, false);
+        click(x, y);
+        assert_eq!(pressed.borrow().len(), 2);
+        w.set_sharing(true);
+        pump();
+        find(&w, "공유 멈추기").invoke_accessible_default_action();
+        assert_eq!(pressed.borrow().len(), 3);
+    });
+}
+
+/// 이슈 #215의 6
+#[test]
+fn the_picker_closes_when_a_friend_starts_first() {
+    on_ui(|| {
+        let w = in_call();
+        w.set_share_picker_open(true);
+        pump();
+        assert!(shows(&w, "무엇을 공유할까요?"));
+        watch(&w, true);
+        assert!(!w.get_share_picker_open() && !shows(&w, "무엇을 공유할까요?"));
     });
 }
 

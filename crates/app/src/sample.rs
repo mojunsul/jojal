@@ -43,6 +43,10 @@ pub enum Sample {
     CallSeven,
     /// 친구 화면 보기
     Watch,
+    /// 친구 화면을 보다가 화면 공유 버튼을 가리킴 (한 번에 한 사람만 공유한다)
+    WatchTaken,
+    /// 전체 화면에서 화면 공유 버튼을 가리킴
+    FullTaken,
     /// 친구 화면을 보며 채팅과 목록을 펴고 내 화면도 공유
     WatchAll,
     /// 공유할 화면 고르기
@@ -78,6 +82,8 @@ impl Sample {
         match self {
             Self::Call
             | Self::Watch
+            | Self::WatchTaken
+            | Self::FullTaken
             | Self::WatchAll
             | Self::Pick
             | Self::WatchWeak
@@ -97,7 +103,12 @@ impl Sample {
     fn full(self) -> bool {
         matches!(
             self,
-            Self::Full | Self::FullDark | Self::FullQuiet | Self::FullChat | Self::FullCall
+            Self::Full
+                | Self::FullDark
+                | Self::FullQuiet
+                | Self::FullChat
+                | Self::FullCall
+                | Self::FullTaken
         )
     }
 }
@@ -278,11 +289,35 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
             w.set_share_audio(false);
             w.set_share_picker_open(true);
         }
-        if sample.full() || matches!(sample, Sample::Watch | Sample::WatchAll | Sample::WatchWeak) {
+        if sample.full()
+            || matches!(
+                sample,
+                Sample::Watch | Sample::WatchAll | Sample::WatchWeak | Sample::WatchTaken
+            )
+        {
             call::set_peer_sharing(w, "지우", true);
+            w.set_remote_sharer("지우".into());
             w.set_remote_frame(screen_picture(sample == Sample::FullDark)?);
             w.set_share_stats("1920×1080 60fps".into());
             w.set_remote_sharing(true);
+        }
+        if matches!(sample, Sample::WatchTaken | Sample::FullTaken) {
+            // 마우스를 아래쪽 버튼 줄 가운데(화면 공유)에 둔다. 전체 화면으로 바뀐 뒤에.
+            let weak = w.as_weak();
+            slint::Timer::single_shot(Duration::from_millis(1500), move || {
+                if let Some(w) = weak.upgrade() {
+                    let size = w.window().size().to_logical(w.window().scale_factor());
+                    let (left, up) = if w.get_full_view() {
+                        (72.0, 85.0)
+                    } else {
+                        (0.0, 33.0)
+                    };
+                    let position =
+                        slint::LogicalPosition::new(size.width / 2.0 - left, size.height - up);
+                    let moved = slint::platform::WindowEvent::PointerMoved { position };
+                    w.window().dispatch_event(moved);
+                }
+            });
         }
         if sample == Sample::WatchWeak {
             w.set_recv_weak("지우 님 신호가 약해서 화질이 낮아졌어요".into());

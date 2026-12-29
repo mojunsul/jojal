@@ -49,7 +49,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::audio::Beeper;
-use crate::capture::{CaptureConfig, CaptureEvent, CaptureSnapshot};
+use crate::capture::{CaptureConfig, CaptureEvent, CaptureSnapshot, CaptureTarget};
 use crate::media_key::{encode_hex, MediaEncryption, MediaKeys};
 use crate::profile::{Friend, Friends};
 use crate::quality::{
@@ -63,6 +63,7 @@ mod probe;
 use crate::relay::{Planner, RelayPlan, Uplink, UplinkMeter, Viewer};
 use crate::share::{ControlMessage, LocalShare, CONTROL_CHANNEL_ID, CONTROL_LABEL};
 use crate::signaling::{SignalingClient, SignalingEvent};
+use crate::turn::{now_ms, ShareTurn};
 
 pub use crate::share::RemoteVideo;
 
@@ -165,7 +166,7 @@ pub enum CallEvent {
     /// 친구 화면 공유 영상이 들어올 자리가 생김 (연결마다 한 번).
     /// 친구가 공유를 켜야 프레임이 온다.
     RemoteVideo { name: String, video: RemoteVideo },
-    /// 상대가 화면 공유를 켜거나 끔
+    /// 친구가 화면 공유를 켜거나 끔. 한 통화에서 한 사람만 공유하므로, 켠 사람은 늘 한 명뿐이다.
     RemoteShare { name: String, sharing: bool },
     /// 내 화면 공유의 첫 화면을 찍음
     ShareStarted { width: u32, height: u32 },
@@ -175,7 +176,7 @@ pub enum CallEvent {
     ShareLowered { name: String, height: Option<u32> },
     /// 공유하는 친구가 신호가 약해서 해상도를 낮춰 보냄 (`None`이면 원래대로 돌아옴)
     RemoteShareLowered { name: String, height: Option<u32> },
-    /// 내 화면 공유가 멈춤. 내가 멈췄으면 `reason`이 없다.
+    /// 내 화면 공유가 멈춤. 내가 멈췄으면 `reason`이 없다. 다른 친구가 먼저 시작했을 때도 온다.
     ShareStopped { reason: Option<String> },
     /// 친구가 방에서 나가거나 통화를 끊음
     PeerLeft { name: String },
@@ -264,6 +265,11 @@ pub struct CallHandle {
 enum Command {
     SendText(String),
     SetMuted(bool),
+    /// 이제 캡처를 띄운다. 앞선 캡처가 남긴 알림은 이보다 먼저 온다.
+    ShareOpening {
+        /// macOS 고르기 화면을 띄우는지. 고르는 동안은 아직 공유가 아니라서, 첫 화면을 찍은 뒤에 알린다.
+        picking: bool,
+    },
     /// 내 화면 공유가 켜지거나 꺼짐 (상대에게 알리기)
     ShareChanged {
         sharing: bool,
@@ -333,10 +339,16 @@ impl CallHandle {
 
     /// 화면 공유를 시작한다. 이미 공유 중이면 새 설정으로 바꾼다.
     ///
+    /// 한 통화에서 한 사람만 공유할 수 있어서, 다른 친구가 공유하고 있으면 오류다.
+    /// 거의 동시에 시작해 밀리면 저절로 멈추고 [`CallEvent::ShareStopped`]로 까닭을 알린다.
+    ///
     /// 캡처를 시작하지 못하면(권한 없음, 없는 창 번호 등) 바로 오류를 돌려준다.
     /// 연결 전에 시작해도 되고, 연결되면 상대에게 바로 보인다.
     /// 캡처 객체를 만드는 동안 잠깐 막힐 수 있으니 UI 스레드가 아닌 곳에서 부르는 것이 좋다.
     pub fn start_share(&self, config: CaptureConfig) -> Result<()> {
+        if let Some(name) = self.share.taken_by() {
+            bail!("{name} 님이 공유하고 있어요");
+        }
         log::info!(
             "화면 공유 시작: {}, {}fps",
             config.target.label(),
@@ -345,7 +357,10 @@ impl CallHandle {
         let tx = self.commands.clone();
         let audio_tx = self.commands.clone();
         let fps = config.fps;
-        self.share.start(
+        let picking = config.target == CaptureTarget::Picker;
+        let _ = self.commands.send(Command::ShareOpening { picking });
+        let was_sharing = self.share.is_sharing();
+        let started = self.share.start(
             config,
             move |ev| {
                 let _ = tx.send(Command::Capture(ev));
@@ -353,7 +368,18 @@ impl CallHandle {
             move |reason| {
                 let _ = audio_tx.send(Command::ShareAudioProblem(reason));
             },
-        )?;
+        );
+        if let Err(e) = started {
+            if was_sharing {
+                // 앞의 공유는 이미 멈췄다. 알리지 않으면 아무도 공유하지 못한다.
+                let _ = self.commands.send(Command::ShareChanged {
+                    sharing: false,
+                    fps: None,
+                    reason: None,
+                });
+            }
+            return Err(e);
+        }
         self.commands
             .send(Command::ShareChanged {
                 sharing: true,
@@ -812,8 +838,14 @@ struct Engine {
     announced_turn: Vec<PublicKey>,
     /// 내 화면 공유 크기 (TURN으로 보낼 때 720p로 줄이는 데 쓴다)
     share_size: Option<(u32, u32)>,
-    /// 화면을 공유 중인 친구
-    remote_sharing: HashSet<PublicKey>,
+    /// 누가 공유할 차례인지 (공유한다고 알린 사람 모두를 안다)
+    turn: ShareTurn<PublicKey>,
+    /// 차례를 가져서 화면에 보여 주는 친구
+    shown_sharer: Option<PublicKey>,
+    /// 내가 macOS 고르기 화면에서 고르는 중 (아직 공유가 아니다)
+    picking: bool,
+    /// 이번 캡처는 끝났다. 캡처가 끝나기 전에 남긴 알림이 늦게 와도 따르지 않는다.
+    share_over: bool,
     /// 내가 공유할 때 포워딩 계획
     planner: Planner<PublicKey>,
     /// 공유를 시작한 시각
@@ -927,7 +959,10 @@ impl Engine {
             peer_turn: HashMap::new(),
             announced_turn: Vec::new(),
             share_size: None,
-            remote_sharing: HashSet::new(),
+            turn: ShareTurn::new(identity.public_key()),
+            shown_sharer: None,
+            picking: false,
+            share_over: false,
             planner: Planner::new(),
             share_started: None,
             remote_plans: HashMap::new(),
@@ -1022,12 +1057,12 @@ impl Engine {
                     match cmd {
                         Some(Command::SendText(text)) => self.send_text(&text),
                         Some(Command::SetMuted(muted)) => self.set_muted(muted),
-                        Some(Command::ShareChanged { sharing, fps, reason }) => {
-                            if let Some(fps) = fps {
-                                self.share_fps = fps;
-                                self.apply_video_params_all();
-                            }
-                            self.on_share_changed(sharing, reason)
+                        Some(Command::ShareOpening { picking }) => self.on_share_opening(picking),
+                        Some(Command::ShareChanged { sharing: true, fps, .. }) => {
+                            self.on_share_opened(fps)
+                        }
+                        Some(Command::ShareChanged { sharing: false, reason, .. }) => {
+                            self.on_share_ended(reason)
                         }
                         Some(Command::Stats(reply)) => {
                             let stats = self.read_stats().await;
@@ -2177,11 +2212,17 @@ impl Engine {
             return;
         }
         self.sharing = sharing;
+        self.picking = false;
+        if sharing {
+            self.turn.start_mine(now_ms());
+        } else {
+            self.turn.stop_mine();
+        }
         // 공유를 새로 켜면 원래 크기부터 다시 본다.
         for s in self.sessions.values_mut() {
             s.ladder = None;
         }
-        let msg = ControlMessage::Share { sharing };
+        let msg = self.share_message();
         for peer in self.sessions.keys() {
             self.send_control(peer, &msg);
         }
@@ -2201,6 +2242,126 @@ impl Engine {
         if !sharing {
             self.emit(CallEvent::ShareStopped { reason });
         }
+        self.settle_share();
+    }
+
+    fn share_message(&self) -> ControlMessage {
+        ControlMessage::Share {
+            sharing: self.sharing,
+            since: self.turn.mine(),
+        }
+    }
+
+    /// 이제 새 캡처를 띄운다.
+    fn on_share_opening(&mut self, picking: bool) {
+        self.share_over = false;
+        self.picking = picking;
+    }
+
+    /// 캡처가 떴다. 고르기 화면이 아니면 이때부터 공유다.
+    fn on_share_opened(&mut self, fps: Option<u32>) {
+        if !self.may_share() {
+            return;
+        }
+        if let Some(fps) = fps {
+            self.share_fps = fps;
+            self.apply_video_params_all();
+        }
+        if !self.picking {
+            self.on_share_changed(true, None);
+        }
+    }
+
+    /// 내 캡처가 끝났다 (내가 멈췄거나 창이 닫힘).
+    fn on_share_ended(&mut self, reason: Option<String>) {
+        if std::mem::replace(&mut self.share_over, true) {
+            return;
+        }
+        if self.sharing {
+            self.on_share_changed(false, reason);
+        } else {
+            // 고르기 화면을 닫는 등, 알리기 전에 끝났다.
+            self.picking = false;
+            self.emit(CallEvent::ShareStopped { reason });
+        }
+    }
+
+    /// 내 캡처를 이어 가도 되는지. 그사이 다른 친구가 시작했거나 이미 끝난 캡처면 멈춘다.
+    fn may_share(&mut self) -> bool {
+        if let Some(friend) = self.shown_sharer {
+            self.give_way(friend);
+            return false;
+        }
+        if self.share_over {
+            self.share.stop();
+        }
+        !self.share_over
+    }
+
+    /// 다른 사람이 먼저 공유하고 있어서 내 공유(나 고르기)를 멈춘다. 공유하지 않으면 아무 일도 없다.
+    fn give_way(&mut self, to: PublicKey) {
+        let stopped = self.share.stop();
+        if !stopped && !self.sharing {
+            return;
+        }
+        let who = if self.friends.contains(&to) {
+            format!("{} 님", self.name(&to))
+        } else {
+            "다른 사람".to_owned()
+        };
+        log::info!("{who}이 먼저 공유하고 있어서 내 공유를 멈춤");
+        self.on_share_ended(Some(format!("{who}이 먼저 공유하고 있어요")));
+    }
+
+    /// 친구가 화면 공유를 켜거나 껐다고 알림.
+    fn on_remote_share(&mut self, peer: PublicKey, sharing: bool, since: Option<u64>) {
+        if sharing {
+            self.turn.start(peer, since, now_ms());
+        } else {
+            self.turn.stop(&peer);
+            self.remote_plans.remove(&peer);
+            self.on_sharer_gone(peer);
+        }
+        self.settle_share();
+    }
+
+    /// 나와 이어지지 않은 사람이 먼저 공유하고 있다고 친구가 알려 줌.
+    fn on_share_busy(&mut self, key: &str, since: u64) {
+        let Ok(winner) = key.parse::<PublicKey>() else {
+            return;
+        };
+        // 이어진 사람의 공유는 내가 직접 안다. 친구가 멈춘 것을 아직 모르고 알려 줬을 수 있다.
+        let known = self.sessions.get(&winner).is_some_and(|s| s.connected);
+        if !known && self.turn.loses_to(since, winner) {
+            self.give_way(winner);
+        }
+    }
+
+    /// 누가 공유할 차례인지 다시 보고, 바뀌었으면 알린다. 내가 밀렸으면 멈춘다.
+    fn settle_share(&mut self) {
+        if self.closing {
+            return;
+        }
+        let friend = self.turn.friend();
+        let shown = friend.map(|(_, k)| k);
+        if shown != self.shown_sharer {
+            let before = std::mem::replace(&mut self.shown_sharer, shown);
+            self.share.set_taken_by(shown.map(|k| self.name(&k)));
+            for (who, sharing) in [(before, false), (shown, true)] {
+                if let Some(k) = who {
+                    let name = self.name(&k);
+                    self.emit(CallEvent::RemoteShare { name, sharing });
+                }
+            }
+        }
+        let Some((since, winner)) = friend else {
+            return;
+        };
+        for loser in self.turn.losers_to_tell() {
+            let key = winner.to_string();
+            self.send_control(&loser, &ControlMessage::ShareBusy { key, since });
+        }
+        self.give_way(winner);
     }
 
     /// 공유 소리(컴퓨터 소리)를 녹음하지 못함. 화면은 그대로 보낸다.
@@ -2211,6 +2372,9 @@ impl Engine {
     }
 
     fn on_capture_event(&mut self, ev: CaptureEvent) {
+        if !matches!(ev, CaptureEvent::Failed(_)) && !self.may_share() {
+            return;
+        }
         match ev {
             CaptureEvent::Started { width, height } => {
                 // 소리는 첫 화면과 함께 시작한다 (맥 고르기 화면에서 고르는 동안에는 보내지 않음)
@@ -2219,6 +2383,10 @@ impl Engine {
                 self.share_size = Some((width, height));
                 // 비트레이트 상한이 화면 크기를 따르고, TURN 쪽은 크기도 줄이므로 모두 다시 맞춘다.
                 self.apply_video_params_all();
+                if self.picking {
+                    // 고르기 화면에서 이제 골랐다.
+                    self.on_share_changed(true, None);
+                }
                 self.emit(CallEvent::ShareStarted { width, height })
             }
             CaptureEvent::Resized { width, height } => {
@@ -2230,7 +2398,7 @@ impl Engine {
             CaptureEvent::Failed(reason) => {
                 // 캡처 스레드는 스스로 끝났으니 정리만 한다.
                 self.share.stop();
-                self.on_share_changed(false, Some(reason));
+                self.on_share_ended(Some(reason));
             }
         }
     }
@@ -2533,7 +2701,7 @@ impl Engine {
                 self.rekey = true;
                 // 연결 전에 공유를 시작했을 수 있으니 지금 상태를 알려 준다.
                 if self.sharing {
-                    self.send_control(&peer, &ControlMessage::Share { sharing: true });
+                    self.send_control(&peer, &self.share_message());
                 }
                 if let Some((up, _)) = self.announced_uplink {
                     self.send_control(&peer, &uplink_message(&up, &self.announced_turn));
@@ -2547,19 +2715,10 @@ impl Engine {
                 );
             }
             PcEvent::ControlMessage(data) => match ControlMessage::decode(&data) {
-                Some(ControlMessage::Share { sharing }) => {
-                    if sharing {
-                        self.remote_sharing.insert(peer);
-                    } else {
-                        self.remote_sharing.remove(&peer);
-                        self.remote_plans.remove(&peer);
-                        self.on_sharer_gone(peer);
-                    }
-                    self.emit(CallEvent::RemoteShare {
-                        name: self.name(&peer),
-                        sharing,
-                    })
+                Some(ControlMessage::Share { sharing, since }) => {
+                    self.on_remote_share(peer, sharing, since)
                 }
+                Some(ControlMessage::ShareBusy { key, since }) => self.on_share_busy(&key, since),
                 Some(ControlMessage::Uplink {
                     bps,
                     basis,
@@ -2589,8 +2748,8 @@ impl Engine {
                 Some(ControlMessage::ProbeStart { bytes }) => self.on_probe_start(peer, bytes),
                 Some(ControlMessage::ProbeResult { bps }) => self.on_probe_result(peer, bps),
                 Some(ControlMessage::ShareLowered { height }) => {
-                    // 화면을 공유하고 있는 친구가 보낸 것만 따른다.
-                    if self.remote_sharing.contains(&peer) {
+                    // 화면을 보여 주고 있는 친구가 보낸 것만 따른다.
+                    if self.shown_sharer == Some(peer) {
                         self.emit(CallEvent::RemoteShareLowered {
                             name: self.name(&peer),
                             height,
@@ -2701,7 +2860,7 @@ impl Engine {
             self.keys.forget(&peer.to_string());
             self.peer_uplinks.remove(peer);
             self.peer_turn.remove(peer);
-            self.remote_sharing.remove(peer);
+            self.turn.stop(peer);
             self.remote_plans.remove(peer);
             if let Some(dc) = &s.data_channel {
                 dc.close();
@@ -2718,6 +2877,7 @@ impl Engine {
             s.pc.close();
             // 포워더가 나갔으면 바로 다음 사람에게 넘긴다.
             self.replan();
+            self.settle_share();
         }
     }
 
@@ -2825,7 +2985,7 @@ impl Engine {
             .map(|s| Viewer {
                 key: s.peer,
                 uplink: self.peer_uplinks.get(&s.peer).copied(),
-                can_forward: !self.remote_sharing.contains(&s.peer),
+                can_forward: !self.turn.has(&s.peer),
                 turn_to_sharer: s.relayed,
                 turn_peers: self.peer_turn.get(&s.peer).cloned().unwrap_or_default(),
             })
@@ -2900,7 +3060,7 @@ impl Engine {
         via: Vec<String>,
         short: bool,
     ) {
-        if !self.remote_sharing.contains(&peer) {
+        if !self.turn.has(&peer) {
             log::debug!("{} 공유 중이 아닌데 포워딩 계획을 보내 무시", peer.short());
             return;
         }

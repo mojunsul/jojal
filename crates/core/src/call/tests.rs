@@ -10,6 +10,8 @@ use crate::relay::UplinkBasis;
 use jojal_protocol::wire::ClientMessage;
 use jojal_protocol::SignedSignal;
 
+mod turn;
+
 struct Side {
     e: Engine,
     events: mpsc::UnboundedReceiver<CallEvent>,
@@ -188,7 +190,10 @@ async fn pair_with(a: CallConfig, b: CallConfig) -> (Side, Side) {
 }
 
 fn control_share(sharing: bool) -> ControlMessage {
-    ControlMessage::Share { sharing }
+    ControlMessage::Share {
+        sharing,
+        since: None,
+    }
 }
 
 fn uplink(mbps: u64, basis: UplinkBasis) -> ControlMessage {
@@ -358,6 +363,7 @@ async fn handle_starts_and_stops_sharing() {
                 fps,
                 reason,
             }) => changes.push((sharing, fps, reason)),
+            Some(Command::ShareOpening { picking: false }) => {}
             Some(Command::Capture(CaptureEvent::Started { width: 64, .. })) => {
                 captured = true;
                 h.stop_share();
@@ -857,6 +863,7 @@ async fn share_sound_starts_with_the_first_picture() {
     );
 
     // 소리를 끄고 공유하면 첫 화면 뒤에도 녹음하지 않는다
+    s.e.on_share_opening(false);
     s.e.share.start(capture(false), |_| {}, |_| {}).unwrap();
     s.e.on_capture_event(started());
     assert!(!s.e.share.sending_audio());
@@ -1229,7 +1236,7 @@ async fn flood_is_dropped_with_one_warning() {
     s.s(&a).inbox.tokens = 0.0;
     s.s(&a).inbox.last = Instant::now() + Duration::from_secs(3600);
     s.hear(a, control_share(true)).await;
-    assert!(s.log().is_empty() && s.e.remote_sharing.is_empty());
+    assert!(s.log().is_empty() && !s.e.turn.has(&a));
 }
 
 #[tokio::test]
@@ -1256,7 +1263,10 @@ async fn sharing_is_announced_and_cleaned_up() {
     s.e.on_share_changed(false, None);
     assert!(s.control().is_empty() && s.log().is_empty());
     s.e.on_share_changed(true, None);
-    assert_eq!(s.control(), [(a, control_share(true))]);
+    let since = s.e.turn.mine();
+    assert!(since.is_some());
+    let sharing = true;
+    assert_eq!(s.control(), [(a, ControlMessage::Share { sharing, since })]);
     assert!(s.e.share_started.is_some());
     s.e.probed.insert(a);
     s.e.probing = Some((a, Instant::now()));
@@ -1315,11 +1325,11 @@ async fn friends_share_state_is_shown() {
     let a = s.connected("가");
     s.hear(a, control_share(true)).await;
     assert_eq!(s.log(), [r#"RemoteShare { name: "가", sharing: true }"#]);
-    assert!(s.e.remote_sharing.contains(&a));
+    assert!(s.e.turn.has(&a));
     s.e.remote_plans.insert(a, 3);
     s.hear(a, control_share(false)).await;
     assert_eq!(s.log(), [r#"RemoteShare { name: "가", sharing: false }"#]);
-    assert!(s.e.remote_sharing.is_empty() && s.e.remote_plans.is_empty());
+    assert!(!s.e.turn.has(&a) && s.e.remote_plans.is_empty());
 }
 
 #[tokio::test]
@@ -1331,7 +1341,7 @@ async fn leaving_friend_is_forgotten_everywhere() {
     s.e.remote_plans.insert(a, 1);
     s.e.probing = Some((a, Instant::now()));
     s.e.teardown(&a);
-    assert!(s.e.remote_sharing.is_empty() && s.e.remote_plans.is_empty());
+    assert!(!s.e.turn.has(&a) && s.e.remote_plans.is_empty());
     assert!(s.e.peer_uplinks.is_empty() && s.e.peer_turn.is_empty());
     assert!(s.e.probing.is_none());
     let b = s.connected("나나");

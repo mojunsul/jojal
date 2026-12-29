@@ -16,7 +16,9 @@ use crate::{NoticeItem, Theme};
 
 const IDLE: Duration = Duration::from_millis(3100);
 const NUMBERS: &str = "1920×1080 60fps";
-const BAR: [&str; 5] = ["음소거", "화면 공유", "끊기", "채팅", "창으로 보기"];
+/// 전체 화면은 친구가 공유할 때만 있으므로, 내 공유 버튼은 늘 막혀 있다 (이슈 #215).
+const SHARE: &str = "화면 공유, 가온 님이 공유하고 있어요";
+const BAR: [&str; 5] = ["음소거", SHARE, "끊기", "채팅", "창으로 보기"];
 
 /// 가온의 화면을 보는 창.
 fn watching() -> AppWindow {
@@ -30,6 +32,7 @@ fn watching() -> AppWindow {
     w.show().unwrap();
     pump();
     set_peer_sharing(&w, "가온", true);
+    w.set_remote_sharer("가온".into());
     w.set_remote_frame(picture(1920, 1080));
     w.set_remote_sharing(true);
     pump();
@@ -321,9 +324,14 @@ fn the_buttons_are_in_one_row_at_the_bottom() {
         press_button(&w, "음소거");
         assert!(w.get_muted());
         press_button(&w, "음소거 해제");
-        press_button(&w, "화면 공유");
+        press_button(&w, SHARE);
         press_button(&w, "끊기");
-        assert_eq!(*done.borrow(), ["공유", "끊기"]);
+        assert_eq!(*done.borrow(), ["끊기"]);
+        // 가리키면 누가 공유하는지 보이고, 그동안 버튼들이 사라지지 않는다.
+        let (x, y) = center(&find(&w, SHARE));
+        move_to(&w, x, y);
+        skip(Duration::from_secs(5));
+        assert!(shows(&w, "가온 님이 공유하고 있어요"));
     });
 }
 
@@ -471,28 +479,6 @@ fn my_own_share_is_always_said() {
         assert!(shows(&w, "나래 님이 나갔어요"));
         skip(Duration::from_secs(7));
         assert!(!shows(&w, "나래 님이 나갔어요"));
-    });
-}
-
-/// 6, 7: 공유할 화면을 고르는 동안에는 버튼과 커서가 숨지 않고, 닫으면 Esc가 다시 듣는다.
-#[test]
-fn picking_my_own_screen_works_from_here() {
-    on_ui(|| {
-        let w = in_full();
-        let weak = w.as_weak();
-        w.on_toggle_share(move || weak.unwrap().set_share_picker_open(true));
-        let weak = w.as_weak();
-        w.on_cancel_share_picker(move || weak.unwrap().set_share_picker_open(false));
-        press_button(&w, "화면 공유");
-        assert!(shows(&w, "무엇을 공유할까요?"));
-        skip(Duration::from_secs(20));
-        assert!(!w.get_pointer_hidden());
-        key(&w, Key::Escape);
-        assert!(!shows(&w, "무엇을 공유할까요?") && is_full(&w));
-        skip(IDLE);
-        assert!(w.get_pointer_hidden());
-        key(&w, Key::Escape);
-        assert!(!is_full(&w));
     });
 }
 

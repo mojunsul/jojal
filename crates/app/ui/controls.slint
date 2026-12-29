@@ -13,17 +13,20 @@ export component BarBtn inherits Rectangle {
     out property <bool> has-focus: focus.has-focus;
     in property <bool> on;
     in property <bool> enabled: true;
+    // 지금 누를 수 없는 까닭. 있으면 눌리지 않고, 가리키면 버튼 위에 보인다.
+    in property <string> why-not;
+    private property <bool> can: root.enabled && root.why-not == "";
     callback clicked();
     width: 76px;
     height: 50px;
     border-radius: 8px;
-    background: root.on ? Theme.ink : area.has-hover && root.enabled ? Theme.hover : transparent;
-    opacity: root.enabled ? 1 : 0.45;
+    background: root.on ? Theme.ink : area.has-hover && root.can ? Theme.hover : transparent;
     accessible-role: button;
-    accessible-label: root.label;
-    accessible-enabled: root.enabled;
-    accessible-action-default => { if root.enabled { root.clicked(); } }
+    accessible-label: root.why-not == "" ? root.label : root.label + ", " + root.why-not;
+    accessible-enabled: root.can;
+    accessible-action-default => { if root.can { root.clicked(); } }
     VerticalLayout {
+        opacity: root.can ? 1 : 0.45;
         alignment: center;
         spacing: 5px;
         HorizontalLayout {
@@ -46,8 +49,29 @@ export component BarBtn inherits Rectangle {
         y: 5px;
     }
     if focus.has-focus: FocusRing { radius: 8px; }
+    if root.why-not != "" && area.has-hover: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: -self.height - 10px;
+        width: min(320px, reason.preferred-width + 24px);
+        height: 32px;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.ctl-line;
+        background: Theme.float;
+        drop-shadow-color: #0000006B;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 3px;
+        reason := Text {
+            width: parent.width - 24px;
+            text: root.why-not;
+            color: Theme.ink;
+            font-size: Theme.button;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
     focus := FocusScope {
-        enabled: root.enabled;
+        enabled: root.can;
         focus-on-click: false;
         key-pressed(e) => {
             if e.text == " " || e.text == Key.Return {
@@ -58,7 +82,7 @@ export component BarBtn inherits Rectangle {
         }
         area := TouchArea {
             enabled: root.enabled;
-            clicked => { root.clicked(); }
+            clicked => { if root.can { root.clicked(); } }
         }
     }
 }
@@ -75,6 +99,8 @@ export component CallControls inherits Rectangle {
     in property <string> weak;
     in property <bool> in-call;
     in property <bool> share-starting;
+    // 내가 공유를 시작할 수 없는 까닭 (다른 사람이 공유하는 중)
+    in property <string> share-why-not;
     // 전체 화면으로 볼 친구 화면이 있는지
     in property <bool> watching;
     callback open-full();
@@ -173,6 +199,7 @@ export component CallControls inherits Rectangle {
                 text: root.sharing ? "공유 멈추기" : "화면 공유";
                 on: root.sharing;
                 enabled: root.in-call && !root.share-starting;
+                why-not: root.share-why-not;
                 clicked => { root.toggle-share(); }
             }
         }

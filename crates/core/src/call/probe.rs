@@ -183,7 +183,7 @@ impl Engine {
 
     /// 공유 중인 친구가 업로드를 재 달라고 함: 2MB를 보낸다.
     pub(super) fn on_probe_request(&mut self, peer: PublicKey) {
-        if !self.remote_sharing.contains(&peer) {
+        if !self.turn.has(&peer) {
             return;
         }
         let now = Instant::now();
