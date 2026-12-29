@@ -163,7 +163,9 @@ ok("다른 폴더에서 켠 Jojal도 알아봄")
 (config / "friends.json").write_text("시험용 친구 목록", "utf-8")
 mine = my_info()
 assert len(mine["identity.key"]) > 0
-assert mine["chats\\check"] and len(mine["대화 열쇠"]) == 1, f"저장한 대화가 시험에 들어 있지 않음: {list(mine)}"
+# 열쇠는 신원마다 하나다. 위에서 다른 폴더로 켠 앱의 것도 함께 나온다.
+assert mine["chats\\check"] and mine["대화 열쇠"], f"저장한 대화가 시험에 들어 있지 않음: {list(mine)}, {mine['대화 열쇠']}"
+print("대화 열쇠:", mine["대화 열쇠"])
 with exe.open("ab") as f:
     f.write(b"old build")
 assert install() == 0, "덮어 설치하지 못함"
