@@ -17,10 +17,16 @@
 #include "livekit/frame_cryptor.h"
 
 #include <algorithm>
+#include <map>
 #include <memory>
+#include <utility>
 
 #include "absl/types/optional.h"
 #include "api/make_ref_counted.h"
+#include "api/task_queue/task_queue_base.h"
+#include "api/task_queue/task_queue_factory.h"
+#include "api/units/time_delta.h"
+#include "livekit/global_task_queue.h"
 #include "livekit/peer_connection.h"
 #include "livekit/peer_connection_factory.h"
 #include "livekit/packet_trailer.h"
@@ -76,6 +82,63 @@ class ChainedFrameTransformer : public webrtc::FrameTransformerInterface,
  private:
   webrtc::scoped_refptr<webrtc::FrameTransformerInterface> first_;
   webrtc::scoped_refptr<webrtc::FrameTransformerInterface> second_;
+};
+
+// Jojal 패치: 보내는 영상 줄이 사라질 때 libwebrtc가 넘겨준 콜백을 조금 더 들고 있는다.
+// 콜백(RTPSenderVideoFrameTransformerDelegate)은 자기 스레드를 갖고 있고, 넘어가던 프레임도 콜백을 잡고 있다.
+// 그 프레임이 마지막으로 놓으면 콜백이 자기 스레드 안에서 사라지며 그 스레드가 끝나기를 기다려,
+// Linux에서는 프로세스가 죽는다. 그래서 남은 프레임이 다 지나간 뒤에 다른 스레드에서 놓는다.
+class SenderFrameCryptorTransformer : public webrtc::FrameCryptorTransformer {
+ public:
+  using webrtc::FrameCryptorTransformer::FrameCryptorTransformer;
+
+ protected:
+  void RegisterTransformedFrameSinkCallback(
+      webrtc::scoped_refptr<webrtc::TransformedFrameCallback> callback,
+      uint32_t ssrc) override {
+    webrtc::FrameCryptorTransformer::RegisterTransformedFrameSinkCallback(
+        callback, ssrc);
+    {
+      webrtc::MutexLock lock(&held_mutex_);
+      std::swap(held_[ssrc], callback);
+    }
+    ReleaseLater(std::move(callback));
+  }
+
+  void UnregisterTransformedFrameSinkCallback(uint32_t ssrc) override {
+    webrtc::scoped_refptr<webrtc::TransformedFrameCallback> callback;
+    {
+      webrtc::MutexLock lock(&held_mutex_);
+      auto it = held_.find(ssrc);
+      if (it != held_.end()) {
+        callback = std::move(it->second);
+        held_.erase(it);
+      }
+    }
+    webrtc::FrameCryptorTransformer::UnregisterTransformedFrameSinkCallback(
+        ssrc);
+    ReleaseLater(std::move(callback));
+  }
+
+ private:
+  static void ReleaseLater(
+      webrtc::scoped_refptr<webrtc::TransformedFrameCallback> callback) {
+    if (!callback) {
+      return;
+    }
+    // 프로세스가 끝날 때까지 두는 줄 하나. 할 일이 없으면 자고 있다.
+    static webrtc::TaskQueueBase* const queue =
+        GetGlobalTaskQueueFactory()
+            ->CreateTaskQueue("ReleaseLater",
+                              webrtc::TaskQueueFactory::Priority::NORMAL)
+            .release();
+    queue->PostDelayedTask([callback = std::move(callback)] {},
+                           webrtc::TimeDelta::Seconds(1));
+  }
+
+  webrtc::Mutex held_mutex_;
+  std::map<uint32_t, webrtc::scoped_refptr<webrtc::TransformedFrameCallback>>
+      held_;
 };
 
 webrtc::FrameCryptorTransformer::Algorithm AlgorithmToFrameCryptorAlgorithm(
@@ -138,9 +201,9 @@ FrameCryptor::FrameCryptor(
           ? webrtc::FrameCryptorTransformer::MediaType::kAudioFrame
           : webrtc::FrameCryptorTransformer::MediaType::kVideoFrame;
   e2ee_transformer_ = webrtc::scoped_refptr<webrtc::FrameCryptorTransformer>(
-      new webrtc::FrameCryptorTransformer(rtc_runtime->signaling_thread(),
-                                          participant_id, mediaType, algorithm,
-                                          key_provider_));
+      new SenderFrameCryptorTransformer(
+          rtc_runtime->signaling_thread(), participant_id, mediaType, algorithm,
+          key_provider_));
   sender->SetEncoderToPacketizerFrameTransformer(e2ee_transformer_);
   e2ee_transformer_->SetEnabled(false);
 }

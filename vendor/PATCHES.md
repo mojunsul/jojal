@@ -10,6 +10,7 @@ M5 화면 공유 포워딩에서 포워더가 받은 화면을 **풀지 않고**
 | webrtc-sys | 0.4.2 | `src/peer_connection.cpp`의 `~PeerConnection`에서 먼저 `Close()` |
 | webrtc-sys | 0.4.2 | `src/desktop_capturer.cpp`: Windows에서 캡처기를 처음 만들 때 `CoIncrementMTAUsage` |
 | webrtc-sys | 0.4.2 | `src/rtp_parameters.rs`, `src/rtp_parameters.cpp`: 인코딩마다 보낼 코덱(`codec_payload_type`) |
+| webrtc-sys | 0.4.2 | `src/frame_cryptor.cpp`: 보내는 줄의 콜백을 1초 더 잡고 있기 (`SenderFrameCryptorTransformer`) |
 | webrtc-sys | 0.4.2 | `src/objc_video_factory.mm`: Mac의 H.264 인코더를 늘 High 프로파일로 (`JojalVideoEncoderFactory`) |
 | libwebrtc | 0.5.2 | `src/rtp_parameters.rs`, `src/native/rtp_parameters.rs`: 위 값을 `RtpEncodingParameters::codec_payload_type`으로, `RtpCodecParameters::parameters`를 공개 |
 | webrtc-sys | 0.4.2 | `include/livekit/audio_track.h`, `src/audio_track.cpp`, `src/audio_track.rs`: `AudioTrack::set_volume` |
@@ -43,6 +44,13 @@ M5 화면 공유 포워딩에서 포워더가 받은 화면을 **풀지 않고**
   없는 상대(Windows)와는 Baseline 3.1로 정해진다. 그러면 화면이 멈춰도 남는 업로드를 쓰지 않아 흐린 채로 머문다(#220).
   그래서 정해진 것과 상관없이 High로 압축한다. 받는 쪽은 협상한 값이 아니라 영상 안에 적힌 값을 보고 푼다.
   `cargo test -p jojal-core --test screen_share a_still_screen`이 Mac에서 지킨다.
+
+- `SenderFrameCryptorTransformer`: 코덱을 바꾸거나 연결을 닫으면 libwebrtc가 보내는 영상 줄을 새로 만드는데, 옛 줄의
+  콜백은 자기 스레드를 갖고 있다. 암호화를 마치고 그 스레드로 넘어가던 프레임이 콜백을 마지막으로 놓으면 스레드가
+  자기 자신이 끝나기를 기다려 Linux에서 프로세스가 죽는다(#223). 그래서 콜백을 1초 더 잡고 있다가 다른 스레드에서 놓는다.
+  `cargo test -p jojal-core --test stream_restart`가 지키지만 순간이 짧아 여러 번에 한 번만 걸린다. 확실히 보려면
+  `pthread_cond_wait`가 돌아올 때 이름이 `VideoFrameTrans`로 시작하는 스레드를 40ms 재우는 라이브러리를
+  `LD_PRELOAD`로 끼운다. 고치지 않은 코드는 그러면 늘 죽는다.
 
 보내는 쪽(인코더 없이 받은 프레임을 그대로 보내기)은 고치지 않았다. libwebrtc 0.5.2에 이미 있다:
 `NativeVideoSource::new_encoded`, `VideoEncoderBackend::PreEncoded`.
