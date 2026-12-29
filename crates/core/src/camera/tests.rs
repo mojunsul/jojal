@@ -175,3 +175,33 @@ fn a_missing_camera_says_why() {
     let got = Camera::open(CameraTarget::Device(None), |_| {}, |_| {});
     assert!(matches!(got, Err(CameraProblem::Other(_))));
 }
+
+#[test]
+fn my_own_picture_is_a_smaller_mirror() {
+    let mut face = I420Buffer::new(8, 4);
+    {
+        let (sy, su, _) = face.strides();
+        let (y, u, v) = face.data_mut();
+        for row in 0..4 {
+            for x in 0..8 {
+                y[row * sy as usize + x] = (row * 10 + x) as u8;
+            }
+        }
+        for row in 0..2 {
+            for x in 0..4 {
+                u[row * su as usize + x] = (100 + row * 10 + x) as u8;
+            }
+        }
+        v.fill(7);
+    }
+    let out = mirrored(&mut face, 4);
+    let (y, u, v) = out.data();
+    let (sy, su, _) = out.strides();
+    assert_eq!(y[..8], [7, 6, 5, 4, 3, 2, 1, 0]);
+    assert_eq!(y[3 * sy as usize..][..8], [37, 36, 35, 34, 33, 32, 31, 30]);
+    assert_eq!(u[su as usize..][..4], [113, 112, 111, 110]);
+    assert_eq!(v[0], 7);
+    let mut large = I420Buffer::new(1280, 720);
+    let out = mirrored(&mut large, 540);
+    assert_eq!((out.width(), out.height()), (960, 540));
+}

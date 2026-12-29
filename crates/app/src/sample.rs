@@ -15,6 +15,7 @@ use jojal_core::{Handle, Identity, PublicKey};
 use slint::{ComponentHandle, Global, Image, Model, ModelRc, VecModel};
 
 use crate::call;
+use crate::camera;
 use crate::friends::{self, CallView};
 use crate::talk;
 use crate::{AppWindow, ChatLine, NoticeItem, ShareSource, Theme, ThemeMode};
@@ -79,6 +80,20 @@ pub enum Sample {
     TalkInCall,
     /// 새들 옆에 안 읽은 말의 수
     Unread,
+    /// 네 명과 통화하는데 둘과 내가 카메라를 켬
+    Faces,
+    /// 일곱 명이 모두 카메라를 켬
+    FacesAll,
+    /// 친구 화면을 보며 얼굴이 옆에 있음
+    WatchFaces,
+    /// 친구 화면을 보며 채팅을 펴서 얼굴이 그 위에 있음
+    WatchFacesChat,
+    /// 전체 화면에서 얼굴이 떠 있음
+    FullFaces,
+    /// 카메라를 켜기 전에 내 모습 보기
+    CameraReady,
+    /// 카메라가 허용되지 않음
+    CameraDenied,
 }
 
 impl Sample {
@@ -98,9 +113,16 @@ impl Sample {
             | Self::FullCall
             | Self::WatchVolume
             | Self::FullVolume
-            | Self::ShareWeak => &["지우", "harin", "민재", "도윤"],
+            | Self::ShareWeak
+            | Self::Faces
+            | Self::WatchFaces
+            | Self::WatchFacesChat
+            | Self::FullFaces
+            | Self::CameraReady
+            | Self::CameraDenied => &["지우", "harin", "민재", "도윤"],
             Self::CallOne => &["지우"],
             Self::TalkInCall => &["harin", "민재"],
+            Self::FacesAll => &["지우", "harin", "민재", "도윤", "yuna", "서준", "박감자"],
             Self::CallSeven => &["지우", "harin", "민재", "도윤", "yuna", "서준"],
             _ => &[],
         }
@@ -116,7 +138,17 @@ impl Sample {
                 | Self::FullCall
                 | Self::FullTaken
                 | Self::FullVolume
+                | Self::FullFaces
         )
+    }
+
+    /// 카메라를 켠 친구의 수. 있으면 나도 켰다.
+    fn faces(self) -> usize {
+        match self {
+            Self::Faces | Self::WatchFaces | Self::WatchFacesChat | Self::FullFaces => 2,
+            Self::FacesAll => 7,
+            _ => 0,
+        }
     }
 }
 
@@ -215,6 +247,37 @@ fn screen_picture(dark: bool) -> Result<Image> {
     Image::load_from_svg_data(svg.as_bytes()).context("견본 그림을 만들지 못했어요")
 }
 
+/// 카메라에 비친 사람처럼 보이는 그림. 사람마다 색이 다르다.
+fn face_picture(person: usize) -> Result<Image> {
+    let (wall, shirt, hair) = [
+        ("#8C7B6B", "#3E5C76", "#2B211C"),
+        ("#6E7F80", "#A65E2E", "#3A2A20"),
+        ("#9A8FA3", "#2F4B3C", "#1E1A1A"),
+        ("#7C8A6A", "#5B4B8A", "#5A3B22"),
+        ("#A08A72", "#7A2E3A", "#2A2320"),
+        ("#6A7690", "#C2A14A", "#17171A"),
+        ("#88766F", "#4E7D7A", "#40302A"),
+        ("#77838C", "#8A5A44", "#241D1B"),
+    ][person % 8];
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360"><rect width="640" height="360" fill="{wall}"/><rect x="430" y="0" width="150" height="190" fill="#FFFFFF" opacity="0.18"/><path d="M130 360 C140 270 240 250 320 250 S500 270 510 360 Z" fill="{shirt}"/><rect x="288" y="205" width="64" height="70" rx="28" fill="#D9A98A"/><ellipse cx="320" cy="150" rx="70" ry="86" fill="#E8BD9E"/><path d="M244 150 C236 40 404 40 396 150 C388 100 360 92 320 92 S252 100 244 150 Z" fill="{hair}"/></svg>"##
+    );
+    Image::load_from_svg_data(svg.as_bytes()).context("견본 얼굴을 만들지 못했어요")
+}
+
+/// 앞의 친구들과 나의 카메라를 켠다.
+fn turn_cameras_on(w: &AppWindow, members: &[&str], count: usize) -> Result<()> {
+    camera::set_mine(w, true);
+    camera::set_picture(w, 0, face_picture(0)?);
+    for (i, name) in members.iter().take(count).enumerate() {
+        let place = i as u8 + 1;
+        camera::set_peer_camera(w, name, true);
+        camera::show_as_face(w, name, place);
+        camera::set_picture(w, place, face_picture(i + 1)?);
+    }
+    Ok(())
+}
+
 /// 마우스를 아래쪽 버튼 줄의 화면 공유에 둔다. 진짜 마우스가 움직이면 풀리므로 자꾸 다시 둔다.
 fn point_at_share(w: slint::Weak<AppWindow>) {
     slint::Timer::single_shot(Duration::from_millis(300), move || {
@@ -222,9 +285,9 @@ fn point_at_share(w: slint::Weak<AppWindow>) {
             let size = window.window().size();
             let size = size.to_logical(window.window().scale_factor());
             let (left, up) = if window.get_full_view() {
-                (129.0, 85.0)
+                (89.0, 85.0)
             } else {
-                (0.0, 33.0)
+                (-40.0, 33.0)
             };
             let position = slint::LogicalPosition::new(size.width / 2.0 - left, size.height - up);
             let moved = slint::platform::WindowEvent::PointerMoved { position };
@@ -284,10 +347,16 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
         w.set_call_phase("in-call".into());
         w.set_chat_open(matches!(
             sample,
-            Sample::Call | Sample::Pick | Sample::TalkInCall
+            Sample::Call
+                | Sample::Pick
+                | Sample::TalkInCall
+                | Sample::Faces
+                | Sample::FacesAll
+                | Sample::CameraReady
+                | Sample::CameraDenied
         ));
         for (i, name) in members.iter().enumerate() {
-            let on = i != 3;
+            let on = i != 3 || sample.faces() > 0;
             call::upsert_peer(w, name, if on { "" } else { "연결 중" }, on);
             call::set_peer_secure(w, name, on);
         }
@@ -296,6 +365,12 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
             w.set_muted(true);
         }
         call::show_ringing(w, &ringing);
+        if sample.faces() > 0 {
+            turn_cameras_on(w, members, sample.faces())?;
+        }
+        if matches!(sample, Sample::CameraReady | Sample::CameraDenied) {
+            show_camera_sheet(w, sample == Sample::CameraDenied)?;
+        }
         w.set_all_secure(true);
         w.set_chat_ready(true);
         if sample == Sample::Pick {
@@ -323,6 +398,8 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
                     | Sample::WatchWeak
                     | Sample::WatchTaken
                     | Sample::WatchVolume
+                    | Sample::WatchFaces
+                    | Sample::WatchFacesChat
             )
         {
             call::set_peer_sharing(w, "지우", true);
@@ -371,14 +448,14 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
                 }
             });
         }
-        if sample == Sample::WatchAll {
-            w.set_sharing(true);
+        if matches!(sample, Sample::WatchAll | Sample::WatchFacesChat) {
+            w.set_sharing(sample == Sample::WatchAll);
             // 화면을 보기 시작하면 접히므로 접힌 뒤에 편다.
             let weak = w.as_weak();
             slint::Timer::single_shot(Duration::from_millis(100), move || {
                 if let Some(w) = weak.upgrade() {
                     w.set_chat_open(true);
-                    w.set_list_open(true);
+                    w.set_list_open(sample == Sample::WatchAll);
                 }
             });
         }
@@ -394,6 +471,20 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
         }
     }
     show_talk(w, sample, &state);
+    Ok(())
+}
+
+fn show_camera_sheet(w: &AppWindow, denied: bool) -> Result<()> {
+    if denied {
+        w.set_camera_problem("카메라를 쓸 수 없어요".into());
+        w.set_camera_hint("시스템 설정에서 Jojal에 카메라를 허용해 주세요.".into());
+        w.set_camera_can_allow(true);
+    } else {
+        camera::set_picture(w, 0, face_picture(0)?);
+        w.set_camera_ready(true);
+    }
+    w.set_cameras(model(vec!["FaceTime HD 카메라".into()]));
+    w.set_camera_sheet_open(true);
     Ok(())
 }
 

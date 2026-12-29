@@ -9,13 +9,21 @@ import { PeerItem } from "data.slint";
 export component Wire inherits Rectangle {
     in property <int> count;
     in property <color> ink;
-    out property <length> seat: root.width / max(1, root.count);
-    out property <length> size: min(108px, root.seat * 0.72);
+    // 얼굴들 아래의 낮은 줄인지
+    in property <bool> low;
+    // 오른쪽에 비워 둘 폭 (내 얼굴이 놓인다)
+    in property <length> inset;
+    out property <length> seat: (root.width - root.inset) / max(1, root.count);
+    out property <length> size: min(root.low ? 82px : 108px, root.seat * 0.72);
     // 정한 높이(236)보다 크면 줄을 가운데로 내린다.
     out property <length> drop: max(0px, (root.height - 236px) / 2);
+    // 줄 양 끝의 높이와, 가운데가 거기서 내려간 정도
+    property <length> hook: root.low ? 92px : root.drop + 150px;
+    property <length> dip: root.low ? 12px : 22px;
+    out property <length> name-y: root.low ? 117px : root.drop + 186px;
     public pure function wire-at(i: int) -> length {
-        let t = ((i + 0.5) / max(1, root.count)) * 2 - 1;
-        return root.drop + 150px + 22px * (1 - t * t);
+        let t = (i + 0.5) * root.seat / root.width * 2 - 1;
+        return root.hook + root.dip * (1 - t * t);
     }
 
     clip: true;
@@ -24,7 +32,7 @@ export component Wire inherits Rectangle {
     Path {
         property <length> over: 20px;
         property <float> t: 1 + 2 * self.over / root.width;
-        property <length> end: root.drop + 150px + 22px * (1 - self.t * self.t);
+        property <length> end: root.hook + root.dip * (1 - self.t * self.t);
         x: -self.over;
         width: root.width + 2 * self.over;
         height: 100%;
@@ -35,7 +43,7 @@ export component Wire inherits Rectangle {
         MoveTo { x: 0; y: parent.end / 1px; }
         QuadraticTo {
             control-x: parent.width / 2px;
-            control-y: (2 * (root.drop + 172px) - parent.end) / 1px;
+            control-y: (2 * (root.hook + root.dip) - parent.end) / 1px;
             x: parent.width / 1px;
             y: parent.end / 1px;
         }
@@ -119,6 +127,44 @@ component Perch inherits Rectangle {
     }
 }
 
+// 내보내거나 차단하기 전에 한 번 더 묻는다.
+export component AskBar inherits Rectangle {
+    // "kick" "block"
+    in property <string> what;
+    in property <string> name;
+    in property <length> max-room;
+    callback cancel();
+    callback yes();
+    y: 12px;
+    width: min(question.preferred-width, root.max-room);
+    height: 40px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: Theme.edge;
+    background: Theme.pop;
+    TouchArea { }
+    question := HorizontalLayout {
+        padding: 8px;
+        padding-left: 14px;
+        spacing: 8px;
+        Text {
+            text: root.what == "kick" ? root.name + " 님을 통화에서 내보낼까요?" : root.name + " 님을 차단할까요?";
+            color: Theme.ink;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Btn {
+            text: "취소";
+            clicked => { root.cancel(); }
+        }
+        Btn {
+            text: root.what == "kick" ? "내보내기" : "차단";
+            kind: BtnKind.stop;
+            clicked => { root.yes(); }
+        }
+    }
+}
+
 export component WireView inherits Wire {
     in property <[PeerItem]> people;
     // 전화를 걸었지만 아직 받지 않은 친구
@@ -143,7 +189,7 @@ export component WireView inherits Wire {
         person: p;
         size: root.size;
         wire-y: root.wire-at(i);
-        name-y: root.drop + 186px;
+        name-y: root.name-y;
         has-menu: true;
         can-kick: root.is-host;
         ask(what) => {
@@ -158,40 +204,17 @@ export component WireView inherits Wire {
         person: p;
         size: root.size;
         wire-y: root.wire-at(root.people.length + i);
-        name-y: root.drop + 186px;
+        name-y: root.name-y;
     }
 
-    if root.asking != "": Rectangle {
-        y: 12px;
-        width: min(question.preferred-width, root.width - 24px);
-        height: 40px;
-        border-radius: 9px;
-        border-width: 1px;
-        border-color: Theme.edge;
-        background: Theme.pop;
-        TouchArea { }
-        question := HorizontalLayout {
-            padding: 8px;
-            padding-left: 14px;
-            spacing: 8px;
-            Text {
-                text: root.asking == "kick" ? root.asking-name + " 님을 통화에서 내보낼까요?" : root.asking-name + " 님을 차단할까요?";
-                color: Theme.ink;
-                vertical-alignment: center;
-                overflow: elide;
-            }
-            Btn {
-                text: "취소";
-                clicked => { root.asking = ""; }
-            }
-            Btn {
-                text: root.asking == "kick" ? "내보내기" : "차단";
-                kind: BtnKind.stop;
-                clicked => {
-                    if root.asking == "kick" { root.kick(root.asking-name); } else { root.block(root.asking-name); }
-                    root.asking = "";
-                }
-            }
+    if root.asking != "": AskBar {
+        max-room: root.width - 24px;
+        name: root.asking-name;
+        what: root.asking;
+        cancel => { root.asking = ""; }
+        yes => {
+            if root.asking == "kick" { root.kick(root.asking-name); } else { root.block(root.asking-name); }
+            root.asking = "";
         }
     }
 }

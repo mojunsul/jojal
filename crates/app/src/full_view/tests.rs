@@ -347,22 +347,25 @@ fn the_buttons_are_in_one_row_at_the_bottom() {
 
         let (done, on) = log::<&str>();
         let on = std::rc::Rc::new(on);
-        let (a, b) = (on.clone(), on);
+        let (a, b, c) = (on.clone(), on.clone(), on);
         w.on_hang_up(move || a("끊기"));
         w.on_toggle_share(move || b("공유"));
+        w.on_toggle_camera(move || c("카메라"));
         press_button(&w, "음소거");
         assert!(w.get_muted());
         press_button(&w, "음소거 해제");
         press_button(&w, SHARE);
         press_button(&w, "끊기");
         assert_eq!(*done.borrow(), ["끊기"]);
-        // 키보드로도 막힌 버튼은 건너뛴다.
+        // 키보드로도 막힌 버튼은 건너뛴다. 카메라는 막히지 않는다.
         key(&w, Key::Tab);
         key(&w, " ");
         assert!(w.get_muted());
-        key(&w, Key::Tab);
-        key(&w, " ");
-        assert_eq!(*done.borrow(), ["끊기", "끊기"]);
+        for _ in 0..2 {
+            key(&w, Key::Tab);
+            key(&w, " ");
+        }
+        assert_eq!(*done.borrow(), ["끊기", "카메라", "끊기"]);
         // 가리키면 누가 공유하는지 보이고, 그동안 버튼들이 사라지지 않는다.
         let (x, y) = center(&find(&w, SHARE));
         move_to(&w, x, y);

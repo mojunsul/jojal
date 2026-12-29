@@ -154,6 +154,7 @@ pub fn wire(window: &AppWindow, lobby: LobbyHandle) {
         if let (WindowEvent::Focused(focused), Some(w)) = (event, weak.upgrade()) {
             look(&w, *focused);
             full_view::focus_changed(&w);
+            crate::camera::focus_changed(&w, *focused);
         }
         EventResult::Propagate
     });

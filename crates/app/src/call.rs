@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use jojal_core::call::{start_call, AudioMode, CallConfig, CallEvent, CallHandle};
+use jojal_core::camera::Camera;
 use jojal_core::capture::CaptureConfig;
 use jojal_core::lobby::{
     new_room, start_lobby, CallPlace, IncomingCall, LobbyEvent, LobbyHandle, LobbyOptions,
@@ -21,6 +22,7 @@ use slint::{Model, VecModel, Weak};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
+use crate::camera::{self, show_face, Faces};
 use crate::friends::{self, CallView};
 use crate::notify;
 use crate::share::{show_remote, RemoteSlot};
@@ -59,6 +61,11 @@ pub enum UiCommand {
     SendChat(String),
     StartShare(CaptureConfig),
     StopShare,
+    /// 미리 보던 카메라를 친구들에게 보인다
+    StartCamera(Camera),
+    StopCamera,
+    /// 친구 얼굴 한 칸을 그리는 높이 (픽셀). 0이면 보지 않는다.
+    SetFaceView(u32),
 }
 
 /// 통화 조종 태스크와 로비를 시작하고, 일을 보낼 입구를 돌려준다.
@@ -69,6 +76,7 @@ pub fn spawn_controller(
     identity: Arc<Identity>,
     profile: Profile,
     server: &str,
+    faces: Arc<Faces>,
 ) -> anyhow::Result<(
     mpsc::UnboundedSender<UiCommand>,
     LobbyHandle,
@@ -92,6 +100,7 @@ pub fn spawn_controller(
         lobby.clone(),
         lobby_events,
         server.to_owned(),
+        faces,
     ));
     Ok((tx, lobby, task))
 }
@@ -265,6 +274,7 @@ impl Phone {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     mut commands: mpsc::UnboundedReceiver<UiCommand>,
     window: Weak<AppWindow>,
@@ -273,6 +283,7 @@ async fn run(
     lobby: LobbyHandle,
     mut lobby_events: mpsc::UnboundedReceiver<LobbyEvent>,
     server: String,
+    faces: Arc<Faces>,
 ) {
     let mut phone = Phone {
         window: window.clone(),
@@ -292,6 +303,8 @@ async fn run(
     let remote = RemoteSlot::new(window.clone());
     // 상대가 공유 중인지 (통계를 읽을지 정할 때 쓴다)
     let mut remote_sharing = false;
+    // 친구 얼굴을 그리는 높이
+    let mut face_view: Option<u32> = None;
     // 지난번 통계 때의 내 화면 캡처 숫자 (찍은 fps 계산용)
     let mut last_capture: Option<(std::time::Instant, jojal_core::capture::CaptureSnapshot)> = None;
     let mut stats_tick = tokio::time::interval(Duration::from_secs(2));
@@ -337,6 +350,7 @@ async fn run(
                             handle.hang_up().await;
                             remote_sharing = false;
                             remote.clear();
+                            faces.clear();
                             ui(&window, |w| { reset_share(w); reset_peer(w); });
                             phone.ended();
                         }
@@ -356,7 +370,7 @@ async fn run(
                             let _ = handle.block(key);
                         }
                         if phone.stop_calling(&name) && phone.alone() {
-                            finish(&mut call, &mut phone, &window, &remote, stopped_calling(&name)).await;
+                            finish(&mut call, &mut phone, &window, &remote, &faces, stopped_calling(&name)).await;
                             remote_sharing = false;
                         }
                     }
@@ -366,6 +380,7 @@ async fn run(
                         }
                         remote_sharing = false;
                         remote.clear();
+                        faces.clear();
                         phone.ended();
                         ui(&window, |w| {
                             reset_share(w);
@@ -423,13 +438,33 @@ async fn run(
                             }
                         }
                         if phone.stop_calling(&name) && phone.alone() {
-                            finish(&mut call, &mut phone, &window, &remote, stopped_calling(&name)).await;
+                            finish(&mut call, &mut phone, &window, &remote, &faces, stopped_calling(&name)).await;
                             remote_sharing = false;
                         }
                     }
                     UiCommand::StopShare => {
                         if let Some((handle, _)) = &call {
                             handle.stop_share();
+                        }
+                    }
+                    UiCommand::StartCamera(camera) => {
+                        // 그 사이 통화가 끝났으면 카메라를 버려 끈다.
+                        let Some((handle, _)) = &call else { continue };
+                        if handle.start_camera(camera).is_ok() {
+                            ui(&window, |w| camera::set_mine(w, true));
+                        }
+                    }
+                    UiCommand::StopCamera => {
+                        if let Some((handle, _)) = &call {
+                            handle.stop_camera();
+                        }
+                    }
+                    UiCommand::SetFaceView(pixels) => {
+                        face_view = Some(pixels);
+                        if let Some((handle, _)) = &call {
+                            for f in phone.state.iter().flat_map(|s| &s.friends) {
+                                handle.set_camera_view(f.key, pixels);
+                            }
                         }
                     }
                     UiCommand::SendChat(text) => {
@@ -485,7 +520,7 @@ async fn run(
                         }
                         say(&window, text.clone());
                         if phone.alone() {
-                            finish(&mut call, &mut phone, &window, &remote, text).await;
+                            finish(&mut call, &mut phone, &window, &remote, &faces, text).await;
                             remote_sharing = false;
                         }
                     }
@@ -494,6 +529,7 @@ async fn run(
                         // 그 사이 내가 끊었으면 다시 들어가지 않는다.
                         let Some((handle, _)) = call.take() else { continue };
                         handle.hang_up().await;
+                        ui(&window, |w| camera::set_mine(w, false));
                         let Some((audio, muted)) = last_audio.clone() else {
                             phone.ended();
                             continue;
@@ -527,11 +563,13 @@ async fn run(
             _ = stats_tick.tick() => {
                 if phone.give_up_waiting() && phone.alone() {
                     let text = "연결하지 못했어요. 잠시 뒤 다시 걸어 보세요".to_owned();
-                    finish(&mut call, &mut phone, &window, &remote, text).await;
+                    finish(&mut call, &mut phone, &window, &remote, &faces, text).await;
                     remote_sharing = false;
                 }
                 let Some((handle, _)) = &call else { continue };
                 let peers = handle.stats().await.unwrap_or_default();
+                // 창을 내렸는지는 알림이 오지 않아 가끔 본다.
+                ui(&window, camera::report_view);
                 let secure: Vec<(String, bool)> = peers
                     .iter()
                     .map(|p| (p.name.clone(), p.encryption == MediaEncryption::Ok))
@@ -591,11 +629,15 @@ async fn run(
                     Some(CallEvent::RemoteVideo { name, video }) => {
                         tokio::spawn(show_remote(name, video, remote.clone()));
                     }
+                    Some(CallEvent::RemoteCameraVideo { name, video }) => {
+                        tokio::spawn(show_face(name, video, faces.clone()));
+                    }
                     Some(ev) => {
                         log::info!("{}", log_line(&ev));
                         let stopped = matches!(ev, CallEvent::Stopped { .. });
                         let mut someone_left = None;
                         match &ev {
+                            CallEvent::RemoteCamera { name, on } => faces.turned(name, *on),
                             CallEvent::RemoteShareSound { name, on } => remote.set_sound(name, *on),
                             CallEvent::RemoteShare { name, sharing } => {
                                 remote.set_sharing(name, *sharing);
@@ -605,17 +647,25 @@ async fn run(
                             | CallEvent::ConnectionLost { name, .. }
                             | CallEvent::PeerKicked { name, .. }
                             | CallEvent::PeerBlocked { name } => {
+                                faces.leave(name);
                                 remote.set_sharing(name, false);
                                 remote_sharing = remote.sharer().is_some();
                             }
                             CallEvent::Stopped { .. } => {
                                 remote.clear();
+                                faces.clear();
                                 remote_sharing = false;
                             }
                             _ => {}
                         }
                         match &ev {
-                            CallEvent::Connected { name, .. } => phone.connected(name),
+                            CallEvent::Connected { name, .. } => {
+                                phone.connected(name);
+                                let friend = phone.state.iter().flat_map(|s| &s.friends).find(|f| f.name == *name);
+                                if let (Some(pixels), Some(f), Some((handle, _))) = (face_view, friend, &call) {
+                                    handle.set_camera_view(f.key, pixels);
+                                }
+                            }
                             CallEvent::Chat { .. } => phone.chat_in_call(),
                             CallEvent::ServerLost => phone.server_lost(),
                             CallEvent::ConnectionLost { name, .. } => phone.left(name),
@@ -645,7 +695,7 @@ async fn run(
                         }
                         if let Some(name) = someone_left.filter(|_| phone.alone()) {
                             let text = format!("{name} 님이 나가서 통화가 끝났어요");
-                            finish(&mut call, &mut phone, &window, &remote, text).await;
+                            finish(&mut call, &mut phone, &window, &remote, &faces, text).await;
                             remote_sharing = false;
                         }
                     }
@@ -675,12 +725,14 @@ async fn finish(
     phone: &mut Phone,
     window: &Weak<AppWindow>,
     remote: &RemoteSlot,
+    faces: &Faces,
     why: String,
 ) {
     if let Some((handle, _)) = call.take() {
         handle.hang_up().await;
     }
     remote.clear();
+    faces.clear();
     phone.ended();
     ui(window, move |w| {
         reset_share(w);
@@ -938,15 +990,22 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         }),
         CallEvent::ConnectionLost { name, reason } => ui(window, move |w| {
             // 다시 연결을 시도하므로 칸은 남겨 둔다.
+            camera::set_peer_camera(w, &name, false);
             upsert_peer(w, &name, "다시 연결 중", false);
             w.set_status_text(format!("{name} 님과 연결이 끊겼어요: {reason}").into());
         }),
         // 포워더를 거쳐 오는 화면은 공유한 사람 이름의 RemoteVideo로 따로 오므로 여기서 할 일은 없다.
         CallEvent::RelayPlan { .. } => {}
-        // 얼굴이 나오는 통화 화면이 생기기 전에는 보여 줄 곳이 없다 (#198).
-        CallEvent::RemoteCameraVideo { .. }
-        | CallEvent::RemoteCamera { .. }
-        | CallEvent::CameraStopped { .. } => {}
+        CallEvent::RemoteCameraVideo { .. } => {}
+        CallEvent::RemoteCamera { name, on } => ui(window, move |w| {
+            camera::set_peer_camera(w, &name, on);
+        }),
+        CallEvent::CameraStopped { problem } => ui(window, move |w| {
+            camera::set_mine(w, false);
+            if let Some(problem) = problem {
+                w.set_status_text(camera::stopped_text(&problem).into());
+            }
+        }),
         CallEvent::ServerLost => ui(window, |w| {
             w.set_status_text(
                 "서버가 꺼졌어요. 이어진 통화는 계속되지만 새로 부를 수는 없어요".into(),
@@ -974,6 +1033,7 @@ fn reset_share(w: &AppWindow) {
 }
 
 fn reset_peer(w: &AppWindow) {
+    camera::set_mine(w, false);
     w.set_is_host(false);
     with_peers(w, |model| model.clear());
     w.set_ringing(Default::default());
@@ -985,22 +1045,19 @@ fn reset_peer(w: &AppWindow) {
 pub fn upsert_peer(w: &AppWindow, name: &str, state: &str, connected: bool) {
     let bird = bird_of(w, name).unwrap_or(1);
     with_peers(w, |model| {
-        let item = |sharing, secure| PeerItem {
+        let at = find_peer(model, name);
+        let old = at.and_then(|i| model.row_data(i)).unwrap_or_default();
+        let item = PeerItem {
             name: name.into(),
             bird,
             state_text: state.into(),
             connected,
-            sharing,
-            secure: secure && connected,
+            secure: old.secure && connected,
+            ..old
         };
-        match find_peer(model, name) {
-            Some(i) => {
-                let old = model.row_data(i);
-                let sharing = old.as_ref().map(|p| p.sharing).unwrap_or(false);
-                let secure = old.as_ref().map(|p| p.secure).unwrap_or(false);
-                model.set_row_data(i, item(sharing, secure));
-            }
-            None => model.push(item(false, false)),
+        match at {
+            Some(i) => model.set_row_data(i, item),
+            None => model.push(item),
         }
     });
     refresh_connected(w);
@@ -1054,7 +1111,7 @@ pub fn set_peer_secure(w: &AppWindow, name: &str, secure: bool) {
     });
 }
 
-fn remove_peer(w: &AppWindow, name: &str) {
+pub fn remove_peer(w: &AppWindow, name: &str) {
     with_peers(w, |model| {
         if let Some(i) = find_peer(model, name) {
             model.remove(i);
@@ -1063,19 +1120,21 @@ fn remove_peer(w: &AppWindow, name: &str) {
     refresh_connected(w);
 }
 
-fn find_peer(model: &VecModel<PeerItem>, name: &str) -> Option<usize> {
+pub fn find_peer(model: &VecModel<PeerItem>, name: &str) -> Option<usize> {
     model.iter().position(|p| p.name == name)
 }
 
-fn with_peers(w: &AppWindow, f: impl FnOnce(&VecModel<PeerItem>)) {
+pub fn with_peers(w: &AppWindow, f: impl FnOnce(&VecModel<PeerItem>)) {
     let current = w.get_peers();
     if let Some(model) = current.as_any().downcast_ref::<VecModel<PeerItem>>() {
         f(model);
+        camera::seat(w);
         return;
     }
     let model = std::rc::Rc::new(VecModel::<PeerItem>::default());
     f(&model);
     w.set_peers(model.into());
+    camera::seat(w);
 }
 
 /// 연결된 친구가 한 명이라도 있으면 채팅을 연다. 제목과 암호화 표시도 맞춘다.

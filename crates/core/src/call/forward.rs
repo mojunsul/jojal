@@ -34,6 +34,9 @@ use jojal_protocol::PublicKey;
 
 /// 공유하는 사람이 키프레임을 이보다 자주 만들지 않는다.
 const KEYFRAME_MIN_GAP: Duration = Duration::from_millis(300);
+/// 첫 키프레임이 오지 않으면 이만큼 뒤에 다시 부탁한다. 부탁은 [`KEYFRAME_MIN_GAP`]에 걸려 버려질 수 있고,
+/// 화면은 저절로 키프레임을 만들지 않아서 한 번 빠지면 끝내 넘기지 못한다.
+const KEYFRAME_RETRY: Duration = Duration::from_secs(1);
 /// 포워더가 넘기는 트랙의 키프레임 요청을 이 간격으로 본다.
 const KEYFRAME_POLL: Duration = Duration::from_millis(50);
 
@@ -58,6 +61,17 @@ struct ActiveSink {
 }
 
 impl ForwardSink {
+    /// 첫 키프레임을 아직 못 받았는지.
+    fn is_waiting(&self) -> bool {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.as_ref().is_some_and(|a| a.waiting_key)
+    }
+
+    #[cfg(test)]
+    pub(super) fn on_first_keyframe(&self) {
+        self.active.lock().unwrap().as_mut().unwrap().waiting_key = false;
+    }
+
     /// 탭이 꺼낸 프레임. libwebrtc 스레드에서 불리므로 패닉하면 안 된다.
     fn on_frame(
         &self,
@@ -348,11 +362,17 @@ impl Engine {
             });
             // 넘기는 트랙의 시청자가 키프레임을 원하면 공유하는 사람에게 부탁한다.
             let events = self.pc_tx.clone();
+            let sink = self.forward_sink.clone();
             let keyframe_task = tokio::spawn(async move {
                 let mut tick = tokio::time::interval(KEYFRAME_POLL);
+                let mut asked = Instant::now();
                 loop {
                     tick.tick().await;
-                    if source.take_keyframe_request()
+                    let again = asked.elapsed() >= KEYFRAME_RETRY && sink.is_waiting();
+                    if again {
+                        asked = Instant::now();
+                    }
+                    if (source.take_keyframe_request() || again)
                         && events
                             .send((generation, PcEvent::ForwardKeyFrameWanted))
                             .is_err()
