@@ -403,3 +403,61 @@ fn screen_readers_can_read_and_change_it() {
         assert_eq!(*picked.borrow(), [105, 100, 95, 40, 200]);
     });
 }
+
+/// 8, 그리고 이슈 #214: 버튼 막대가 움직이는 동안에도 소리를 바꿀 수 있다.
+#[test]
+fn it_works_while_the_buttons_are_moving() {
+    on_ui(|| {
+        let w = hearing_in_full();
+        let (picked, on_pick) = log::<i32>();
+        w.on_set_share_volume(on_pick);
+        let row = |w: &AppWindow| {
+            Some(
+                area(
+                    ElementHandle::find_by_element_id(w, "FullBar::row")
+                        .next()
+                        .as_ref()?,
+                )
+                .1,
+            )
+        };
+        let step = Duration::from_millis(10);
+        skip(IDLE);
+        assert_eq!(row(&w), None);
+
+        // 올라오는 중인 버튼을 누른다.
+        move_to(&w, 500.0, 300.0);
+        while row(&w).is_none_or(|y| y > 1000.0) {
+            skip(step);
+        }
+        assert!(row(&w).unwrap() > 962.0, "아직 올라오는 중");
+        click(&w, center(&find(&w, BUTTON)).0, center(&find(&w, BUTTON)).1);
+        assert!(is_open(&w));
+        let at = area(&find(&w, SLIDER));
+        let to = spot(&w, 60.0);
+        press_at(&w, to);
+        let_go(&w, to);
+        assert_eq!(*picked.borrow(), [60]);
+        // 쓰는 동안 버튼은 제자리에 남고, 크기 막대는 버튼을 따라 움직이지 않는다.
+        for _ in 0..10 {
+            skip(Duration::from_secs(1));
+            assert!(is_open(&w) && row(&w) == Some(962.0));
+            assert_eq!(area(&find(&w, SLIDER)), at);
+        }
+
+        // 내려가기 시작하면 함께 닫히고, 내려가는 버튼은 다시 열지 못한다.
+        move_to(&w, 500.0, 300.0);
+        skip(Duration::from_millis(2500));
+        while row(&w).unwrap() < 980.0 {
+            skip(step);
+        }
+        assert!(!is_open(&w));
+        let (x, y) = center(&find(&w, BUTTON));
+        let (position, button) = (LogicalPosition::new(x, y), PointerEventButton::Left);
+        w.window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        let_go(&w, (x, y));
+        assert!(!is_open(&w));
+        assert_eq!(*picked.borrow(), [60]);
+    });
+}

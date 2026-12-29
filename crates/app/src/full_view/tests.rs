@@ -14,9 +14,11 @@ use crate::call::{push_chat, set_peer_sharing, upsert_peer};
 use crate::testing::{find, find_all, log, on_ui, pump, shows, skip, window};
 use crate::{NoticeItem, Theme};
 
+mod motion;
 mod volume;
 
-const IDLE: Duration = Duration::from_millis(3100);
+/// 3초 뒤에 내려가기 시작해서 다 내려갈 때까지
+const IDLE: Duration = Duration::from_millis(3300);
 const NUMBERS: &str = "1920×1080 60fps";
 /// 전체 화면은 친구가 공유할 때만 있으므로, 내 공유 버튼은 늘 막혀 있다 (이슈 #215).
 const SHARE: &str = "화면 공유, 가온 님이 공유하고 있어요";
@@ -59,6 +61,10 @@ fn is_full(w: &AppWindow) -> bool {
 fn press_button(w: &AppWindow, label: &str) {
     find(w, label).invoke_accessible_default_action();
     pump();
+    if label == "전체 화면" {
+        // 버튼 막대가 다 올라올 때까지
+        skip(Duration::from_millis(300));
+    }
 }
 
 fn key(w: &AppWindow, key: impl Into<SharedString>) {
@@ -127,11 +133,15 @@ fn pixels(w: &AppWindow, x: f32, y: f32, width: usize, height: usize) -> Vec<Rgb
         .collect()
 }
 
+/// 버튼 막대가 화면에 있는지. 올라오기 시작한 것도 센다.
 fn bar_is_up(w: &AppWindow) -> bool {
-    let up = find_all(w, "창으로 보기");
-    let up = up.iter().filter(|e| e.computed_opacity() > 0.0).count();
-    assert!(up <= 1);
-    up == 1
+    (0..5).any(|_| {
+        let up = find_all(w, "창으로 보기");
+        let up = up.iter().filter(|e| e.computed_opacity() > 0.0).count();
+        assert!(up <= 1);
+        skip(Duration::from_millis(10));
+        up == 1
+    })
 }
 
 /// 한 칸마다 색이 뒤집히는 그림. 반 픽셀만 밀려도 회색이 된다.
@@ -372,7 +382,7 @@ fn the_buttons_come_with_the_mouse_and_leave_when_it_rests() {
         let (x, y) = center(&find(&w, "끊기"));
         skip(Duration::from_millis(2500));
         assert!(bar_is_up(&w));
-        skip(Duration::from_millis(600));
+        skip(Duration::from_millis(800));
         assert!(!bar_is_up(&w) && w.get_pointer_hidden());
         // 멈춘 마우스 자리로 오는 신호는 움직인 것이 아니다.
         move_to(&w, 300.0, 300.0);
@@ -536,6 +546,7 @@ fn a_message_shows_for_a_moment() {
         assert!(find_all(&w, "가온: 이제 됐다").is_empty());
 
         move_to(&w, 500.0, 500.0);
+        assert!(bar_is_up(&w));
         find(&w, "채팅, 새 말 있음");
         push_chat(&w, "가온", "봐 봐", false);
         pump();

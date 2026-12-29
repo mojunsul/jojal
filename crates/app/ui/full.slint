@@ -19,6 +19,8 @@ export component Float inherits Rectangle {
 }
 
 export component FullBar inherits Rectangle {
+    // 내려가는 중이면 false. 그때는 버튼이 눌리지 않는다.
+    in property <bool> live: true;
     in property <bool> muted;
     in property <bool> sharing;
     in property <bool> in-call;
@@ -113,6 +115,7 @@ export component FullBar inherits Rectangle {
             }
         }
     }
+    if !root.live: TouchArea { }
 }
 
 // 채팅을 접어 둔 동안 온 말
