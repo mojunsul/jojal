@@ -223,6 +223,7 @@ fn escape_and_the_system_both_lead_out() {
         for _ in 0..2 {
             press_button(&w, "채팅");
         }
+        assert!(find_all(&w, "메시지").is_empty());
         key(&w, Key::Escape);
         assert!(!is_full(&w));
 
@@ -396,8 +397,8 @@ fn the_keyboard_finds_the_buttons_too() {
         // 탭으로 옮겨 다니는 동안에는 남아 있다.
         for _ in 0..4 {
             skip(Duration::from_secs(2));
-            key(&w, Key::Tab);
             assert!(bar_is_up(&w));
+            key(&w, Key::Tab);
         }
         // 버튼에 가 있다가 숨으면, 안 보이는 버튼이 눌리지 않는다.
         skip(IDLE);
