@@ -53,4 +53,12 @@ fn the_window_fills_the_monitor_and_comes_back() {
         assert_eq!(v["during"], v["monitor"], "모니터를 다 채운다");
     }
     assert_eq!(v["after"], v["before"], "크기와 자리가 돌아온다");
+    assert_eq!(
+        v["maximized"][1], v["maximized"][0],
+        "최대화한 창도 그대로 돌아온다"
+    );
+    assert_eq!(
+        v["after_system"], v["maximized"][0],
+        "운영체제로 나와도 그대로 돌아온다"
+    );
 }

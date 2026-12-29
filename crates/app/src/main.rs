@@ -697,7 +697,7 @@ fn run_bench(
         .map(|v| full_view::Visit::start(window, v == View::Full));
     let warmup = match args.view {
         // 조작 버튼이 사라진 뒤부터 잰다.
-        Some(_) => Duration::from_secs(5),
+        Some(_) => Duration::from_secs(7),
         None => WARMUP,
     };
 

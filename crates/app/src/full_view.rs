@@ -93,8 +93,12 @@ pub struct Visited {
     entered: bool,
     buttons_hidden: bool,
     left: bool,
+    /// 최대화한 창에서 들어가기 전과, 버튼으로 나온 뒤
+    maximized: [Option<Frame>; 2],
     /// 다시 들어간 뒤 운영체제가 창을 줄였을 때 앱도 나왔는지
     followed_the_system: bool,
+    /// 그때의 창
+    after_system: Option<Frame>,
 }
 
 /// 창이 뜨거나 바뀐 뒤 자리잡을 때까지. Mac은 전체 화면으로 바뀌는 데 1초쯤 걸린다.
@@ -106,6 +110,22 @@ fn frame(w: &AppWindow) -> Option<Frame> {
         .with_winit_window(|win| win.outer_position().ok())
         .flatten()
         .map(|at| (at.x, at.y, size.width, size.height))
+}
+
+/// 화면보다 큰 창은 운영체제가 줄여 두었다가 되돌리므로, 먼저 화면 안에 넉넉히 들어오게 한다.
+fn fit_the_monitor(w: &AppWindow) {
+    let Some(Some(monitor)) = w.window().with_winit_window(|win| win.current_monitor()) else {
+        return;
+    };
+    let size = w.window().size();
+    let room = monitor.size();
+    let (width, height) = (room.width * 4 / 5, room.height * 3 / 4);
+    if size.width > width || size.height > height {
+        w.window().set_size(slint::PhysicalSize::new(
+            size.width.min(width),
+            size.height.min(height),
+        ));
+    }
 }
 
 fn is_out(w: &AppWindow) -> bool {
@@ -127,7 +147,13 @@ impl Visit {
         w.set_remote_sharing(true);
         let before = Rc::new(Cell::new(None));
         let (weak, seen) = (w.as_weak(), before.clone());
+        let first = w.as_weak();
         slint::Timer::single_shot(SETTLE, move || {
+            if let Some(w) = first.upgrade() {
+                fit_the_monitor(&w);
+            }
+        });
+        slint::Timer::single_shot(SETTLE * 2, move || {
             if let Some(w) = weak.upgrade() {
                 seen.set(frame(&w));
                 if full {
@@ -150,6 +176,14 @@ impl Visit {
         w.invoke_close_full();
         settle()?;
         let (after, left) = (frame(w), is_out(w));
+        w.window().set_maximized(true);
+        settle()?;
+        let largest = frame(w);
+        w.invoke_open_full();
+        settle()?;
+        w.invoke_close_full();
+        settle()?;
+        let maximized = [largest, frame(w)];
         w.invoke_open_full();
         settle()?;
         let again = w.get_full_view();
@@ -163,6 +197,8 @@ impl Visit {
             entered,
             buttons_hidden,
             left,
+            maximized,
+            after_system: frame(w),
             followed_the_system: again && is_out(w),
         })
     }
