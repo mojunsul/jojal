@@ -19,6 +19,7 @@ import { ChatPanel } from "chat.slint";
 import { TalkPanel } from "talk.slint";
 import { CallControls } from "controls.slint";
 import { CallToast } from "toast.slint";
+import { VolumePanel } from "volume.slint";
 import { FullBar, Said, CallCard } from "full.slint";
 import { Heads, Numbers, SharePicker } from "share.slint";
 
@@ -68,6 +69,7 @@ export component AppWindow inherits Window {
     private property <bool> chat-was-open;
     changed remote-sharing => {
         Theme.watching = root.remote-sharing;
+        root.volume-open = false;
         if root.remote-sharing {
             root.chat-was-open = root.chat-open;
             root.chat-open = false;
@@ -219,6 +221,32 @@ export component AppWindow inherits Window {
     out property <string> share-why-not: root.remote-sharing && !root.sharing ? root.remote-sharer + " 님이 공유하고 있어요" : "";
     in property <image> remote-frame;
     in property <string> share-stats;
+    // ── 공유 소리 크기 (이슈 #209) ──
+    // 친구 화면과 함께 소리가 오는지
+    in property <bool> share-has-sound;
+    // 나에게 들리는 공유 소리의 크기 (%). 100이 보낸 그대로다.
+    in-out property <int> share-volume: 100;
+    callback set-share-volume(int);
+    private property <int> volume-kept: 100;
+    in-out property <bool> volume-open;
+    // 마우스가 막대를 만지고 있는지
+    private property <bool> volume-busy;
+    // 전체 화면에서 공유 소리 버튼의 가운데
+    private property <length> volume-at;
+    changed share-has-sound => { root.volume-open = false; }
+    changed volume-open => {
+        root.volume-busy = false;
+        // 사라진 막대에 키보드가 남아 있지 않게 한다.
+        if root.volume-open { root.wake(); } else { keys.focus(); }
+    }
+    function pick-volume(asked: int) {
+        root.wake();
+        let to = clamp(asked, 0, 200);
+        if to != root.share-volume {
+            root.share-volume = to;
+            root.set-share-volume(to);
+        }
+    }
     in-out property <bool> show-share-stats: true;
     // 신호가 약해서 화질을 낮췄다는 안내 (숫자 보기를 꺼도 아래 막대 왼쪽에 보인다)
     in property <string> send-weak;
@@ -245,6 +273,7 @@ export component AppWindow inherits Window {
 
     public function open-full() {
         if root.remote-sharing && !root.full-view {
+            root.volume-open = false;
             root.was-full-screen = root.full-screen;
             root.bar-hover = false;
             root.bar-focus = false;
@@ -259,6 +288,7 @@ export component AppWindow inherits Window {
         if root.full-view {
             root.full-view = false;
             root.said-shown = false;
+            root.volume-open = false;
             if !root.was-full-screen { root.full-screen = false; }
             root.full-view-changed();
         }
@@ -285,10 +315,11 @@ export component AppWindow inherits Window {
         interval: 3s;
         running: false;
         triggered => {
-            if !root.bar-hover && !root.share-picker-open {
+            if !root.bar-hover && !root.volume-busy && !root.share-picker-open {
                 // 사라진 버튼에 키보드가 남아 있지 않게 한다.
                 if root.bar-focus { keys.focus(); }
                 root.bar-focus = false;
+                root.volume-open = false;
                 root.awake = false;
                 self.stop();
             }
@@ -524,6 +555,7 @@ export component AppWindow inherits Window {
                     double-clicked => {
                         if root.full-view { root.close-full(); } else { root.open-full(); }
                     }
+                    clicked => { root.volume-open = false; }
                     pointer-event(e) => { if e.kind == PointerEventKind.down { root.wake(); } }
                     changed mouse-x => { root.wake(); }
                     changed mouse-y => { root.wake(); }
@@ -535,6 +567,10 @@ export component AppWindow inherits Window {
                             reject
                         }
                         key-pressed(e) => {
+                            if root.volume-open && e.text == Key.Escape {
+                                root.volume-open = false;
+                                return accept;
+                            }
                             if root.full-view && e.text == Key.Escape {
                                 root.close-full();
                                 return accept;
@@ -672,6 +708,10 @@ export component AppWindow inherits Window {
                             answer(id, yes) => { root.answer-call(id, yes); }
                         }
                         if root.full-view && root.awake: FullBar {
+                            has-sound: root.share-has-sound;
+                            volume: root.share-volume;
+                            volume-open: root.volume-open;
+                            toggle-volume => { root.volume-open = !root.volume-open; }
                             x: (parent.width - self.width) / 2;
                             y: parent.height - self.height - 52px;
                             muted: root.muted;
@@ -683,6 +723,8 @@ export component AppWindow inherits Window {
                             chat-unread: root.chat-unread;
                             changed has-hover => { root.bar-hover = self.has-hover; }
                             changed has-focus => { root.bar-focus = self.has-focus; }
+                            init => { root.volume-at = self.x + self.volume-x; }
+                            changed volume-x => { root.volume-at = self.x + self.volume-x; }
                             toggle-mute => {
                                 root.muted = !root.muted;
                                 root.set-muted(root.muted);
@@ -692,10 +734,24 @@ export component AppWindow inherits Window {
                             toggle-chat => { root.chat-open = !root.chat-open; }
                             leave-full => { root.close-full(); }
                         }
+                        // 공유 소리 버튼 위에 뜬다.
+                        if root.volume-open: VolumePanel {
+                            x: root.full-view ? root.volume-at - self.width / 2 : parent.width - self.width - 16px;
+                            y: parent.height - self.height - (root.full-view ? 128px : 10px);
+                            value: root.share-volume;
+                            kept <=> root.volume-kept;
+                            init => { self.focus(); }
+                            changed busy => { root.volume-busy = self.busy; }
+                            picked(v) => { root.pick-volume(v); }
+                        }
                     }
                 }
             }
             if root.busy && !root.full-view: CallControls {
+                has-sound: root.share-has-sound;
+                volume: root.share-volume;
+                volume-open: root.volume-open;
+                toggle-volume => { root.volume-open = !root.volume-open; }
                 note: root.note-shown ? root.status-text : "";
                 secure: root.all-secure;
                 muted: root.muted;

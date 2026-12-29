@@ -6,6 +6,7 @@
 //!   GPU에서 바꾼다 ([`crate::gpu_video`]).
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -248,6 +249,8 @@ pub struct RemoteSlot {
     window: Weak<AppWindow>,
     /// 공유 중이라 화면에 나오는 친구
     sharer: Mutex<Option<String>>,
+    /// 소리 없이 공유한다고 알려 온 친구들
+    silent: Mutex<HashSet<String>>,
 }
 
 impl RemoteSlot {
@@ -258,6 +261,7 @@ impl RemoteSlot {
             gpu: AtomicBool::new(false),
             window,
             sharer: Mutex::new(None),
+            silent: Mutex::default(),
         })
     }
 
@@ -266,9 +270,30 @@ impl RemoteSlot {
         let mut s = self.sharer.lock().unwrap_or_else(|e| e.into_inner());
         if sharing {
             *s = Some(name.to_owned());
-        } else if s.as_deref() == Some(name) {
-            *s = None;
+        } else {
+            if s.as_deref() == Some(name) {
+                *s = None;
+            }
+            self.set_sound(name, true);
         }
+    }
+
+    /// 친구가 화면과 함께 소리를 보내는지 알려 왔다. 공유를 시작하기 바로 전에 올 수 있다.
+    pub fn set_sound(&self, name: &str, on: bool) {
+        let mut silent = self.silent.lock().unwrap_or_else(|e| e.into_inner());
+        if on {
+            silent.remove(name);
+        } else {
+            silent.insert(name.to_owned());
+        }
+    }
+
+    /// 보고 있는 화면에 소리가 있는지
+    pub fn has_sound(&self) -> bool {
+        self.sharer().is_some_and(|name| {
+            let silent = self.silent.lock().unwrap_or_else(|e| e.into_inner());
+            !silent.contains(&name)
+        })
     }
 
     /// 지금 화면에 보여 줄 친구.
@@ -281,6 +306,10 @@ impl RemoteSlot {
 
     pub fn clear(&self) {
         self.sharer.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.silent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     fn submit(self: &Arc<Self>, picture: impl Into<Picture>) {
@@ -533,6 +562,33 @@ mod tests {
         slot.set_sharing("나", true);
         slot.clear();
         assert_eq!(slot.sharer(), None);
+    }
+
+    /// 공유 소리 크기 4 (이슈 #209)
+    #[test]
+    fn it_knows_whether_any_share_has_sound() {
+        let slot = RemoteSlot::new(Weak::default());
+        assert!(!slot.has_sound());
+        slot.set_sharing("가", true);
+        assert!(slot.has_sound(), "알려 주지 않는 옛 앱");
+        slot.set_sound("가", false);
+        assert!(!slot.has_sound());
+        slot.set_sound("가", true);
+        assert!(slot.has_sound(), "도중에 켰다");
+        slot.set_sound("가", false);
+        slot.set_sharing("가", false);
+        slot.set_sharing("가", true);
+        assert!(slot.has_sound(), "새 공유는 새로 안다");
+        // 다음 사람은 앞사람과 따로 안다.
+        slot.set_sharing("가", false);
+        slot.set_sound("나", false);
+        assert!(!slot.has_sound(), "아직 공유하지 않는다");
+        slot.set_sharing("나", true);
+        assert!(!slot.has_sound());
+        slot.clear();
+        assert!(!slot.has_sound());
+        slot.set_sharing("나", true);
+        assert!(slot.has_sound());
     }
 
     #[test]

@@ -541,6 +541,11 @@ pub struct CallStats {
     pub network: Option<String>,
     /// 받는 쪽이 알려 준 내 화면의 손실률 (%)
     pub loss_pct: Option<f64>,
+    /// 지난번에 읽은 뒤로 이 친구의 목소리가 나에게 들린 크기 (0.0~1.0). libwebrtc가
+    /// 10ms마다 잰 가장 큰 값의 평균이다.
+    pub voice_level: Option<f64>,
+    /// 이 친구의 공유 소리가 나에게 들린 크기. 공유 소리 크기를 바꾸면 따라 바뀐다.
+    pub share_level: Option<f64>,
 }
 
 impl CallStats {
@@ -623,6 +628,9 @@ impl CallStats {
             r.decoder,
             if r.hardware { "(하드웨어)" } else { "" }
         );
+        if let Some(level) = self.share_level {
+            line.push_str(&format!(", 소리 {level:.2}"));
+        }
         if r.freezes > 0 || r.frames_dropped > 0 {
             line.push_str(&format!(
                 ", 멈춤 {}번, 버린 프레임 {}",
@@ -651,6 +659,39 @@ pub(crate) struct StatsHistory {
     /// 보내는 영상 스트림별로 지금까지 압축한 장 수, 걸린 시간 합(초), 양자화 값 합
     encoded: std::collections::HashMap<String, (u32, f64, u64)>,
     recv: Option<(i64, u64)>,
+    /// 받는 소리 스트림별로 지금까지 들린 소리의 세기 합과 시간(초)
+    heard: std::collections::HashMap<String, (f64, f64)>,
+}
+
+/// 지난번에 읽은 뒤로 들린 (목소리, 공유 소리)의 크기. `share`는 공유 소리 트랙의 이름이다.
+pub(crate) fn heard_levels(
+    stats: &[RtcStats],
+    share: Option<&str>,
+    history: &mut StatsHistory,
+) -> (Option<f64>, Option<f64>) {
+    let mut out = (None, None);
+    for s in stats {
+        let RtcStats::InboundRtp(i) = s else { continue };
+        if i.stream.kind != "audio" {
+            continue;
+        }
+        let (id, sound) = (&i.rtc.id, &i.inbound);
+        let now = (sound.total_audio_energy, sound.total_samples_duration);
+        let before = history.heard.insert(id.clone(), now).unwrap_or_default();
+        let level = heard_level(before, now);
+        if share == Some(sound.track_identifier.as_str()) {
+            out.1 = level;
+        } else {
+            out.0 = level;
+        }
+    }
+    out
+}
+
+/// 두 번 읽은 사이에 들린 소리의 평균 크기 (0.0~1.0). 그사이 들은 시간이 없으면 `None`.
+fn heard_level(before: (f64, f64), now: (f64, f64)) -> Option<f64> {
+    let (energy, secs) = (now.0 - before.0, now.1 - before.1);
+    (energy >= 0.0 && secs > 0.0).then(|| (energy / secs).sqrt())
 }
 
 /// 비트레이트를 계산하려고 기억해 두는 지난 측정.
@@ -1646,6 +1687,10 @@ mod tests {
             "2x0 0fps 0.00Mbps (목표 0.00Mbps) H264 VT(하드웨어)"
         );
         assert_eq!(s.recv_line().unwrap(), "2x0 0fps 0.00Mbps VP8 D");
+        // 공유 소리가 들리는 크기도 로그로 볼 수 있다.
+        s.share_level = Some(0.154);
+        assert_eq!(s.recv_line().unwrap(), "2x0 0fps 0.00Mbps VP8 D, 소리 0.15");
+        s.share_level = None;
         for (freezes, dropped) in [(1, 0), (0, 1)] {
             let r = s.video_recv.as_mut().unwrap();
             (r.freezes, r.frames_dropped) = (freezes, dropped);

@@ -12,6 +12,8 @@ export component BarBtn inherits Rectangle {
     in property <bool> dot;
     out property <bool> has-focus: focus.has-focus;
     in property <bool> on;
+    // 이 버튼이 연 것이 떠 있는지
+    in property <bool> held;
     in property <bool> enabled: true;
     // 지금 누를 수 없는 까닭. 있으면 눌리지 않고, 가리키면 버튼 위에 보인다.
     in property <string> why-not;
@@ -20,7 +22,7 @@ export component BarBtn inherits Rectangle {
     width: 76px;
     height: 50px;
     border-radius: 8px;
-    background: root.on ? Theme.ink : area.has-hover && root.can ? Theme.hover : transparent;
+    background: root.on ? Theme.ink : root.held || (area.has-hover && root.can) ? Theme.hover : transparent;
     accessible-role: button;
     accessible-label: root.why-not == "" ? root.label : root.label + ", " + root.why-not;
     accessible-enabled: root.can;
@@ -87,6 +89,14 @@ export component BarBtn inherits Rectangle {
     }
 }
 
+// 친구 화면과 함께 오는 소리의 크기 막대(volume.slint)를 여는 버튼
+export component VolumeBtn inherits BarBtn {
+    in property <int> value;
+    icon: root.value == 0 ? @image-url("icons/sound-off.svg") : @image-url("icons/sound.svg");
+    text: "공유 소리";
+    label: root.value == 0 ? "공유 소리, 꺼짐" : "공유 소리";
+}
+
 export component CallControls inherits Rectangle {
     // 잠깐 보여 줄 말. 없으면 암호화 표시가 보인다.
     in property <string> note;
@@ -103,6 +113,13 @@ export component CallControls inherits Rectangle {
     in property <string> share-why-not;
     // 전체 화면으로 볼 친구 화면이 있는지
     in property <bool> watching;
+    // 그 화면과 함께 소리가 오는지, 그 크기, 크기 막대가 열려 있는지
+    in property <bool> has-sound;
+    in property <int> volume;
+    in property <bool> volume-open;
+    // 오른쪽 버튼들이 쓰는 폭
+    private property <length> right: !root.watching ? 0px : root.has-sound ? 176px : 96px;
+    callback toggle-volume();
     callback open-full();
     callback toggle-mute();
     callback toggle-share();
@@ -168,7 +185,8 @@ export component CallControls inherits Rectangle {
                     width: 12px;
                 }
             }
-            Text {
+            // 창이 좁으면 자물쇠만 보인다.
+            if root.note != "" || middle.x >= 110px: Text {
                 text: root.note != "" ? root.note : "암호화된 통화";
                 color: Theme.sub;
                 font-size: Theme.small;
@@ -180,7 +198,7 @@ export component CallControls inherits Rectangle {
         }
     }
     middle := HorizontalLayout {
-        x: (parent.width - self.width) / 2;
+        x: min((parent.width - self.width) / 2, parent.width - self.width - root.right);
         width: self.preferred-width;
         spacing: 4px;
         VerticalLayout {
@@ -218,6 +236,12 @@ export component CallControls inherits Rectangle {
                 clicked => { root.hang-up(); }
             }
         }
+    }
+    if root.watching && root.has-sound: VolumeBtn {
+        x: parent.width - self.width * 2 - 20px;
+        value: root.volume;
+        held: root.volume-open;
+        clicked => { root.toggle-volume(); }
     }
     if root.watching: BarBtn {
         x: parent.width - self.width - 16px;

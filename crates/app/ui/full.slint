@@ -4,11 +4,11 @@ import { Theme } from "theme.slint";
 import { Head } from "birds.slint";
 import { Btn, BtnKind } from "widgets.slint";
 import { ChatLine, NoticeItem } from "data.slint";
-import { BarBtn } from "controls.slint";
+import { BarBtn, VolumeBtn } from "controls.slint";
 import { CallRows } from "toast.slint";
 
 // 떠 있는 것들의 바탕. 아래 화면이 밝든 어둡든 테두리와 그림자로 구별된다.
-component Float inherits Rectangle {
+export component Float inherits Rectangle {
     background: Theme.float;
     border-radius: 12px;
     border-width: 1px;
@@ -26,14 +26,22 @@ export component FullBar inherits Rectangle {
     in property <string> share-why-not;
     in property <bool> chat-open;
     in property <bool> chat-unread;
+    // 친구 화면과 함께 소리가 오는지, 그 크기, 크기 막대가 열려 있는지
+    in property <bool> has-sound;
+    in property <int> volume;
+    in property <bool> volume-open;
+    // 공유 소리 버튼의 가운데
+    out property <length> volume-x: root.width - 8px - 76px * 2.5 - 4px * 2;
     // 마우스가 버튼들 위에 있는지
     out property <bool> has-hover: hover.has-hover;
     // 키보드로 버튼 하나를 골라 두었는지
-    out property <bool> has-focus: mute.has-focus || share.has-focus || stop.has-focus || chat.has-focus || leave.has-focus;
+    out property <bool> has-focus: mute.has-focus || share.has-focus || stop.has-focus || chat.has-focus || leave.has-focus || root.volume-focus;
+    private property <bool> volume-focus;
     callback toggle-mute();
     callback toggle-share();
     callback hang-up();
     callback toggle-chat();
+    callback toggle-volume();
     callback leave-full();
 
     width: all.preferred-width;
@@ -82,6 +90,12 @@ export component FullBar inherits Rectangle {
                         height: 36px;
                         background: Theme.ctl-line;
                     }
+                }
+                if root.has-sound: VolumeBtn {
+                    value: root.volume;
+                    held: root.volume-open;
+                    changed has-focus => { root.volume-focus = self.has-focus; }
+                    clicked => { root.toggle-volume(); }
                 }
                 chat := BarBtn {
                     icon: @image-url("icons/chat.svg");

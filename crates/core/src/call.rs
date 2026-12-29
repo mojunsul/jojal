@@ -53,8 +53,8 @@ use crate::capture::{CaptureConfig, CaptureEvent, CaptureSnapshot, CaptureTarget
 use crate::media_key::{encode_hex, MediaEncryption, MediaKeys};
 use crate::profile::{Friend, Friends};
 use crate::quality::{
-    encoder_info_from, receiver_video_codecs, screen_codecs, summarize, CallStats, EncoderInfo,
-    ShareQuality, ShareSettings, StatsHistory,
+    encoder_info_from, heard_levels, receiver_video_codecs, screen_codecs, summarize, CallStats,
+    EncoderInfo, ShareQuality, ShareSettings, StatsHistory,
 };
 use crate::weak_signal::{Ladder, Sample};
 mod forward;
@@ -73,6 +73,8 @@ pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u32 = 1;
 /// 오디오 프레임 하나의 길이(10ms)에 들어가는 샘플 수.
 pub const AUDIO_FRAME_SAMPLES: usize = (AUDIO_SAMPLE_RATE / 100) as usize;
+/// 공유 소리를 보낸 것의 몇 배까지 키울 수 있는지 ([`CallHandle::set_share_volume`]).
+pub const MAX_SHARE_VOLUME: f32 = 2.0;
 
 /// 데이터 채널 메시지 최대 크기 (채팅 한 줄).
 const MAX_CHAT_BYTES: usize = 4 * 1024;
@@ -168,6 +170,9 @@ pub enum CallEvent {
     RemoteVideo { name: String, video: RemoteVideo },
     /// 친구가 화면 공유를 켜거나 끔. 한 통화에서 한 사람만 공유하므로, 켠 사람은 늘 한 명뿐이다.
     RemoteShare { name: String, sharing: bool },
+    /// 친구가 화면과 함께 소리를 보내는지. 공유가 시작될 때는 [`CallEvent::RemoteShare`]보다 먼저 온다.
+    /// 옛 앱은 알려 주지 않으므로, 이 알림이 없으면 소리가 있을 수 있다.
+    RemoteShareSound { name: String, on: bool },
     /// 내 화면 공유의 첫 화면을 찍음
     ShareStarted { width: u32, height: u32 },
     /// 내 화면 공유 크기가 바뀜 (창 크기를 바꾸는 등)
@@ -270,6 +275,8 @@ enum Command {
         /// macOS 고르기 화면을 띄우는지. 고르는 동안은 아직 공유가 아니라서, 첫 화면을 찍은 뒤에 알린다.
         picking: bool,
     },
+    /// 받은 공유 소리를 얼마나 크게 들을지
+    SetShareVolume(f32),
     /// 내 화면 공유가 켜지거나 꺼짐 (상대에게 알리기)
     ShareChanged {
         sharing: bool,
@@ -308,6 +315,16 @@ impl CallHandle {
     pub fn set_muted(&self, muted: bool) -> Result<()> {
         self.commands
             .send(Command::SetMuted(muted))
+            .map_err(|_| anyhow!("통화가 이미 끝남"))
+    }
+
+    /// 친구들이 화면과 함께 보내는 소리를 나에게 얼마나 크게 들려줄지. 1.0은 보낸 그대로, 0.0은 안 들림,
+    /// 2.0([`MAX_SHARE_VOLUME`])은 두 배다. 목소리와 다른 사람에게 들리는 것은 그대로다.
+    ///
+    /// 이 통화 동안 남는다. 나중에 공유를 시작한 사람과 다시 이어진 사람에게도 쓴다.
+    pub fn set_share_volume(&self, volume: f32) -> Result<()> {
+        self.commands
+            .send(Command::SetShareVolume(volume))
             .map_err(|_| anyhow!("통화가 이미 끝남"))
     }
 
@@ -730,6 +747,8 @@ struct Session {
     video_sender: Option<RtpSender>,
     /// 화면 공유 소리를 보내는 자리 (비트레이트 상한을 정할 때 쓴다)
     share_audio_sender: Option<RtpSender>,
+    /// 이 친구가 화면과 함께 보내는 소리 (들려줄 크기를 바꿀 때 쓴다)
+    share_audio: Option<RtcAudioTrack>,
     /// 상대 화면 영상 자리를 이미 UI에 넘겼는지
     remote_video_sent: bool,
     /// 비트레이트 계산용 지난 통계
@@ -820,6 +839,8 @@ struct Engine {
     share: Arc<LocalShare>,
     /// 상대들에게 알린 내 공유 상태
     sharing: bool,
+    /// 상대들에게 알린, 내 공유가 소리와 함께 가는지 (공유 중이 아니면 `None`)
+    share_sound: Option<bool>,
     /// 내 공유 fps (보내는 최대 프레임 수)
     share_fps: u32,
     share_settings: ShareSettings,
@@ -846,6 +867,10 @@ struct Engine {
     picking: bool,
     /// 이번 캡처는 끝났다. 캡처가 끝나기 전에 남긴 알림이 늦게 와도 따르지 않는다.
     share_over: bool,
+    /// 친구가 알려 준, 그 친구의 공유가 소리와 함께 오는지
+    remote_share_sound: HashMap<PublicKey, bool>,
+    /// 받은 공유 소리를 나에게 들려줄 크기
+    share_volume: f32,
     /// 내가 공유할 때 포워딩 계획
     planner: Planner<PublicKey>,
     /// 공유를 시작한 시각
@@ -963,6 +988,9 @@ impl Engine {
             shown_sharer: None,
             picking: false,
             share_over: false,
+            share_sound: None,
+            remote_share_sound: HashMap::new(),
+            share_volume: 1.0,
             planner: Planner::new(),
             share_started: None,
             remote_plans: HashMap::new(),
@@ -1057,6 +1085,7 @@ impl Engine {
                     match cmd {
                         Some(Command::SendText(text)) => self.send_text(&text),
                         Some(Command::SetMuted(muted)) => self.set_muted(muted),
+                        Some(Command::SetShareVolume(volume)) => self.set_share_volume(volume),
                         Some(Command::ShareOpening { picking }) => self.on_share_opening(picking),
                         Some(Command::ShareChanged { sharing: true, fps, .. }) => {
                             self.on_share_opened(fps)
@@ -2188,7 +2217,13 @@ impl Engine {
         for (peer, pc) in peers {
             let stats = match pc.get_stats().await {
                 Ok(raw) => match self.sessions.get_mut(&peer) {
-                    Some(s) => summarize(&raw, &mut s.stats_history),
+                    Some(s) => {
+                        let share = s.share_audio.as_ref().map(|t| t.id());
+                        let mut stats = summarize(&raw, &mut s.stats_history);
+                        (stats.voice_level, stats.share_level) =
+                            heard_levels(&raw, share.as_deref(), &mut s.stats_history);
+                        stats
+                    }
                     None => continue,
                 },
                 Err(e) => {
@@ -2208,6 +2243,11 @@ impl Engine {
 
     /// 내 공유 상태가 바뀌었을 때: 모두에게 알리고, 멈췄으면 UI에 알린다.
     fn on_share_changed(&mut self, sharing: bool, reason: Option<String>) {
+        if sharing {
+            self.tell_share_sound(self.share.has_audio());
+        } else {
+            self.share_sound = None;
+        }
         if self.sharing == sharing {
             return;
         }
@@ -2317,6 +2357,7 @@ impl Engine {
             self.turn.start(peer, since, now_ms());
         } else {
             self.turn.stop(&peer);
+            self.remote_share_sound.remove(&peer);
             self.remote_plans.remove(&peer);
             self.on_sharer_gone(peer);
         }
@@ -2347,6 +2388,9 @@ impl Engine {
             self.share.set_taken_by(shown.map(|k| self.name(&k)));
             for (who, sharing) in [(before, false), (shown, true)] {
                 if let Some(k) = who {
+                    if sharing {
+                        self.emit_share_sound(k);
+                    }
                     let name = self.name(&k);
                     self.emit(CallEvent::RemoteShare { name, sharing });
                 }
@@ -2362,8 +2406,30 @@ impl Engine {
         self.give_way(winner);
     }
 
+    /// 화면에 보여 줄 친구의 공유에 소리가 있는지 알린다. 옛 앱은 알려 주지 않으므로 그때는 말이 없다.
+    fn emit_share_sound(&self, peer: PublicKey) {
+        if let Some(&on) = self.remote_share_sound.get(&peer) {
+            let name = self.name(&peer);
+            self.emit(CallEvent::RemoteShareSound { name, on });
+        }
+    }
+
+    /// 내 공유가 소리와 함께 가는지 모두에게 알린다. 알린 것과 같으면 다시 알리지 않는다.
+    fn tell_share_sound(&mut self, on: bool) {
+        if self.share_sound == Some(on) {
+            return;
+        }
+        self.share_sound = Some(on);
+        for peer in self.sessions.keys() {
+            self.send_control(peer, &ControlMessage::ShareSound { on });
+        }
+    }
+
     /// 공유 소리(컴퓨터 소리)를 녹음하지 못함. 화면은 그대로 보낸다.
     fn on_share_audio_problem(&mut self, reason: String) {
+        if self.share_sound.is_some() {
+            self.tell_share_sound(false);
+        }
         self.emit(CallEvent::Warning(format!(
             "컴퓨터 소리는 보내지 못해요 ({reason}). 화면만 공유해요."
         )));
@@ -2417,6 +2483,21 @@ impl Engine {
         }
         if let Err(e) = dc.send(&msg.encode(), true) {
             log::warn!("제어 메시지 보내기 실패: {e:?}");
+        }
+    }
+
+    /// 받은 공유 소리의 크기를 바꾼다. 지금 이어진 모두에게, 그리고 앞으로 이어질 사람에게도 쓴다.
+    fn set_share_volume(&mut self, volume: f32) {
+        if volume.is_nan() {
+            return;
+        }
+        self.share_volume = volume.clamp(0.0, MAX_SHARE_VOLUME);
+        for track in self
+            .sessions
+            .values()
+            .filter_map(|s| s.share_audio.as_ref())
+        {
+            track.set_volume(self.share_volume.into());
         }
     }
 
@@ -2493,6 +2574,7 @@ impl Engine {
                 local_track: None,
                 video_sender: None,
                 share_audio_sender: None,
+                share_audio: None,
                 remote_video_sent: false,
                 stats_history: StatsHistory::default(),
                 ladder: None,
@@ -2699,6 +2781,9 @@ impl Engine {
                 self.rekey = true;
                 // 연결 전에 공유를 시작했을 수 있으니 지금 상태를 알려 준다.
                 if self.sharing {
+                    if let Some(on) = self.share_sound {
+                        self.send_control(&peer, &ControlMessage::ShareSound { on });
+                    }
                     self.send_control(&peer, &self.share_message());
                 }
                 if let Some((up, _)) = self.announced_uplink {
@@ -2717,6 +2802,12 @@ impl Engine {
                     self.on_remote_share(peer, sharing, since)
                 }
                 Some(ControlMessage::ShareBusy { key, since }) => self.on_share_busy(&key, since),
+                Some(ControlMessage::ShareSound { on }) => {
+                    self.remote_share_sound.insert(peer, on);
+                    if self.shown_sharer == Some(peer) {
+                        self.emit_share_sound(peer);
+                    }
+                }
                 Some(ControlMessage::Uplink {
                     bps,
                     basis,
@@ -2788,6 +2879,12 @@ impl Engine {
             }
             PcEvent::Track { track, share } => match track {
                 MediaStreamTrack::Audio(audio) => {
+                    if share {
+                        audio.set_volume(self.share_volume.into());
+                        if let Some(s) = self.sessions.get_mut(&peer) {
+                            s.share_audio = Some(audio.clone());
+                        }
+                    }
                     if let EngineAudio::Synthetic(_) = &self.audio {
                         let stream = NativeAudioStream::new(
                             audio,
@@ -2859,6 +2956,7 @@ impl Engine {
             self.peer_uplinks.remove(peer);
             self.peer_turn.remove(peer);
             self.turn.stop(peer);
+            self.remote_share_sound.remove(peer);
             self.remote_plans.remove(peer);
             if let Some(dc) = &s.data_channel {
                 dc.close();

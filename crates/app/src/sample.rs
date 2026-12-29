@@ -63,6 +63,10 @@ pub enum Sample {
     FullChat,
     /// 전체 화면에서 말과 전화가 옴
     FullCall,
+    /// 친구 화면을 보며 공유 소리 크기 막대를 엶
+    WatchVolume,
+    /// 전체 화면에서 공유 소리 크기 막대를 엶
+    FullVolume,
     /// 내 신호가 약해서 낮춰 보내며 공유
     ShareWeak,
     /// 전화가 옴 (작은 창은 4초 뒤에 뜬다)
@@ -92,6 +96,8 @@ impl Sample {
             | Self::FullQuiet
             | Self::FullChat
             | Self::FullCall
+            | Self::WatchVolume
+            | Self::FullVolume
             | Self::ShareWeak => &["지우", "harin", "민재", "도윤"],
             Self::CallOne => &["지우"],
             Self::TalkInCall => &["harin", "민재"],
@@ -109,6 +115,7 @@ impl Sample {
                 | Self::FullChat
                 | Self::FullCall
                 | Self::FullTaken
+                | Self::FullVolume
         )
     }
 }
@@ -311,7 +318,11 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
         if sample.full()
             || matches!(
                 sample,
-                Sample::Watch | Sample::WatchAll | Sample::WatchWeak | Sample::WatchTaken
+                Sample::Watch
+                    | Sample::WatchAll
+                    | Sample::WatchWeak
+                    | Sample::WatchTaken
+                    | Sample::WatchVolume
             )
         {
             call::set_peer_sharing(w, "지우", true);
@@ -319,6 +330,17 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
             w.set_remote_frame(screen_picture(sample == Sample::FullDark)?);
             w.set_share_stats("1920×1080 60fps".into());
             w.set_remote_sharing(true);
+            w.set_share_has_sound(true);
+        }
+        if sample == Sample::WatchVolume {
+            w.set_share_volume(60);
+            // 화면을 보기 시작하면 닫히므로 그 뒤에 연다.
+            let weak = w.as_weak();
+            slint::Timer::single_shot(Duration::from_millis(100), move || {
+                if let Some(w) = weak.upgrade() {
+                    w.set_volume_open(true);
+                }
+            });
         }
         if matches!(sample, Sample::WatchTaken | Sample::FullTaken) {
             point_at_share(w.as_weak());
@@ -338,6 +360,10 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
                 if let Some(w) = weak.upgrade() {
                     w.invoke_open_full();
                     w.set_chat_open(sample == Sample::FullChat);
+                    if sample == Sample::FullVolume {
+                        w.set_share_volume(60);
+                        w.set_volume_open(true);
+                    }
                     if sample == Sample::FullCall {
                         call::push_chat(&w, "harin", "오 통과", false);
                         w.set_calls_here(model(vec![ringing_friend("yuna", 5)]));

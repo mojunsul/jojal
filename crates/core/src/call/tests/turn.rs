@@ -261,7 +261,7 @@ async fn picking_on_a_mac_is_not_sharing_yet() {
     s.e.on_capture_event(started());
     assert!(s.e.sharing);
     let mine = s.e.turn.mine().unwrap();
-    assert_eq!(s.control(), [(a, began(mine))]);
+    assert_eq!(s.control().last(), Some(&(a, began(mine))));
     assert_eq!(s.log(), ["ShareStarted { width: 64, height: 64 }"]);
     s.e.on_share_ended(None);
     assert!(!s.e.sharing);
@@ -381,4 +381,29 @@ async fn the_handle_refuses_while_a_friend_shares() {
     assert!(h.start_share(bad).is_err());
     let last = std::iter::from_fn(|| rx.try_recv().ok()).last();
     assert!(matches!(last, Some(Command::ShareOpening { .. })));
+}
+
+// 1과 공유 소리 크기(이슈 #209)의 4: 소리가 있는지는 화면에 나오는 사람의 것만 알린다.
+#[tokio::test]
+async fn only_the_shown_share_says_whether_it_has_sound() {
+    let mut s = Side::new();
+    let (a, b) = (s.connected("가"), s.connected("나나"));
+    let sound = |name: &str, on: bool| format!("RemoteShareSound {{ name: {name:?}, on: {on} }}");
+    s.hear(a, control_sound(true)).await;
+    s.hear(a, began(100)).await;
+    assert_eq!(s.log(), [sound("가", true), shares("가", true)]);
+    s.hear(b, control_sound(false)).await;
+    s.hear(b, began(200)).await;
+    assert!(s.log().is_empty(), "먼저 시작한 사람이 있다");
+    s.hear(a, control_share(false)).await;
+    assert_eq!(
+        s.log(),
+        [
+            shares("가", false),
+            sound("나나", false),
+            shares("나나", true)
+        ]
+    );
+    s.hear(b, control_sound(true)).await;
+    assert_eq!(s.log(), [sound("나나", true)]);
 }
