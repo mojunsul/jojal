@@ -148,7 +148,7 @@ assert digest(exe) == before and shortcut.exists() and len(app_list()) == 1, "�
 ok("켜져 있으면 설치와 지우기를 멈춤")
 close(pid)
 
-# .zip에서 꺼내 켜 둔 Jojal도 알아본다.
+# 예전에 받은 .zip에서 꺼내 켜 둔 Jojal도 알아본다.
 elsewhere = work / "Jojal/Jojal.exe"
 elsewhere.parent.mkdir()
 shutil.copy(built, elsewhere)
