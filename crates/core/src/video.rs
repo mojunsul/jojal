@@ -405,6 +405,115 @@ fn paste(src: &I420Buffer, dst: &mut I420Buffer, x: u32, y: u32) {
     copy(sv, from.2, dv, to.2, w / 2, h / 2, x / 2, y / 2);
 }
 
+/// 카메라 앞에 앉은 사람을 흉내 낸 시험 영상.
+///
+/// 바탕은 가만히 있고, 얼굴 자리의 둥근 덩어리가 천천히 흔들리며, 화면 전체에 카메라 센서처럼 잔잔한
+/// 잡음이 낀다. 글자가 가득한 [`MovingWindow`]보다 진짜 카메라에 가까워서, 카메라를 보내는 데 드는
+/// 비트레이트와 CPU를 잴 때 쓴다. 난수 없이 만들어 늘 같다.
+pub struct FacePattern {
+    width: u32,
+    height: u32,
+    frame: u64,
+    fps: u32,
+    tint: (u8, u8),
+    /// 밝기에 더할 잡음. 장마다 다른 자리부터 잘라 쓴다.
+    grain: Vec<i8>,
+}
+
+/// 사람마다 다른 바탕색 (U, V). 시험 영상이나 화면에는 없는 색으로 골랐다.
+fn tint(person: u8) -> (u8, u8) {
+    let u = [76, 100, 152, 176][(person % 4) as usize];
+    let v = [84, 172][(person / 4 % 2) as usize];
+    (u, v)
+}
+
+/// 얼굴이 한 번 흔들렸다 돌아오는 시간 (초).
+const SWAY_SECS: f64 = 3.0;
+
+impl FacePattern {
+    /// `person`(0~7)이 다르면 색이 다르다. 누구의 카메라인지 받은 쪽에서 구별할 수 있다
+    /// ([`Self::person_of`]).
+    pub fn new(width: u32, height: u32, fps: u32, person: u8) -> Self {
+        assert!(
+            width >= 64 && height >= 64 && width % 2 == 0 && height % 2 == 0,
+            "시험 영상은 64×64 이상의 짝수 크기여야 함"
+        );
+        Self {
+            width,
+            height,
+            frame: 0,
+            fps: fps.max(1),
+            tint: tint(person),
+            grain: (0..width + 997)
+                .map(|x| (hash(x, 5) % 7) as i8 - 3)
+                .collect(),
+        }
+    }
+
+    /// 다음 프레임을 새 I420 버퍼로 만든다.
+    pub fn next_frame(&mut self) -> I420Buffer {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let turn = self.frame as f64 / self.fps as f64 / SWAY_SECS * std::f64::consts::TAU;
+        let number = self.frame as u32;
+        self.frame += 1;
+        // 얼굴: 세로로 긴 타원
+        let (rx, ry) = (h as f64 * 0.22, h as f64 * 0.3);
+        let cx = w as f64 / 2.0 + turn.sin() * h as f64 * 0.05;
+        let cy = h as f64 / 2.0 + (turn * 2.0).sin() * h as f64 * 0.015;
+
+        let mut out = I420Buffer::new(self.width, self.height);
+        let (sy, su, sv) = out.strides();
+        let (y, u, v) = out.data_mut();
+        for row in 0..h {
+            let across = (row as f64 - cy) / ry;
+            let half = if across.abs() < 1.0 {
+                rx * (1.0 - across * across).sqrt()
+            } else {
+                0.0
+            };
+            let face = (cx - half) as usize..(cx + half) as usize;
+            let shift = (hash(row as u32, number) % 997) as usize;
+            let line = &mut y[row * sy as usize..][..w];
+            for (x, (p, grain)) in line.iter_mut().zip(&self.grain[shift..]).enumerate() {
+                let base = if face.contains(&x) {
+                    // 볼에서 턱으로 갈수록 조금 어둡다
+                    185 - (across * 12.0) as i16
+                } else {
+                    // 창에서 빛이 드는 방
+                    70 + (x * 40 / w) as i16 + (row * 12 / h) as i16
+                };
+                *p = (base + *grain as i16) as u8;
+            }
+        }
+        for row in 0..h / 2 {
+            u[row * su as usize..][..w / 2].fill(self.tint.0);
+            v[row * sv as usize..][..w / 2].fill(self.tint.1);
+        }
+        out
+    }
+
+    /// 받은 영상이 몇 번째 사람의 것인지. 이 시험 영상이 아니면 `None`.
+    pub fn person_of(frame: &I420Buffer) -> Option<u8> {
+        let (_, su, sv) = frame.strides();
+        let (_, u, v) = frame.data();
+        // 왼쪽 아래 구석의 색 (압축으로 조금 달라진다)
+        let side = 8.min(frame.width() / 2).min(frame.height() / 2) as usize;
+        let from = (frame.height() / 2) as usize - side;
+        let mean = |plane: &[u8], stride: u32| {
+            let sum: u32 = (from..from + side)
+                .flat_map(|row| &plane[row * stride as usize..][..side])
+                .map(|p| *p as u32)
+                .sum();
+            (sum / (side * side) as u32) as u8
+        };
+        let seen = (mean(u, su), mean(v, sv));
+        (0..8).find(|person| {
+            let (u, v) = tint(*person);
+            seen.0.abs_diff(u) <= 5 && seen.1.abs_diff(v) <= 5
+        })
+    }
+}
+
 /// 번호 칸 가운데마다 켜졌는지 물어 번호를 만든다.
 fn read_cells(
     width: u32,
@@ -788,5 +897,61 @@ mod tests {
         assert!(std::panic::catch_unwind(|| TestPattern::new(64, 62)).is_err());
         assert!(std::panic::catch_unwind(|| TestPattern::new(65, 64)).is_err());
         assert!(std::panic::catch_unwind(|| TestPattern::new(64, 65)).is_err());
+    }
+
+    #[test]
+    fn a_face_moves_a_little_over_a_still_room() {
+        let mut face = FacePattern::new(640, 360, 30, 0);
+        let (a, b) = (face.next_frame(), {
+            for _ in 0..14 {
+                face.next_frame();
+            }
+            face.next_frame()
+        });
+        let row = |f: &I420Buffer, y: usize| {
+            let stride = f.strides().0 as usize;
+            f.data().0[y * stride..y * stride + 640].to_vec()
+        };
+        let moved = |y: usize| {
+            let (a, b) = (row(&a, y), row(&b, y));
+            a.iter()
+                .zip(&b)
+                .filter(|(a, b)| a.abs_diff(**b) > 20)
+                .count()
+        };
+        assert!(moved(180) > 4, "얼굴 가장자리가 움직인다: {}", moved(180));
+        assert_eq!(moved(4), 0, "방은 가만히 있다");
+        assert_ne!(row(&a, 4), row(&b, 4), "그래도 잡음은 장마다 다르다");
+    }
+
+    #[test]
+    fn the_same_face_moves_at_the_same_speed_at_any_fps() {
+        let at = |fps: u32| {
+            let mut face = FacePattern::new(640, 360, fps, 0);
+            let mut last = face.next_frame();
+            // 0.8초 뒤 (한쪽 끝까지 간 때)
+            for _ in 0..fps * 4 / 5 {
+                last = face.next_frame();
+            }
+            // 얼굴이 시작하는 자리
+            let stride = last.strides().0 as usize;
+            let row = &last.data().0[180 * stride..180 * stride + 640];
+            row.iter().position(|l| *l > 150).unwrap() as i64
+        };
+        assert!((at(30) - at(15)).abs() <= 2, "{} {}", at(30), at(15));
+    }
+
+    #[test]
+    fn every_person_can_be_told_apart() {
+        for person in 0..8 {
+            let f = FacePattern::new(320, 180, 30, person).next_frame();
+            assert_eq!(FacePattern::person_of(&f), Some(person));
+        }
+        let other = TestPattern::new(320, 180).next_frame();
+        assert_eq!(FacePattern::person_of(&other), None);
+        assert_eq!(
+            FacePattern::person_of(&I420Buffer::new_black(320, 180)),
+            None
+        );
     }
 }

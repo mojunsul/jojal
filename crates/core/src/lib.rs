@@ -9,6 +9,7 @@
 //! - [`call`]: 통화 엔진 (libwebrtc, 1:1과 최대 8명 메시): 음성, 화면 공유, 채팅
 //! - [`chat`]: 통화 밖에서 친구와 나누는 대화 저장
 //! - [`audio`]: 시험음 등 소리 도우미
+//! - [`camera`]: 카메라 켜기, 미리 보기, 보낼 크기로 줄이기
 //! - [`capture`]: 화면과 창 캡처 (화면 공유용)
 //! - [`share`]: 통화 중 화면 공유 (영상 트랙, 공유 켜고 끄기 알림)
 //! - [`quality`]: 화면 공유 화질 (코덱, 비트레이트 상한, 낮추는 방식, 통계)
@@ -16,6 +17,7 @@
 
 pub mod audio;
 pub mod call;
+pub mod camera;
 pub mod capture;
 pub mod chat;
 pub mod lobby;

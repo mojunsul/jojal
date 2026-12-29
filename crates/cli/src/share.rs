@@ -312,7 +312,7 @@ pub fn capture_test(args: CaptureTestArgs) -> Result<()> {
 }
 
 /// I420 프레임을 24비트 BMP로 저장한다 (Mac, Windows 기본 그림 보기로 열린다).
-fn save_bmp(frame: &I420Buffer, path: &Path) -> Result<()> {
+pub(crate) fn save_bmp(frame: &I420Buffer, path: &Path) -> Result<()> {
     let (w, h) = (frame.width(), frame.height());
     let mut rgba = vec![0u8; rgba_len(w, h)];
     write_rgba(frame, &mut rgba);

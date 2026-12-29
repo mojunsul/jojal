@@ -443,6 +443,7 @@ target/release/jojal share-bench --share-source screen --seconds 20
 - `share-bench`는 이 컴퓨터 안에서 화면 공유 전체(캡처 → 압축 → 전송 → 풀기)를 돌려 비트레이트, 인코더, CPU를 잽니다.
   CPU는 보내는 쪽과 받는 쪽을 합친 값입니다. 잴 동안 창을 움직이거나 영상을 틀어 두면 실제 사용에 가깝습니다.
 - Mac에서 `--share-source picker`(기본)를 쓰면 macOS 고르기 화면이 뜹니다. 창을 골라야 측정이 시작됩니다.
+- 카메라는 `jojal cameras`로 이름을 보고 `jojal camera-test --seconds 5 --snapshot cam.bmp`로 켜 봅니다. 찍히는 크기와 장 수, CPU가 나오고 아무에게도 보내지 않습니다.
 - 창 하나만 재려면 `jojal sources`로 번호를 보고 `--share-source window --share-id 번호`를 씁니다.
 
 **화면이 크게 움직일 때:** `--share-source motion`은 바탕 화면 위에서 글자가 가득한 창을 계속 끄는 시험 영상입니다. 진짜 화면처럼 찍는 시간도 장마다 조금씩 다르게 합니다.
