@@ -93,6 +93,7 @@ fn lobby(requests: &[&str]) -> Result<LobbyState> {
             key,
             tag: Tag::of(&key),
             online: *online,
+            chat: true,
         })
     });
     let requests = requests.iter().map(|name| {

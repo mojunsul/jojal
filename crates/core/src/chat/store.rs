@@ -627,6 +627,11 @@ impl Conversation {
         Ok(Some(self.message(entry)))
     }
 
+    /// 친구의 어느 기록을 몇 번까지 받았는지. 받았다고 답할 때 쓴다.
+    pub fn received(&self) -> (&str, u64) {
+        (&self.state.their_stream, self.state.their_seq)
+    }
+
     /// 아직 읽지 않은 말의 수.
     pub fn unread(&self) -> u32 {
         self.state.unread

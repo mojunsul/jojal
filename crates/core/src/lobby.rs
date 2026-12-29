@@ -30,6 +30,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::chat::talks::{self, Input, Output};
+use crate::chat::ChatEvent;
 use crate::profile::{Friends, Profile, SentRequest, Social};
 use crate::signaling::{now_ms, open, random_hex, recv, Pacer, SEND_BURST, SEND_RATE};
 
@@ -80,6 +82,9 @@ pub struct FriendStatus {
     pub tag: Tag,
     /// 친구 앱이 켜져 있는지
     pub online: bool,
+    /// 통화 밖에서 말을 주고받을 수 있는지. 친구가 켜져 있는데 `false`면 친구 앱이 옛 판이거나,
+    /// 내 대화 기록을 열지 못했다.
+    pub chat: bool,
 }
 
 /// 받은 친구 요청이나, 통화 중인 친구가 소개한 사람.
@@ -170,6 +175,8 @@ pub enum LobbyEvent {
         name: String,
         result: RingResult,
     },
+    /// 친구와 따로 나누는 대화에 일어난 일
+    Chat(ChatEvent),
     /// 사용자에게 보여 줄 안내
     Notice(String),
 }
@@ -197,6 +204,7 @@ enum Command {
     Ring { name: String },
     AnswerCall { call: String, accept: bool },
     SetCall(Option<CallPlace>),
+    Chat(Input),
     Shutdown,
 }
 
@@ -271,6 +279,36 @@ impl LobbyHandle {
         self.send(Command::SetCall(place));
     }
 
+    /// 친구에게 말을 보낸다. 친구가 꺼져 있으면 내 컴퓨터에서 기다렸다가 둘 다 켜지면 간다.
+    pub fn send_chat(&self, to: PublicKey, text: &str) {
+        let text = text.to_owned();
+        self.send(Command::Chat(Input::Say { to, text }));
+    }
+
+    /// 친구와의 가장 최근 말을 `limit`개까지 읽는다. [`ChatEvent::Page`]로 온다.
+    pub fn open_chat(&self, friend: PublicKey, limit: usize) {
+        self.send(Command::Chat(Input::Open { friend, limit }));
+    }
+
+    /// 더 오래된 말을 읽는다. `before`는 앞서 받은 [`crate::chat::Page::earlier`]다.
+    pub fn older_chat(&self, friend: PublicKey, before: u64, limit: usize) {
+        self.send(Command::Chat(Input::Older {
+            friend,
+            before,
+            limit,
+        }));
+    }
+
+    /// 친구가 한 말을 다 읽었다.
+    pub fn read_chat(&self, friend: PublicKey) {
+        self.send(Command::Chat(Input::Seen { friend }));
+    }
+
+    /// 친구와의 대화를 내 컴퓨터에서 지운다. 기다리던 말도 보내지 않는다.
+    pub fn clear_chat(&self, friend: PublicKey) {
+        self.send(Command::Chat(Input::Clear { friend }));
+    }
+
     /// 친구들에게 꺼진다고 알리고 끝낸다.
     pub async fn shutdown(self) {
         self.send(Command::Shutdown);
@@ -292,8 +330,14 @@ pub fn start_lobby(
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let (conn_tx, conn_rx) = mpsc::unbounded_channel();
-    let lobby = Lobby::new(identity, profile, options, conn_tx, ev_tx)?;
-    tokio::spawn(lobby.run(cmd_rx, conn_rx));
+    let (chats, from_chats) = talks::start(
+        identity.clone(),
+        profile.clone(),
+        options.server.clone(),
+        ev_tx.clone(),
+    );
+    let lobby = Lobby::new(identity, profile, options, conn_tx, chats, ev_tx)?;
+    tokio::spawn(lobby.run(cmd_rx, conn_rx, from_chats));
     Ok((LobbyHandle { commands: cmd_tx }, ev_rx))
 }
 
@@ -374,6 +418,14 @@ struct Lobby {
     next_presence: Instant,
     next_requests: Instant,
     last_state: Option<LobbyState>,
+    /// 통화 밖의 대화를 맡는 일꾼
+    chats: mpsc::UnboundedSender<Input>,
+    /// 대화 기록을 열어서 말을 받을 수 있는지
+    chat_ready: bool,
+    /// 이 기능을 아는 앱을 쓰는 친구
+    chatters: HashSet<PublicKey>,
+    /// 일꾼에게 마지막으로 알려 준 친구 목록
+    told_chats: Vec<(PublicKey, bool)>,
     events: mpsc::UnboundedSender<LobbyEvent>,
 }
 
@@ -383,6 +435,7 @@ impl Lobby {
         profile: Profile,
         options: LobbyOptions,
         conn_tx: mpsc::UnboundedSender<(u64, ConnEvent)>,
+        chats: mpsc::UnboundedSender<Input>,
         events: mpsc::UnboundedSender<LobbyEvent>,
     ) -> Result<Self> {
         let me = identity.public_key();
@@ -420,6 +473,10 @@ impl Lobby {
             next_presence: Instant::now(),
             next_requests: Instant::now(),
             last_state: None,
+            chats,
+            chat_ready: false,
+            chatters: HashSet::new(),
+            told_chats: vec![],
             events,
         })
     }
@@ -428,6 +485,7 @@ impl Lobby {
         mut self,
         mut commands: mpsc::UnboundedReceiver<Command>,
         mut conn_events: mpsc::UnboundedReceiver<(u64, ConnEvent)>,
+        mut from_chats: mpsc::UnboundedReceiver<Output>,
     ) {
         self.explain_outdated_requests();
         let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -440,6 +498,7 @@ impl Lobby {
                     Some(cmd) => self.on_command(cmd),
                 },
                 Some((id, ev)) = conn_events.recv() => self.on_conn_event(id, ev),
+                Some(o) = from_chats.recv() => self.on_chats(o),
                 _ = tick.tick() => self.on_tick(Instant::now()),
             }
         }
@@ -484,6 +543,7 @@ impl Lobby {
                 .map(|f| FriendStatus {
                     tag: self.tag(f.key),
                     online: self.is_online(&f.key),
+                    chat: self.chat_ready && self.chatters.contains(&f.key),
                     name: f.name,
                     key: f.key,
                 })
@@ -507,9 +567,34 @@ impl Lobby {
                 .collect(),
             connected: self.is_up(),
         };
+        let chats: Vec<(PublicKey, bool)> = state
+            .friends
+            .iter()
+            .filter(|f| !self.friends.is_blocked(&f.key))
+            .map(|f| (f.key, f.online && f.chat))
+            .collect();
+        if self.told_chats != chats {
+            self.told_chats.clone_from(&chats);
+            let _ = self.chats.send(Input::Friends(chats));
+        }
         if self.last_state.as_ref() != Some(&state) {
             self.last_state = Some(state.clone());
             self.emit(LobbyEvent::State(Box::new(state)));
+        }
+    }
+
+    // ── 통화 밖의 대화 ──
+
+    fn on_chats(&mut self, o: Output) {
+        match o {
+            Output::Ready => {
+                self.chat_ready = true;
+                for key in self.friend_keys() {
+                    self.send_presence(key, true, false);
+                }
+                self.publish_state();
+            }
+            Output::Knock { to, room } => self.send(to, LobbyBody::Chat { room }),
         }
     }
 
@@ -631,6 +716,7 @@ impl Lobby {
                 nickname,
                 online,
                 reply,
+                chat: self.chat_ready,
             },
         );
     }
@@ -874,7 +960,13 @@ impl Lobby {
                 nickname,
                 online,
                 reply,
+                chat,
             } => {
+                if chat {
+                    self.chatters.insert(from);
+                } else {
+                    self.chatters.remove(&from);
+                }
                 if let Ok(n) = clean_nickname(&nickname) {
                     self.nicknames.insert(from, n);
                 }
@@ -918,6 +1010,9 @@ impl Lobby {
                 }
             }
             LobbyBody::Introduce { key, nickname } => self.on_introduce(from, key, &nickname),
+            LobbyBody::Chat { room } => {
+                let _ = self.chats.send(Input::Knock { from, room });
+            }
         }
     }
 
@@ -1223,6 +1318,9 @@ impl Lobby {
                 self.reply_ring(i.info.key, call, answer);
             }
             Command::SetCall(place) => self.set_call(place),
+            Command::Chat(input) => {
+                let _ = self.chats.send(input);
+            }
         }
     }
 
@@ -1416,6 +1514,7 @@ mod tests {
         lines: HashMap<u64, mpsc::UnboundedReceiver<ClientMessage>>,
         _dir: tempfile::TempDir,
         _conn_rx: mpsc::UnboundedReceiver<(u64, ConnEvent)>,
+        chats: mpsc::UnboundedReceiver<Input>,
     }
 
     /// 상대방 한 명.
@@ -1468,6 +1567,7 @@ mod tests {
                     nickname,
                     online,
                     reply,
+                    chat: false,
                 },
             );
         }
@@ -1509,13 +1609,15 @@ mod tests {
                 default_nickname: String::new(),
                 server: "ws://127.0.0.1:1".into(),
             };
-            let lobby = Lobby::new(id, profile, options, conn_tx, ev_tx).unwrap();
+            let (chat_tx, chats) = mpsc::unbounded_channel();
+            let lobby = Lobby::new(id, profile, options, conn_tx, chat_tx, ev_tx).unwrap();
             Self {
                 lobby,
                 events,
                 lines: HashMap::new(),
                 _dir: dir,
                 _conn_rx: conn_rx,
+                chats,
             }
         }
 
@@ -1658,6 +1760,7 @@ mod tests {
             nickname: "나".into(),
             online,
             reply,
+            chat: false,
         }
     }
 
@@ -2787,7 +2890,7 @@ mod tests {
         let me = b.lobby.me;
         let (commands, cmd_rx) = mpsc::unbounded_channel();
         let mut line = b.lines.remove(&0).unwrap();
-        let running = tokio::spawn(b.lobby.run(cmd_rx, b._conn_rx));
+        let running = tokio::spawn(b.lobby.run(cmd_rx, b._conn_rx, mpsc::unbounded_channel().1));
         LobbyHandle { commands }.shutdown().await;
         running.await.unwrap();
         let mut bodies = vec![];
@@ -2802,6 +2905,110 @@ mod tests {
         assert_eq!(
             bodies,
             [LobbyBody::RingCancel { call }, i_am_here(false, false)]
+        );
+    }
+
+    // ── 통화 밖의 대화 ──
+
+    fn talkers(b: &mut Bench) -> Vec<Vec<(PublicKey, bool)>> {
+        b.lobby.publish_state();
+        std::iter::from_fn(|| b.chats.try_recv().ok())
+            .map(|i| match i {
+                Input::Friends(list) => list,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn here(name: &str, online: bool, chat: bool) -> LobbyBody {
+        LobbyBody::Presence {
+            nickname: name.into(),
+            online,
+            reply: false,
+            chat,
+        }
+    }
+
+    #[tokio::test]
+    async fn only_friends_whose_app_knows_chat_can_be_written_to_now() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        let conn = b.conn_id().unwrap();
+        let key = p.key();
+        b.lobby.on_chats(Output::Ready);
+        b.sent(conn, &p);
+        assert_eq!(talkers(&mut b), [[(key, false)]]);
+        // 옛 앱은 켜져 있어도 말을 받을 수 없다
+        p.say(&mut b, conn, here("가", true, false));
+        assert_eq!(talkers(&mut b), Vec::<Vec<_>>::new());
+        let state = b.state();
+        assert_eq!(
+            (state.friends[0].online, state.friends[0].chat),
+            (true, false)
+        );
+        p.say(&mut b, conn, here("가", true, true));
+        assert_eq!(talkers(&mut b), [[(key, true)]]);
+        assert!(b.state().friends[0].chat);
+        p.say(&mut b, conn, here("가", false, true));
+        assert_eq!(talkers(&mut b), [[(key, false)]]);
+        // 새 앱을 쓰다가 옛 앱으로 돌아갔다
+        p.say(&mut b, conn, here("가", true, true));
+        p.say(&mut b, conn, here("가", true, false));
+        assert_eq!(talkers(&mut b), Vec::<Vec<_>>::new());
+        b.lobby.block(key);
+        assert_eq!(talkers(&mut b), [[]]);
+    }
+
+    #[tokio::test]
+    async fn friends_hear_that_i_can_chat_only_after_the_history_is_open() {
+        let p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        let conn = b.conn_id().unwrap();
+        b.lobby.send_presence(p.key(), true, false);
+        assert_eq!(b.sent(conn, &p), [here("나", true, false)]);
+        b.lobby.on_chats(Output::Ready);
+        assert_eq!(b.sent(conn, &p), [here("나", true, true)]);
+        b.lobby.send_presence(p.key(), true, false);
+        assert_eq!(b.sent(conn, &p), [here("나", true, true)]);
+    }
+
+    #[tokio::test]
+    async fn nobody_can_be_written_to_until_my_history_is_open() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        let conn = b.conn_id().unwrap();
+        p.say(&mut b, conn, here("가", true, true));
+        // 내 기록을 못 열면 끝까지 이대로다. 그때는 통화 채팅을 써야 한다.
+        assert!(!b.state().friends[0].chat);
+        b.lobby.on_chats(Output::Ready);
+        assert!(b.state().friends[0].chat, "열리면 바로 알린다");
+        assert_eq!(talkers(&mut b).last().unwrap(), &[(p.key(), true)]);
+    }
+
+    #[tokio::test]
+    async fn a_knock_is_passed_on_for_friends_only() {
+        let (mut p, mut stranger) = (Peer::new("가"), Peer::new("나쁜 사람"));
+        let mut b = Bench::with_friends(&[&p]);
+        let conn = b.conn_id().unwrap();
+        talkers(&mut b);
+        let knock = || LobbyBody::Chat {
+            room: "chat-1".into(),
+        };
+        stranger.say(&mut b, conn, knock());
+        assert!(b.chats.try_recv().is_err());
+        p.say(&mut b, conn, knock());
+        assert!(
+            matches!(b.chats.try_recv(), Ok(Input::Knock { from, room }) if from == p.key() && room == "chat-1")
+        );
+        b.lobby.on_chats(Output::Knock {
+            to: p.key(),
+            room: "chat-2".into(),
+        });
+        assert_eq!(
+            b.sent(conn, &p),
+            [LobbyBody::Chat {
+                room: "chat-2".into()
+            }]
         );
     }
 }

@@ -285,6 +285,7 @@ mod tests {
             key,
             tag: Tag::of(&key),
             online,
+            chat: true,
         }
     }
 
