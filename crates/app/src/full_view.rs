@@ -14,6 +14,8 @@ use crate::{notify, toast, AppWindow};
 
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(target_os = "windows")]
+mod windows;
 
 /// 창을 만들면 바로 부른다.
 pub fn wire(window: &AppWindow) {
@@ -25,6 +27,12 @@ pub fn wire(window: &AppWindow) {
             #[cfg(target_os = "macos")]
             if w.get_full_view() {
                 mac::remember(&w);
+            }
+            #[cfg(target_os = "windows")]
+            if w.get_full_view() {
+                windows::enter(&w);
+            } else {
+                windows::leave(&w);
             }
             toast::sync(&w);
             watch_the_window(&w);
@@ -90,14 +98,16 @@ pub struct Visit {
     before: Rc<Cell<Option<Frame>>>,
 }
 
-/// 창의 자리와 크기 (왼쪽, 위, 폭, 높이).
-type Frame = (i32, i32, u32, u32);
+/// 창 안쪽의 자리와 크기 (왼쪽, 위, 폭, 높이), 최대화했는지.
+/// 바깥쪽으로 재면 Windows에서 최대화한 창의 안 보이는 테두리(8픽셀)까지 들어간다.
+type Frame = (i32, i32, u32, u32, bool);
 
 #[derive(Debug, serde::Serialize)]
 pub struct Visited {
     monitor: Option<(u32, u32)>,
     before: Option<Frame>,
-    during: (u32, u32),
+    /// 보통 창에서, 최대화한 창에서 들어갔을 때
+    during: [Option<Frame>; 2],
     after: Option<Frame>,
     entered: bool,
     buttons_hidden: bool,
@@ -116,9 +126,9 @@ const SETTLE: Duration = Duration::from_secs(1);
 fn frame(w: &AppWindow) -> Option<Frame> {
     let size = w.window().size();
     w.window()
-        .with_winit_window(|win| win.outer_position().ok())
+        .with_winit_window(|win| Some((win.inner_position().ok()?, win.is_maximized())))
         .flatten()
-        .map(|at| (at.x, at.y, size.width, size.height))
+        .map(|(at, maximized)| (at.x, at.y, size.width, size.height, maximized))
 }
 
 /// 화면보다 큰 창은 운영체제가 줄여 두므로, 먼저 화면 안에 넉넉히 들어오게 한다.
@@ -180,7 +190,7 @@ impl Visit {
             Some((size.width, size.height))
         });
         let is_full = || w.get_full_view() && w.window().is_fullscreen();
-        let size = w.window().size();
+        let from_window = frame(w);
         let (entered, buttons_hidden) = (is_full() == self.full, w.get_pointer_hidden());
         w.invoke_close_full();
         settle()?;
@@ -196,6 +206,7 @@ impl Visit {
         let largest = frame(w);
         w.invoke_open_full();
         settle()?;
+        let from_maximized = frame(w);
         w.invoke_close_full();
         settle()?;
         let maximized = [largest, frame(w)];
@@ -207,7 +218,7 @@ impl Visit {
         Ok(Visited {
             monitor: monitor.flatten(),
             before: self.before.get(),
-            during: (size.width, size.height),
+            during: [from_window, from_maximized],
             after,
             entered,
             buttons_hidden,
