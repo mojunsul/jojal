@@ -1,6 +1,6 @@
-"""CI: 받은 사람처럼 Jojal-windows.zip을 풀어, 터미널 창 없이 앱 창만 뜨는지 본다.
+"""CI: 설치한 Jojal.exe가 터미널 창 없이 앱 창만 띄우는지 본다.
 
-    python packaging/windows/test-app.py <Jojal-windows.zip>
+    python packaging/windows/test-app.py <Jojal.exe>
 """
 import ctypes
 import os
@@ -10,15 +10,13 @@ import sys
 import tempfile
 import time
 import winreg
-import zipfile
 from ctypes import wintypes
 from pathlib import Path
 
 from app_window import windows_of
 
 work = Path(tempfile.mkdtemp())
-zipfile.ZipFile(sys.argv[1]).extractall(work)
-exe, home = work / "Jojal/Jojal.exe", work / "home"
+exe, home = Path(sys.argv[1]), work / "home"
 
 # 실행 파일 머리말의 Subsystem: 2 = 창 프로그램(터미널 없음), 3 = 터미널 프로그램
 head = exe.read_bytes()[:4096]
