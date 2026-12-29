@@ -19,9 +19,8 @@ component Float inherits Rectangle {
 }
 
 export component FullBar inherits Rectangle {
-    // 내려가는 중이면 false. 그때는 어디를 눌러도 버튼 대신 touched가 불린다.
+    // 내려가는 중이면 false. 그때는 버튼이 눌리지 않는다.
     in property <bool> live: true;
-    callback touched();
     in property <bool> muted;
     in property <bool> sharing;
     in property <bool> in-call;
@@ -100,10 +99,7 @@ export component FullBar inherits Rectangle {
             }
         }
     }
-    if !root.live: TouchArea {
-        pointer-event(e) => { if e.kind == PointerEventKind.down { root.touched(); } }
-        moved => { root.touched(); }
-    }
+    if !root.live: TouchArea { }
 }
 
 // 채팅을 접어 둔 동안 온 말

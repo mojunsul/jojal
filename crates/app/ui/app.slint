@@ -685,7 +685,6 @@ export component AppWindow inherits Window {
                             // 다 내려가면 위로 번지는 그림자까지 화면 밖이다.
                             y: parent.height + 24px - (self.height + 76px) * root.bar-rise;
                             live: root.awake;
-                            touched => { root.wake(); }
                             init => { root.bar-width = self.width; }
                             changed width => { root.bar-width = self.width; }
                             muted: root.muted;
