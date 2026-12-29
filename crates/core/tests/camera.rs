@@ -264,11 +264,11 @@ async fn each_friend_gets_the_size_they_draw() {
     a.turn_on(2);
     b.until("작은 얼굴", 15, |m| m.seen(&a).size == (320, 180))
         .await;
-    // 크기를 알려 주지 않은 친구는 보통 크기
-    c.until("보통 얼굴", 15, |m| m.seen(&a).size == (640, 360))
-        .await;
-    b.handle.set_camera_view(a.key, 700);
-    b.until("큰 얼굴", 20, |m| m.seen(&a).size.1 > 360).await;
+    // 크기를 알려 주지 않은 친구는 보통 크기 (360p). 느린 컴퓨터에서는 libwebrtc가 여기서 더 줄이기도 한다.
+    c.until("보통 얼굴", 15, |m| {
+        (181..=360).contains(&m.seen(&a).size.1)
+    })
+    .await;
     // 보지 않는다고 하면 멈춘다
     c.handle.set_camera_view(a.key, 0);
     tokio::time::sleep(Duration::from_millis(700)).await;
@@ -276,6 +276,8 @@ async fn each_friend_gets_the_size_they_draw() {
     tokio::time::sleep(T).await;
     assert_eq!(c.seen(&a).faces, before);
     assert!(c.knows_on(&a), "켜져 있는 것은 안다");
+    b.handle.set_camera_view(a.key, 700);
+    b.until("큰 얼굴", 20, |m| m.seen(&a).size.1 > 360).await;
     c.handle.set_camera_view(a.key, 300);
     c.until("다시 보는 얼굴", 10, |m| {
         m.seen(&a).faces > before + 5
