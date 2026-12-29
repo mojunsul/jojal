@@ -37,6 +37,7 @@ M=[
 ('e16',E,"        let who = if self.friends.contains(&to) {","        let who = if true {",CORE),
 ('e17',E,"        if !known && self.turn.loses_to(since, winner) {","        if self.turn.loses_to(since, winner) {",CORE),
 ('e18',E,"        if !known && self.turn.loses_to(since, winner) {","        if !known {",CORE),
+('e17b',E,"winner == self.me || self","self",CORE),
 ('e19',E,"            self.share.set_taken_by(shown.map(|k| self.name(&k)));\n","",CORE),
 ('e20',E,"for (who, sharing) in [(before, false), (shown, true)] {","for (who, sharing) in [(shown, true), (before, false)] {",CORE),
 ('e21',E,"for (who, sharing) in [(before, false), (shown, true)] {","for (who, sharing) in [(shown, true)] {let _ = before;",CORE),
