@@ -1,0 +1,167 @@
+// 친구 화면을 전체 화면으로 볼 때 그 위에 뜨는 것들: 조작 버튼, 방금 온 말, 걸려 온 전화 (이슈 #208).
+
+import { Theme } from "theme.slint";
+import { Head } from "birds.slint";
+import { Btn, BtnKind } from "widgets.slint";
+import { ChatLine, NoticeItem } from "data.slint";
+import { BarBtn, VolumeBtn } from "controls.slint";
+import { CallRows } from "toast.slint";
+
+// 떠 있는 것들의 바탕. 아래 화면이 밝든 어둡든 테두리와 그림자로 구별된다.
+export component Float inherits Rectangle {
+    background: Theme.float;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.ctl-line;
+    drop-shadow-color: #0000006B;
+    drop-shadow-blur: 22px;
+    drop-shadow-offset-y: 6px;
+}
+
+export component FullBar inherits Rectangle {
+    // 내려가는 중이면 false. 그때는 버튼이 눌리지 않는다.
+    in property <bool> live: true;
+    in property <bool> muted;
+    in property <bool> sharing;
+    in property <bool> in-call;
+    in property <bool> share-starting;
+    in property <string> share-why-not;
+    in property <bool> chat-open;
+    in property <bool> chat-unread;
+    // 친구 화면과 함께 소리가 오는지, 그 크기, 크기 막대가 열려 있는지
+    in property <bool> has-sound;
+    in property <int> volume;
+    in property <bool> volume-open;
+    // 공유 소리 버튼의 가운데
+    out property <length> volume-x: root.width - 8px - 76px * 2.5 - 4px * 2;
+    // 마우스가 버튼들 위에 있는지
+    out property <bool> has-hover: hover.has-hover;
+    // 키보드로 버튼 하나를 골라 두었는지
+    out property <bool> has-focus: mute.has-focus || share.has-focus || stop.has-focus || chat.has-focus || leave.has-focus || root.volume-focus;
+    private property <bool> volume-focus;
+    callback toggle-mute();
+    callback toggle-share();
+    callback hang-up();
+    callback toggle-chat();
+    callback toggle-volume();
+    callback leave-full();
+
+    width: all.preferred-width;
+    height: 66px;
+    row := Float {
+        border-radius: 14px;
+        hover := TouchArea {
+            all := HorizontalLayout {
+                padding: 8px;
+                spacing: 4px;
+                mute := BarBtn {
+                    icon: root.muted ? @image-url("icons/mic-off.svg") : @image-url("icons/mic.svg");
+                    text: root.muted ? "음소거 해제" : "음소거";
+                    on: root.muted;
+                    clicked => { root.toggle-mute(); }
+                }
+                share := BarBtn {
+                    icon: @image-url("icons/screen.svg");
+                    text: root.sharing ? "공유 멈추기" : "화면 공유";
+                    on: root.sharing;
+                    enabled: root.in-call && !root.share-starting;
+                    why-not: root.share-why-not;
+                    clicked => { root.toggle-share(); }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    padding-left: 6px;
+                    padding-right: 9px;
+                    stop := Btn {
+                        text: "끊기";
+                        kind: BtnKind.stop;
+                        height: 36px;
+                        pad: 20px;
+                        border-radius: 8px;
+                        font-size: Theme.body;
+                        font-weight: 600;
+                        enabled: root.in-call;
+                        clicked => { root.hang-up(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    padding-right: 8px;
+                    Rectangle {
+                        width: 1px;
+                        height: 36px;
+                        background: Theme.ctl-line;
+                    }
+                }
+                if root.has-sound: VolumeBtn {
+                    value: root.volume;
+                    held: root.volume-open;
+                    changed has-focus => { root.volume-focus = self.has-focus; }
+                    clicked => { root.toggle-volume(); }
+                }
+                chat := BarBtn {
+                    icon: @image-url("icons/chat.svg");
+                    text: "채팅";
+                    label: root.chat-unread ? "채팅, 새 말 있음" : "채팅";
+                    on: root.chat-open;
+                    dot: root.chat-unread;
+                    clicked => { root.toggle-chat(); }
+                }
+                leave := BarBtn {
+                    icon: @image-url("icons/window.svg");
+                    text: "창으로 보기";
+                    clicked => { root.leave-full(); }
+                }
+            }
+        }
+    }
+    if !root.live: TouchArea { }
+}
+
+// 채팅을 접어 둔 동안 온 말
+export component Said inherits Float {
+    in property <ChatLine> line;
+    callback clicked <=> area.clicked;
+    width: min(420px, max(180px, words.preferred-width + 71px));
+    height: 56px;
+    accessible-role: button;
+    accessible-label: root.line.who + ": " + root.line.text;
+    accessible-action-default => { root.clicked(); }
+    area := TouchArea { }
+    Head {
+        x: 14px;
+        bird: root.line.bird;
+        width: 32px;
+    }
+    words := VerticalLayout {
+        x: 56px;
+        width: parent.width - 71px;
+        alignment: center;
+        spacing: 1px;
+        Text {
+            text: root.line.who;
+            color: Theme.ink;
+            font-size: Theme.button;
+            font-weight: 600;
+            overflow: elide;
+        }
+        Text {
+            text: root.line.text;
+            color: Theme.ink;
+            overflow: elide;
+        }
+    }
+}
+
+// 걸려 온 전화. 다른 앱을 볼 때 뜨는 작은 창과 같은 모양이다.
+export component CallCard inherits Float {
+    in property <[NoticeItem]> calls;
+    callback answer(string, bool);
+    width: 336px;
+    height: 62px * root.calls.length;
+    TouchArea { }
+    CallRows {
+        calls: root.calls;
+        answer(id, yes) => { root.answer(id, yes); }
+    }
+}

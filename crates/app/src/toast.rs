@@ -11,7 +11,7 @@ use slint::winit_030::winit::window::WindowAttributes;
 use slint::winit_030::WinitWindowAccessor;
 use slint::{ComponentHandle, Global, LogicalPosition, LogicalSize, Model, ModelRc, VecModel};
 
-use crate::{birds, AppWindow, CallToast, NoticeItem, Theme, ThemeMode};
+use crate::{birds, full_view, AppWindow, CallToast, NoticeItem, Theme, ThemeMode};
 
 const WIDTH: f32 = 336.0;
 /// 전화 하나의 높이.
@@ -65,12 +65,19 @@ pub fn close() {
 
 /// 목록에 있는 전화와 작은 창을 맞춘다: 없으면 닫고, 있으면 띄우거나 고친다.
 pub fn sync(w: &AppWindow) {
+    sync_for(w, full_view::shows_calls(w));
+}
+
+/// `inside`면 앱 안에서 보여 준다.
+pub fn sync_for(w: &AppWindow, inside: bool) {
     let calls: Vec<NoticeItem> = w
         .get_notices()
         .iter()
         .filter(|n| n.kind == "call")
         .collect();
-    if calls.is_empty() {
+    let here = if inside { calls.clone() } else { vec![] };
+    w.set_calls_here(Rc::new(VecModel::from(here)).into());
+    if calls.is_empty() || inside {
         close();
         return;
     }

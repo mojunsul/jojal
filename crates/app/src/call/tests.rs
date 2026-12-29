@@ -375,6 +375,8 @@ fn everything_is_cleared_when_the_call_stops() {
         w.set_remote_sharing(true);
         w.set_remote_sharer("가".into());
         w.set_share_stats("숫자".into());
+        w.set_share_has_sound(true);
+        w.set_share_volume(30);
         w.set_call_phase("in-call".into());
         let text = show(
             &w,
@@ -387,6 +389,7 @@ fn everything_is_cleared_when_the_call_stops() {
         assert!(peers(&w).is_empty());
         assert!(!w.get_peer_connected() && !w.get_chat_ready() && !w.get_is_host());
         assert!(!w.get_sharing() && !w.get_share_starting() && !w.get_remote_sharing());
+        assert!(!w.get_share_has_sound() && w.get_share_volume() == 100);
         assert_eq!(
             (w.get_remote_sharer(), w.get_share_stats()),
             Default::default()
@@ -897,6 +900,101 @@ fn screens_are_shared_both_ways() {
         r.wait("친구 공유 멈춤", |w| {
             !w.get_remote_sharing() && w.get_remote_sharer().is_empty()
         });
+        r.quit();
+    });
+}
+
+/// 이슈 #215: 친구가 공유하는 동안에는 시작되지 않고, 겹치면 한 사람만 남는다.
+#[test]
+fn only_one_of_us_shares_at_a_time() {
+    on_ui(|| {
+        let r = Rig::new();
+        let mut friend = r.talking("방");
+        friend.handle.start_share(pattern()).unwrap();
+        r.wait("친구 화면", |w| w.get_remote_sharing());
+        assert_eq!(r.w.get_share_why_not(), "나래 님이 공유하고 있어요");
+        r.w.set_share_starting(true);
+        r.send(UiCommand::StartShare(pattern()));
+        r.wait_text("화면 공유를 시작하지 못했어요: 나래 님이 공유하고 있어요");
+        r.wait("버튼", |w| !w.get_share_starting());
+        assert!(!r.w.get_sharing() && r.w.get_remote_sharing());
+        friend.handle.stop_share();
+        r.wait("친구 공유 멈춤", |w| !w.get_remote_sharing());
+        assert_eq!(r.w.get_share_why_not(), "");
+
+        // 내가 공유하는 동안 친구가 시작해도 그대로다
+        r.send(UiCommand::StartShare(pattern()));
+        r.wait("내 공유", |w| w.get_sharing());
+        friend.wait("친구가 앎", |ev| {
+            matches!(ev, CallEvent::RemoteShare { sharing: true, .. })
+        });
+        assert!(friend.handle.start_share(pattern()).is_err());
+        assert!(r.w.get_sharing() && !r.w.get_remote_sharing());
+        r.send(UiCommand::StopShare);
+        r.wait("멈춤", |w| !w.get_sharing());
+        friend.wait("친구가 앎", |ev| {
+            matches!(ev, CallEvent::RemoteShare { sharing: false, .. })
+        });
+
+        // 거의 동시에 눌러도 화면은 하나고, 내 버튼은 그에 맞는다
+        for _ in 0..5 {
+            r.send(UiCommand::StartShare(pattern()));
+            let _ = friend.handle.start_share(pattern());
+            r.wait("한 사람만", |w| {
+                let theirs = friend.handle.is_sharing();
+                w.get_sharing() != theirs && w.get_remote_sharing() == theirs
+            });
+            r.send(UiCommand::StopShare);
+            friend.handle.stop_share();
+            r.wait("둘 다 멈춤", |w| {
+                !w.get_sharing() && !w.get_remote_sharing()
+            });
+            friend.events.try_recv().ok();
+            std::thread::sleep(Duration::from_millis(300));
+            pump();
+        }
+        r.quit();
+    });
+}
+
+/// 공유 소리 크기 1, 3, 4 (이슈 #209)
+#[test]
+fn the_volume_of_a_friends_share_is_set_for_the_call() {
+    on_ui(|| {
+        let r = Rig::new();
+        let mut friend = r.talking("방");
+        let share = |audio| CaptureConfig { audio, ..pattern() };
+        let seen = |w: &AppWindow| (w.get_remote_sharing(), w.get_share_has_sound());
+        // 시험음의 크기는 0.3이다.
+        let hears = |low: f64, high: f64| {
+            wait_until("들리는 크기", || {
+                HEARD.lock().unwrap().is_some_and(|l| low <= l && l <= high)
+            });
+        };
+        *HEARD.lock().unwrap() = None;
+        friend.handle.start_share(share(true)).unwrap();
+        r.wait("소리와 함께", |w| seen(w) == (true, true));
+        hears(0.25, 0.35);
+        r.w.set_share_volume(50);
+        r.send(UiCommand::SetShareVolume(50));
+        hears(0.12, 0.18);
+        // 멈추지 않고 소리만 끈다.
+        friend.handle.start_share(share(false)).unwrap();
+        r.wait("소리만 꺼짐", |w| seen(w) == (true, false));
+        friend.handle.stop_share();
+        r.wait("멈춤", |w| seen(w) == (false, false));
+        friend.handle.start_share(share(true)).unwrap();
+        r.wait("다시 소리와 함께", |w| seen(w) == (true, true));
+        hears(0.12, 0.18);
+        assert_eq!(r.w.get_share_volume(), 50, "통화 동안 남는다");
+
+        r.send(UiCommand::HangUp);
+        r.idle();
+        assert_eq!(seen(&r.w), (false, false));
+        assert_eq!(r.w.get_share_volume(), 100, "새 통화는 처음부터");
+        friend.wait("나감", |ev| matches!(ev, CallEvent::PeerLeft { .. }));
+        // 통화가 없을 때는 아무 일도 하지 않는다.
+        r.send(UiCommand::SetShareVolume(10));
         r.quit();
     });
 }

@@ -11,6 +11,16 @@ export component Icon inherits Image {
     colorize: root.tint;
 }
 
+// 단추 위의 빨간 점: 볼 것이 있다
+export component Dot inherits Rectangle {
+    x: 18px;
+    y: 3px;
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: Theme.stop;
+}
+
 // 키보드로 골랐을 때 두르는 테두리
 export component FocusRing inherits Rectangle {
     in property <length> radius: 6px;
@@ -168,6 +178,11 @@ export component Field inherits Rectangle {
     opacity: root.enabled ? 1 : 0.6;
     clip: true;
     forward-focus: input;
+    // 쓰던 글이 있으면 그 끝에서 이어 쓴다.
+    public function focus-at-end() {
+        input.focus();
+        input.set-selection-offsets(2147483647, 2147483647);
+    }
 
     if input.text == "" && input.preedit-text == "": Text {
         x: 9px;

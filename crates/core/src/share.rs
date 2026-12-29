@@ -38,8 +38,15 @@ pub(crate) const MAX_CONTROL_BYTES: usize = 4 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum ControlMessage {
-    /// 화면 공유를 켜거나 끔
-    Share { sharing: bool },
+    /// 화면 공유를 켜거나 끔. 켤 때는 언제 시작했는지도 알린다 ([`crate::turn`], 옛 앱은 보내지 않는다).
+    Share {
+        sharing: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<u64>,
+    },
+    /// 이 사람이 먼저 공유하고 있으니 멈춰 달라. 공유하는 두 사람이 서로 이어지지 않아 모를 때,
+    /// 둘을 다 보는 사람이 나중에 시작한 쪽에 알린다. 옛 앱은 모르는 종류라 버린다.
+    ShareBusy { key: String, since: u64 },
     /// 보내는 사람의 미디어 암호화 키 (16진수 64자). 키 번호는 0~15.
     Key { index: u8, key: String },
     /// 방장이 이 공개키의 참가자를 내보냄 (방장이 보낸 것만 따른다)
@@ -77,6 +84,9 @@ pub(crate) enum ControlMessage {
     /// 공유하는 사람이 시청자에게: 신호가 약해서 이 세로 픽셀로 낮춰 보낸다 (`None`이면 원래대로).
     /// 옛 앱은 모르는 종류라 버린다.
     ShareLowered { height: Option<u32> },
+    /// 공유하는 사람이 시청자에게: 화면과 함께 소리를 보낸다 (`on`). `Share`보다 먼저 보내고,
+    /// 도중에 바뀌면 다시 보낸다. 옛 앱은 모르는 종류라 버린다.
+    ShareSound { on: bool },
 }
 
 impl ControlMessage {
@@ -127,6 +137,8 @@ pub(crate) struct LocalShare {
     /// 첫 화면을 찍으면 시작할 공유 소리 (소리를 켜고 공유했을 때만)
     audio_wanted: Mutex<Option<(ShareAudioFeed, OnProblem)>>,
     audio: Mutex<Option<RunningShareAudio>>,
+    /// 지금 공유하고 있는 친구 이름. 있으면 나는 시작할 수 없다 (엔진이 적는다).
+    taken_by: Mutex<Option<String>>,
 }
 
 impl LocalShare {
@@ -154,7 +166,20 @@ impl LocalShare {
             capture: Mutex::new(None),
             audio_wanted: Mutex::new(None),
             audio: Mutex::new(None),
+            taken_by: Mutex::new(None),
         })
+    }
+
+    /// 지금 공유하고 있는 친구.
+    pub(crate) fn taken_by(&self) -> Option<String> {
+        self.taken_by
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_taken_by(&self, name: Option<String>) {
+        *self.taken_by.lock().unwrap_or_else(|e| e.into_inner()) = name;
     }
 
     pub(crate) fn is_sharing(&self) -> bool {
@@ -255,6 +280,12 @@ impl LocalShare {
         }
     }
 
+    /// 이 공유가 소리와 함께 가는지 (첫 화면을 찍기 전이면 갈 예정인지).
+    pub(crate) fn has_audio(&self) -> bool {
+        let wanted = self.audio_wanted.lock().unwrap_or_else(|e| e.into_inner());
+        wanted.is_some() || self.sending_audio()
+    }
+
     /// 공유 소리를 녹음해 보내고 있는지.
     pub(crate) fn sending_audio(&self) -> bool {
         self.audio
@@ -339,14 +370,20 @@ mod tests {
 
     #[test]
     fn control_messages_round_trip() {
-        for sharing in [true, false] {
-            let m = ControlMessage::Share { sharing };
-            assert_eq!(ControlMessage::decode(&m.encode()), Some(m));
+        // 옛 앱은 since를 보내지 않고, 받으면 모르는 칸이라 무시한다
+        for (sharing, since, json) in [
+            (true, None, r#"{"type":"share","sharing":true}"#),
+            (false, None, r#"{"type":"share","sharing":false}"#),
+            (
+                true,
+                Some(7),
+                r#"{"type":"share","sharing":true,"since":7}"#,
+            ),
+        ] {
+            let m = ControlMessage::Share { sharing, since };
+            assert_eq!(String::from_utf8(m.encode()).unwrap(), json);
+            assert_eq!(ControlMessage::decode(json.as_bytes()), Some(m));
         }
-        assert_eq!(
-            String::from_utf8(ControlMessage::Share { sharing: true }.encode()).unwrap(),
-            r#"{"type":"share","sharing":true}"#
-        );
     }
 
     #[test]
@@ -422,6 +459,13 @@ mod tests {
                 r#"{"type":"forwarding","epoch":2,"refused":["k"]}"#,
             ),
             (C::ProbeRequest, r#"{"type":"probe_request"}"#),
+            (
+                C::ShareBusy {
+                    key: "k".into(),
+                    since: 7,
+                },
+                r#"{"type":"share_busy","key":"k","since":7}"#,
+            ),
             (C::Bye, r#"{"type":"bye"}"#),
             (
                 C::ProbeStart { bytes: 5 },

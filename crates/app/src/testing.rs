@@ -7,8 +7,8 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,9 @@ use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use jojal_core::lobby::{start_lobby, LobbyEvent, LobbyHandle, LobbyOptions, LobbyState};
 use jojal_core::profile::{Profile, Social};
 use jojal_core::{Handle, Identity, PublicKey};
-use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+use slint::platform::software_renderer::{
+    MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
+};
 use slint::platform::{EventLoopProxy, Platform, WindowAdapter};
 use slint::{ComponentHandle, ModelRc, VecModel};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -41,11 +43,37 @@ pub fn clipboard() -> String {
     CLIPBOARD.lock().unwrap().clone()
 }
 
+/// 시험이 앞으로 돌린 시간 (밀리초).
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// 이만큼 기다린 것처럼 시계를 돌린다. 그동안 할 일(타이머, 움직임)도 한다.
+pub fn skip(time: Duration) {
+    let step = Duration::from_millis(50);
+    let mut left = time;
+    while !left.is_zero() {
+        let now = left.min(step);
+        SKIPPED.fetch_add(now.as_millis() as u64, Ordering::Relaxed);
+        left -= now;
+        pump();
+    }
+}
+
 struct Headless;
 
 impl Platform for Headless {
+    fn duration_since_start(&self) -> Duration {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed()
+            + Duration::from_millis(SKIPPED.load(Ordering::Relaxed))
+    }
+
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        WINDOWS.with_borrow_mut(|all| {
+            all.retain(|w| w.strong_count() > 0);
+            all.push(Rc::downgrade(&window));
+        });
+        Ok(window)
     }
 
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
@@ -55,6 +83,37 @@ impl Platform for Headless {
     fn set_clipboard_text(&self, text: &str, _: slint::platform::Clipboard) {
         *CLIPBOARD.lock().unwrap() = text.to_owned();
     }
+}
+
+thread_local! {
+    static WINDOWS: RefCell<Vec<Weak<MinimalSoftwareWindow>>> = const { RefCell::new(vec![]) };
+}
+
+/// 바뀐 것이 있어 다시 그려야 하는지. 그렇다면 그린다.
+pub fn needs_drawing(w: &impl ComponentHandle) -> bool {
+    draw(w).is_some()
+}
+
+/// 이 자리에 실제로 그려진 색 (무엇에 가려졌는지까지 본다).
+pub fn color_at(w: &impl ComponentHandle, x: f32, y: f32) -> (u8, u8, u8) {
+    w.window().request_redraw();
+    let pixels = draw(w).expect("다시 그리지 않음");
+    let p = pixels[y as usize * w.window().size().width as usize + x as usize];
+    (p.red, p.green, p.blue)
+}
+
+fn draw(w: &impl ComponentHandle) -> Option<Vec<PremultipliedRgbaColor>> {
+    let window = WINDOWS.with_borrow(|all| {
+        let mut open = all.iter().filter_map(Weak::upgrade);
+        open.find(|a| std::ptr::eq(a.window(), w.window())).unwrap()
+    });
+    let size = window.window().size();
+    let empty = PremultipliedRgbaColor::default();
+    let mut pixels = vec![empty; (size.width * size.height) as usize];
+    let drawn = window.draw_if_needed(|r| {
+        r.render(&mut pixels, size.width as usize);
+    });
+    drawn.then_some(pixels)
 }
 
 struct Proxy;

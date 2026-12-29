@@ -17,7 +17,7 @@ use slint::winit_030::{EventResult, WinitWindowAccessor};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, VecModel, Weak};
 
 use crate::call::bird_of;
-use crate::{notify, AppWindow, ChatLine};
+use crate::{full_view, notify, AppWindow, ChatLine};
 
 /// 한 번에 읽는 말의 수.
 const PAGE: usize = 60;
@@ -153,6 +153,7 @@ pub fn wire(window: &AppWindow, lobby: LobbyHandle) {
     window.window().on_winit_window_event(move |_, event| {
         if let (WindowEvent::Focused(focused), Some(w)) = (event, weak.upgrade()) {
             look(&w, *focused);
+            full_view::focus_changed(&w);
         }
         EventResult::Propagate
     });
@@ -445,6 +446,10 @@ fn show_older(w: &AppWindow, friend: PublicKey, page: Page) {
 fn said(w: &AppWindow, friend: PublicKey, message: Message) {
     let mine = message.mine;
     let at_end = w.get_talk_at_end();
+    let just_said = TALKS.with_borrow(|t| {
+        let who = Who::new(w, &t.friend(&friend)?.name);
+        Some(line(None, &message, &who, false))
+    });
     // 최근 말을 다시 읽어야 하는지. 열려 있지 않으면 `None`.
     let again = TALKS.with_borrow_mut(|t| {
         let name = t.friend(&friend)?.name.clone();
@@ -479,6 +484,9 @@ fn said(w: &AppWindow, friend: PublicKey, message: Message) {
     } else if TALKS.with_borrow(|t| !t.sees(w, &friend)) {
         if TALKS.with_borrow(|t| t.in_call == Some(friend)) && !w.get_chat_open() {
             w.set_chat_unread(true);
+            if let Some(line) = just_said {
+                w.invoke_say(line);
+            }
         }
         tell(&w.as_weak(), friend);
     }

@@ -26,6 +26,12 @@ pub struct RtcAudioTrack {
 
 impl RtcAudioTrack {
     media_stream_track!();
+
+    /// Gain of a received track in the local playout: 0.0 is silent, 1.0 is as received, up to 10.0.
+    /// Sinks still get the sound as received. Does nothing on a local track.
+    pub fn set_volume(&self, volume: f64) {
+        self.handle.set_volume(volume.clamp(0.0, 10.0));
+    }
 }
 
 impl Debug for RtcAudioTrack {

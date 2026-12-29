@@ -50,6 +50,8 @@ pub enum UiCommand {
     RemoveFriend(String),
     HangUp,
     SetMuted(bool),
+    /// 친구 화면과 함께 오는 소리의 크기 (%, 100이 보낸 그대로)
+    SetShareVolume(i32),
     /// 친구를 내보낸다 (방장만, 이름으로)
     Kick(String),
     /// 친구를 차단한다 (이름으로, 친구 목록에서도 뺀다)
@@ -377,6 +379,11 @@ async fn run(
                             let _ = handle.set_muted(muted);
                         }
                     }
+                    UiCommand::SetShareVolume(percent) => {
+                        if let Some((handle, _)) = &call {
+                            let _ = handle.set_share_volume(percent as f32 / 100.0);
+                        }
+                    }
                     UiCommand::StartShare(config) => {
                         let Some((handle, _)) = &call else {
                             ui(&window, |w| w.set_share_starting(false));
@@ -568,6 +575,10 @@ async fn run(
                         lines.push(format!("받기 ← {sharer} {l}"));
                         recv = stats.map(|p| (sharer.to_owned(), p.stats.clone()));
                     }
+                    #[cfg(test)]
+                    {
+                        *HEARD.lock().unwrap() = stats.and_then(|p| p.stats.share_level);
+                    }
                 }
                 for l in &lines {
                     log::info!("{l}");
@@ -585,6 +596,7 @@ async fn run(
                         let stopped = matches!(ev, CallEvent::Stopped { .. });
                         let mut someone_left = None;
                         match &ev {
+                            CallEvent::RemoteShareSound { name, on } => remote.set_sound(name, *on),
                             CallEvent::RemoteShare { name, sharing } => {
                                 remote.set_sharing(name, *sharing);
                                 remote_sharing = remote.sharer().is_some();
@@ -618,8 +630,10 @@ async fn run(
                         show_event(&window, ev);
                         let showing = remote_sharing;
                         let sharer = remote.sharer().unwrap_or_default();
+                        let has_sound = remote.has_sound();
                         ui(&window, move |w| {
                             w.set_remote_sharing(showing);
+                            w.set_share_has_sound(has_sound);
                             w.set_remote_sharer(sharer.into());
                             if !showing && !w.get_sharing() {
                                 w.set_share_stats("".into());
@@ -849,7 +863,9 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
         }),
         CallEvent::ChatReady { .. } => ui(window, |w| w.set_chat_ready(true)),
         CallEvent::Chat { name, text } => ui(window, move |w| push_chat(w, &name, &text, false)),
-        CallEvent::RemoteAudio { .. } | CallEvent::RemoteShareAudio { .. } => {}
+        CallEvent::RemoteAudio { .. }
+        | CallEvent::RemoteShareAudio { .. }
+        | CallEvent::RemoteShareSound { .. } => {}
         // 받은 화면은 통화 조종 태스크가 따로 그린다.
         CallEvent::RemoteVideo { .. } => {}
         CallEvent::RemoteShare { name, sharing } => ui(window, move |w| {
@@ -948,6 +964,8 @@ fn reset_share(w: &AppWindow) {
     w.set_sharing(false);
     w.set_share_starting(false);
     w.set_remote_sharing(false);
+    w.set_share_has_sound(false);
+    w.set_share_volume(100);
     w.set_share_stats("".into());
 }
 
@@ -1122,6 +1140,9 @@ pub fn push_chat(w: &AppWindow, who: &str, text: &str, mine: bool) {
         });
         if !w.get_chat_open() && !mine {
             w.set_chat_unread(true);
+            if let Some(line) = model.iter().last() {
+                w.invoke_say(line);
+            }
         }
         w.invoke_scroll_chat_to_bottom();
     }
@@ -1131,6 +1152,10 @@ pub fn push_chat(w: &AppWindow, who: &str, text: &str, mine: bool) {
 fn ui(window: &Weak<AppWindow>, f: impl FnOnce(&AppWindow) + Send + 'static) {
     let _ = window.upgrade_in_event_loop(move |w| f(&w));
 }
+
+/// 시험에서 본다: 지금 보는 친구의 공유 소리가 마지막에 들린 크기
+#[cfg(test)]
+static HEARD: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
 mod tests;

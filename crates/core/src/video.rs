@@ -292,11 +292,16 @@ impl MovingWindow {
 
     /// 다음 프레임을 새 I420 버퍼로 만든다.
     pub fn next_frame(&mut self) -> I420Buffer {
-        let (w, h) = (self.desktop.width(), self.desktop.height());
-        let mut out = I420Buffer::new(w, h);
+        let out = self.now();
+        self.frame += 1;
+        out
+    }
+
+    /// 지금 모습. 창을 옮기지 않으므로 몇 번을 불러도 같다.
+    pub fn now(&self) -> I420Buffer {
+        let mut out = I420Buffer::new(self.desktop.width(), self.desktop.height());
         paste(&self.desktop, &mut out, 0, 0);
         let (x, y) = self.position();
-        self.frame += 1;
         paste(&self.window, &mut out, x, y);
         out
     }

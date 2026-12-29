@@ -10,6 +10,8 @@ use crate::relay::UplinkBasis;
 use jojal_protocol::wire::ClientMessage;
 use jojal_protocol::SignedSignal;
 
+mod turn;
+
 struct Side {
     e: Engine,
     events: mpsc::UnboundedReceiver<CallEvent>,
@@ -188,7 +190,10 @@ async fn pair_with(a: CallConfig, b: CallConfig) -> (Side, Side) {
 }
 
 fn control_share(sharing: bool) -> ControlMessage {
-    ControlMessage::Share { sharing }
+    ControlMessage::Share {
+        sharing,
+        since: None,
+    }
 }
 
 fn uplink(mbps: u64, basis: UplinkBasis) -> ControlMessage {
@@ -358,6 +363,7 @@ async fn handle_starts_and_stops_sharing() {
                 fps,
                 reason,
             }) => changes.push((sharing, fps, reason)),
+            Some(Command::ShareOpening { picking: false }) => {}
             Some(Command::Capture(CaptureEvent::Started { width: 64, .. })) => {
                 captured = true;
                 h.stop_share();
@@ -857,6 +863,7 @@ async fn share_sound_starts_with_the_first_picture() {
     );
 
     // 소리를 끄고 공유하면 첫 화면 뒤에도 녹음하지 않는다
+    s.e.on_share_opening(false);
     s.e.share.start(capture(false), |_| {}, |_| {}).unwrap();
     s.e.on_capture_event(started());
     assert!(!s.e.share.sending_audio());
@@ -1229,7 +1236,7 @@ async fn flood_is_dropped_with_one_warning() {
     s.s(&a).inbox.tokens = 0.0;
     s.s(&a).inbox.last = Instant::now() + Duration::from_secs(3600);
     s.hear(a, control_share(true)).await;
-    assert!(s.log().is_empty() && s.e.remote_sharing.is_empty());
+    assert!(s.log().is_empty() && !s.e.turn.has(&a));
 }
 
 #[tokio::test]
@@ -1256,7 +1263,11 @@ async fn sharing_is_announced_and_cleaned_up() {
     s.e.on_share_changed(false, None);
     assert!(s.control().is_empty() && s.log().is_empty());
     s.e.on_share_changed(true, None);
-    assert_eq!(s.control(), [(a, control_share(true))]);
+    let since = s.e.turn.mine();
+    assert!(since.is_some());
+    let sharing = true;
+    let share = ControlMessage::Share { sharing, since };
+    assert_eq!(s.control(), [(a, control_sound(false)), (a, share)]);
     assert!(s.e.share_started.is_some());
     s.e.probed.insert(a);
     s.e.probing = Some((a, Instant::now()));
@@ -1315,11 +1326,11 @@ async fn friends_share_state_is_shown() {
     let a = s.connected("가");
     s.hear(a, control_share(true)).await;
     assert_eq!(s.log(), [r#"RemoteShare { name: "가", sharing: true }"#]);
-    assert!(s.e.remote_sharing.contains(&a));
+    assert!(s.e.turn.has(&a));
     s.e.remote_plans.insert(a, 3);
     s.hear(a, control_share(false)).await;
     assert_eq!(s.log(), [r#"RemoteShare { name: "가", sharing: false }"#]);
-    assert!(s.e.remote_sharing.is_empty() && s.e.remote_plans.is_empty());
+    assert!(!s.e.turn.has(&a) && s.e.remote_plans.is_empty());
 }
 
 #[tokio::test]
@@ -1331,7 +1342,7 @@ async fn leaving_friend_is_forgotten_everywhere() {
     s.e.remote_plans.insert(a, 1);
     s.e.probing = Some((a, Instant::now()));
     s.e.teardown(&a);
-    assert!(s.e.remote_sharing.is_empty() && s.e.remote_plans.is_empty());
+    assert!(!s.e.turn.has(&a) && s.e.remote_plans.is_empty());
     assert!(s.e.peer_uplinks.is_empty() && s.e.peer_turn.is_empty());
     assert!(s.e.probing.is_none());
     let b = s.connected("나나");
@@ -2324,4 +2335,111 @@ async fn a_stuck_frame_limit_is_restarted_without_changing_size() {
         a.control().is_empty() && a.events().is_empty(),
         "안내는 없음"
     );
+}
+
+fn control_sound(on: bool) -> ControlMessage {
+    ControlMessage::ShareSound { on }
+}
+
+/// 시험 영상을 공유한다. 소리는 시험음이다.
+fn test_share(s: &Side, audio: bool) {
+    let config = CaptureConfig {
+        target: crate::capture::CaptureTarget::TestPattern {
+            width: 64,
+            height: 64,
+        },
+        audio,
+        ..CaptureConfig::default()
+    };
+    s.e.share.start(config, |_| {}, |_| {}).unwrap();
+}
+
+/// 공유 소리 크기 4 (이슈 #209)
+#[tokio::test]
+async fn watchers_are_told_whether_a_share_has_sound() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    for on in [true, false, false, true] {
+        test_share(&s, on);
+        s.e.on_share_changed(true, None);
+        // 소리가 있는지를 먼저 알려야 받는 쪽 버튼이 깜빡이지 않는다.
+        let since = s.e.turn.mine();
+        let sharing = true;
+        let share = ControlMessage::Share { sharing, since };
+        assert_eq!(s.control(), [(a, control_sound(on)), (a, share.clone())]);
+        // 나중에 들어온 사람에게도 같은 차례로 알린다.
+        s.e.on_pc_event(a, PcEvent::ControlOpen).await;
+        let told: Vec<_> = s.control().into_iter().map(|(_, m)| m).collect();
+        assert!(told.ends_with(&[control_sound(on), share]), "{told:?}");
+        s.e.share.stop();
+        s.e.on_share_changed(false, None);
+        assert_eq!(s.control(), [(a, control_share(false))]);
+    }
+}
+
+/// 공유 소리 크기 4: 공유를 멈추지 않고 소리만 켜거나 끄고, 녹음이 도중에 멈춘다.
+#[tokio::test]
+async fn a_change_of_sound_is_told_once() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    test_share(&s, false);
+    s.e.on_share_changed(true, None);
+    s.control();
+    test_share(&s, true);
+    s.e.on_share_changed(true, None);
+    assert_eq!(s.control(), [(a, control_sound(true))]);
+    s.e.on_share_changed(true, None);
+    assert_eq!(s.control(), []);
+    s.e.on_share_audio_problem("장치가 빠졌어요".into());
+    assert_eq!(s.control(), [(a, control_sound(false))]);
+    assert_eq!(s.log().len(), 1, "까닭은 나에게만 알린다");
+    // 다시 공유하면 다시 켜진 것으로 알린다.
+    test_share(&s, true);
+    s.e.on_share_changed(true, None);
+    assert_eq!(s.control(), [(a, control_sound(true))]);
+}
+
+/// 공유 소리 크기 4
+#[tokio::test]
+async fn a_friends_share_says_whether_it_has_sound() {
+    let mut s = Side::new();
+    let a = s.connected("가");
+    let on = r#"RemoteShareSound { name: "가", on: true }"#;
+    let off = r#"RemoteShareSound { name: "가", on: false }"#;
+    let shares = r#"RemoteShare { name: "가", sharing: true }"#;
+    s.hear(a, control_sound(false)).await;
+    assert!(s.log().is_empty(), "공유하기 전에는 기억만 한다");
+    s.hear(a, control_share(true)).await;
+    assert_eq!(s.log(), [off, shares]);
+    s.hear(a, control_sound(true)).await;
+    assert_eq!(s.log(), [on]);
+    // 옛 앱은 알려 주지 않는다. 앞 공유의 것을 이어 쓰지도 않는다.
+    s.hear(a, control_share(false)).await;
+    s.log();
+    s.hear(a, control_share(true)).await;
+    assert_eq!(s.log(), [shares]);
+    s.hear(a, control_sound(false)).await;
+    s.e.teardown(&a);
+    s.log();
+    s.session(a, true);
+    s.hear(a, control_share(true)).await;
+    assert_eq!(s.log(), [shares], "나갔다 온 사람도 새로 시작한다");
+}
+
+/// 공유 소리 크기 1
+#[tokio::test]
+async fn share_volume_stays_in_range() {
+    let mut s = Side::new();
+    assert_eq!(s.e.share_volume, 1.0);
+    for (asked, got) in [
+        (0.35, 0.35),
+        (-1.0, 0.0),
+        (9.0, 2.0),
+        (f32::NAN, 2.0),
+        (f32::INFINITY, 2.0),
+        (0.0, 0.0),
+    ] {
+        s.e.set_share_volume(asked);
+        assert_eq!(s.e.share_volume, got, "{asked}");
+    }
 }

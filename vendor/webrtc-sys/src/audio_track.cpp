@@ -79,6 +79,16 @@ void AudioTrack::remove_sink(
   sinks_.erase(std::remove(sinks_.begin(), sinks_.end(), sink), sinks_.end());
 }
 
+void AudioTrack::set_volume(double volume) const {
+  // Remote sources tell their receiver about the new volume on the thread
+  // that calls them, which has to be the signaling thread.
+  rtc_runtime_->signaling_thread()->BlockingCall([&] {
+    if (webrtc::AudioSourceInterface* source = track()->GetSource()) {
+      source->SetVolume(volume);
+    }
+  });
+}
+
 NativeAudioSink::NativeAudioSink(rust::Box<AudioSinkWrapper> observer,
                                  int sample_rate,
                                  int num_channels)
