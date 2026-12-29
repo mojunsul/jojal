@@ -12,11 +12,14 @@ jojal-protocol = { path = "../protocol" }
 # 화면 공유에 함께 보낼 컴퓨터 소리 (Mac, Windows)
 jojal-sysaudio = { path = "../sysaudio" }
 anyhow = "1"
+base64 = "0.23"
 directories = "6"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # 고친 사본(vendor/libwebrtc)과 같은 버전으로 고정한다. 판 올리는 법은 vendor/PATCHES.md.
 libwebrtc = "=0.5.2"
 log = "0.4"
+# 저장한 대화 암호화 (chat/store.rs). rustls가 이미 쓰는 것과 같은 판이라 새로 늘어나는 라이브러리는 없다.
+ring = "0.17"
 # wss:// 접속 (tls.rs). 암호 계산은 ring을 쓴다: C 빌드 도구가 따로 필요 없고 libwebrtc의 BoringSSL과 이름이 겹치지 않는다.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
@@ -25,6 +28,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 # 브라우저가 믿는 인증 기관 목록. 운영체제 설정과 상관없이 세 OS에서 똑같이 확인한다.
 webpki-roots = "1"
+
+[target.'cfg(windows)'.dependencies]
+# 대화 열쇠를 자격 증명 관리자에 둔다 (chat/key.rs).
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
 jojal-signaling = { path = "../signaling" }

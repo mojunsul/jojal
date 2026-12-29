@@ -297,7 +297,7 @@ fn read_sent(entry: &serde_json::Value) -> std::result::Result<SentRequest, Opti
 }
 
 /// 나만 읽을 수 있게 파일을 쓴다 (유닉스 계열은 권한 600).
-fn write_private(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_private(path: &Path, contents: &str) -> Result<()> {
     #[cfg(unix)]
     {
         use std::io::Write;
