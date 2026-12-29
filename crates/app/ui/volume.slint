@@ -6,7 +6,6 @@ import { Float } from "full.slint";
 
 component VolumeSlider inherits Rectangle {
     in property <int> value;
-    out property <bool> pressed: area.pressed;
     // 끌기 시작하거나 한 칸 바꾸기 바로 전
     callback grabbed();
     callback picked(int);
@@ -98,8 +97,8 @@ component VolumeSlider inherits Rectangle {
 
 export component VolumePanel inherits Float {
     in property <int> value;
-    // 마우스가 여기 있거나 막대를 끄는 중인지
-    out property <bool> busy: hover.has-hover || slider.pressed;
+    // 마우스가 여기 있는지. 막대를 끌면서 밖으로 나가도 놓을 때까지는 그렇다.
+    out property <bool> busy: hover.has-hover;
     callback picked(int);
     // 껐다가 돌아올 크기
     in-out property <int> kept;

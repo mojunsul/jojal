@@ -2349,7 +2349,7 @@ fn test_share(s: &Side, audio: bool) {
 async fn watchers_are_told_whether_a_share_has_sound() {
     let mut s = Side::new();
     let a = s.connected("가");
-    for on in [true, false] {
+    for on in [true, false, false, true] {
         test_share(&s, on);
         s.e.on_share_changed(true, None);
         // 소리가 있는지를 먼저 알려야 받는 쪽 버튼이 깜빡이지 않는다.

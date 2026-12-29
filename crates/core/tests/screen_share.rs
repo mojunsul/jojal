@@ -919,10 +919,12 @@ async fn only_the_share_sound_follows_the_volume() {
     // 나갔다 들어온 사람이 공유해도 (새로 이은 연결)
     let c = join(&na, [("비", &me), ("가", &ga)]).await;
     b.wait("나 다시 연결", 20, is_ready("나")).await;
+    let _voice = Voice::of(&c);
     c.handle.start_share(with_sound()).unwrap();
     b.wait("나 다시 공유", 10, started).await;
-    let (_, s) = heard(&b, "나", 1).await;
+    let (v, s) = heard(&b, "나", 1).await;
     assert!(near(s, share / 2.0), "다시 들어온 사람의 공유 {s:.3}");
+    assert!(near(v, voice), "다시 들어온 사람의 목소리 {v:.3}");
 
     c.handle.hang_up().await;
     a.handle.hang_up().await;
