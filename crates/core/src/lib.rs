@@ -18,6 +18,7 @@ pub mod audio;
 pub mod call;
 pub mod capture;
 pub mod chat;
+pub mod lab;
 pub mod lobby;
 pub mod media_key;
 pub mod profile;

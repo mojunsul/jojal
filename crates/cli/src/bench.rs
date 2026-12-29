@@ -115,6 +115,7 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
     )
     .await?;
     println!("영상 인코더: {:?}", sender.video_encoders());
+    jojal_core::lab::lab();
 
     let mut sender_events = sender_events;
     let (received_tx, mut received_rx) = tokio::sync::watch::channel(0u64);
@@ -184,6 +185,7 @@ pub async fn share_bench(args: ShareBenchArgs) -> Result<()> {
     let (since, frames_at_start) = measuring_since.ok_or_else(|| anyhow!("잰 값이 없어요"))?;
     let measured = since.elapsed().as_secs_f64();
     let received_frames = *received_rx.borrow() - frames_at_start;
+    if let Some(l) = jojal_core::lab::lab() { l.finish(); }
     sender.stop_share();
 
     let summary = summarize(&sends, &last_recv, received_frames, measured)?;
@@ -305,7 +307,8 @@ async fn receive(mut events: UnboundedReceiver<CallEvent>, count: tokio::sync::w
         if let CallEvent::RemoteVideo { mut video, .. } = ev {
             let count = count.clone();
             tokio::spawn(async move {
-                while video.next_frame().await.is_some() {
+                while let Some(f) = video.next_frame().await {
+                    if let Some(l) = jojal_core::lab::lab() { l.received(f.buffer.as_ref()); }
                     count.send_modify(|n| *n += 1);
                 }
             });

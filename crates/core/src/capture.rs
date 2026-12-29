@@ -676,6 +676,12 @@ impl Worker {
                 let mut moving = MovingWindow::new(width, height, self.config.fps);
                 Box::new(move || moving.next_frame())
             }
+            _ if crate::lab::lab().is_some() => {
+                let lab = crate::lab::lab().unwrap();
+                lab.start();
+                let mut i = 0;
+                Box::new(move || { let f = crate::lab::copy(&lab.frames[lab.order[i.min(lab.order.len() - 1)]]); i += 1; f })
+            }
             _ => {
                 let mut pattern = TestPattern::new(width, height);
                 Box::new(move || pattern.next_frame())
