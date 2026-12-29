@@ -501,7 +501,7 @@ M3가 끝나는 조건은 **1080p 30fps를 3Mbps 이하로 보내기**와 **공�
 
 | 옵션 | 뜻 |
 | --- | --- |
-| `--share-source window\|screen\|picker\|test\|motion` | 공유 대상. 기본은 Mac `picker`, 다른 OS `window`. `test`는 화면 대신 시험 영상, `motion`은 창을 계속 옮기는 시험 영상 |
+| `--share-source window\|screen\|picker\|test\|motion\|still` | 공유 대상. 기본은 Mac `picker`, 다른 OS `window`. `test`는 화면 대신 시험 영상, `motion`은 창을 계속 옮기는 시험 영상, `still`은 창을 옮기지 않는 같은 영상 |
 | `--share-id 번호` | 화면이나 창 번호 (`jojal sources`로 확인) |
 | `--share-fps 60` | 1초에 찍는 장 수 (1~60, 기본 60) |
 | `--share-max 1920x1080` | 이보다 큰 화면은 비율을 지키며 줄임 |
