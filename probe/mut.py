@@ -2,9 +2,9 @@
 import subprocess,sys,os,time
 C='crates/core/src/'; E=C+'call.rs'; T=C+'turn.rs'; S=C+'share.rs'; A='crates/app/src/share.rs'
 U='crates/app/ui/'
-CORE=['cargo','test','-q','-p','jojal-core','--lib','--','--test-threads=4','turn','shar','control_messages','old_apps','handle','forward','plan','leaving','probe']
-NET=['cargo','test','-q','-p','jojal-core','--test','one_sharer']
-APP=['cargo','test','-q','-p','jojal-app','--bin','jojal-app','--','--test-threads=1','share::','full_view::','shares_at_a_time','sharing']
+CORE=['cargo','test','-p','jojal-core','--lib','--','--test-threads=4','turn','shar','control_messages','old_apps','handle','forward','plan','leaving','probe']
+NET=['cargo','test','-p','jojal-core','--test','one_sharer']
+APP=['cargo','test','-p','jojal-app','--bin','jojal-app','--','--test-threads=1','share::','full_view::','shares_at_a_time','sharing']
 M=[
 # 차례 규칙
 ('t1',T,"        others.chain(self.mine.map(|s| (s, self.me))).min()","        others.chain(self.mine.map(|s| (s, self.me))).max()",CORE),
@@ -78,6 +78,14 @@ M=[
 want=sys.argv[1:]
 os.environ.setdefault('JOJAL_TEST_PATIENCE','20')
 missed=[]
+def failed(out): return sorted({l.split()[1].split('::')[-1] for l in out.splitlines() if l.startswith('test ') and l.endswith('FAILED')})
+used=[]
+for name,_,_,_,cmd in M:
+    if cmd and cmd not in used and any(name==w for w in want): used.append(cmd)
+for cmd in used:
+    r=subprocess.run(cmd,capture_output=True,text=True); out=r.stdout+r.stderr
+    print('깨기 전',cmd[4:7],r.returncode,failed(out),[l for l in out.splitlines() if l.startswith('test result')],flush=True)
+    if r.returncode: print(out[-6000:]); sys.exit(1)
 for name,path,a,b,cmd in M:
     if cmd is None or (want and not any(name==w or (w.isalpha() and name.startswith(w)) for w in want)): continue
     src=open(path).read()
@@ -90,6 +98,6 @@ for name,path,a,b,cmd in M:
     finally: open(path,'w').write(src)
     if code==0: res='놓침'; missed.append(name)
     elif 'could not compile' in out or 'error[' in out: res='빌드 안 됨'; missed.append(name); print('\n'.join(l for l in out.splitlines() if l.startswith('error'))[:400])
-    else: res='잡음 '+','.join(sorted({l.split()[1].split('::')[-1] for l in out.splitlines() if l.startswith('test ') and 'FAILED' in l}))[:120]
+    else: res='잡음 '+(','.join(failed(out)) or '(시험이 끝나지 않음)')[:160]
     print(f'{name} {res} ({time.time()-t:.0f}s)',flush=True)
 print('다시 볼 것:',missed)
