@@ -26,4 +26,7 @@ jobs:
           go P_START=900x600 P_SET=800x560 P_MOVE=60x60
           go P_START=900x600 P_KEEP=1
           go P_START=1280x780 P_SET=800x560 P_MOVE=60x60
-          go P_START=974x656 P_KEEP=1
+      - if: always()
+        env:
+          JOJAL_WINDOW_TEST: "1"
+        run: cargo test -p jojal-app --test full_view -- --nocapture 2>&1 | grep -E "test |panicked|left:|right:|assert|TRACE"

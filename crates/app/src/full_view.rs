@@ -12,11 +12,20 @@ use slint::ComponentHandle;
 
 use crate::{notify, toast, AppWindow};
 
+#[cfg(target_os = "macos")]
+mod mac;
+
 /// 창을 만들면 바로 부른다.
 pub fn wire(window: &AppWindow) {
+    #[cfg(target_os = "macos")]
+    mac::wire(window);
     let weak = window.as_weak();
     window.on_full_view_changed(move || {
         if let Some(w) = weak.upgrade() {
+            #[cfg(target_os = "macos")]
+            if w.get_full_view() {
+                mac::remember(&w);
+            }
             toast::sync(&w);
             watch_the_window(&w);
         }
