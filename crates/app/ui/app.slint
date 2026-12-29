@@ -16,6 +16,7 @@ import { FriendPanel } from "friends.slint";
 import { WireView } from "wire.slint";
 import { Idle } from "idle.slint";
 import { ChatPanel } from "chat.slint";
+import { TalkPanel } from "talk.slint";
 import { CallControls } from "controls.slint";
 import { CallToast } from "toast.slint";
 import { Heads, Numbers, SharePicker } from "share.slint";
@@ -85,7 +86,10 @@ export component AppWindow inherits Window {
             root.list-open = true;
         }
     }
-    changed chat-open => { if root.chat-open { root.chat-unread = false; } }
+    changed chat-open => {
+        if root.chat-open { root.chat-unread = false; }
+        root.talk-seen();
+    }
     note-timer := Timer {
         interval: 6s;
         running: false;
@@ -152,6 +156,34 @@ export component AppWindow inherits Window {
     in-out property <bool> chat-open: true;
     // 채팅을 접어 둔 동안 새 말이 왔는지
     in-out property <bool> chat-unread;
+
+    // ── 통화 밖의 대화 (src/talk.rs) ──
+    // 대화를 보고 있는 친구. 비어 있으면 새들이 보인다.
+    in-out property <string> talking;
+    in property <[ChatLine]> talk;
+    in property <bool> talk-more;
+    in property <bool> talk-cut;
+    in-out property <int> talk-grown;
+    in-out property <int> talk-to-end;
+    in property <string> talk-hint;
+    in-out property <bool> talk-news;
+    in-out property <string> talk-draft;
+    out property <bool> talk-at-end: true;
+    // 지금 보는 친구에게 전화할 수 있는지
+    in property <bool> talk-can-call;
+    private property <bool> asking-clear;
+    private property <bool> talk-full: !root.busy && root.talking != "";
+    callback open-talk(string);
+    callback close-talk();
+    // 보냈으면 true. 보낼 수 없으면 쓰던 글을 그대로 둔다.
+    callback send-talk(string) -> bool;
+    callback older-talk();
+    callback latest-talk();
+    callback clear-talk();
+    // 접어 두었던 대화를 다시 폈을 수 있다
+    callback talk-seen();
+    changed talking => { root.asking-clear = false; }
+    changed busy => { if root.busy { root.close-talk(); } }
 
     // ── 1080p 영상 표시 시험 ──
     in property <image> video-frame;
@@ -280,6 +312,11 @@ export component AppWindow inherits Window {
                 open-sound => { root.show-sound = true; }
                 set-nickname(n) => { root.set-nickname(n); }
                 call-friend(n) => { root.call-friend(n); }
+                talking: root.talking;
+                open-talk(n) => {
+                    root.chat-open = true;
+                    root.open-talk(n);
+                }
                 remove-friend(n) => { root.remove-friend(n); }
                 block-friend(n) => { root.block-peer(n); }
                 answer-call(id, yes) => { root.answer-call(id, yes); }
@@ -299,7 +336,7 @@ export component AppWindow inherits Window {
             TitleBar {
                 background: Theme.bar;
                 HorizontalLayout {
-                    padding-left: !root.list-shown ? Chrome.lead + 8px : root.remote-sharing ? 8px : 16px;
+                    padding-left: !root.list-shown ? Chrome.lead + 8px : root.remote-sharing || root.talk-full ? 8px : 16px;
                     spacing: 8px;
                     if root.remote-sharing: VerticalLayout {
                         alignment: center;
@@ -311,8 +348,16 @@ export component AppWindow inherits Window {
                             if root.notices.length > 0 && !root.list-open: Dot { }
                         }
                     }
+                    if root.talk-full: VerticalLayout {
+                        alignment: center;
+                        IconBtn {
+                            icon: @image-url("icons/back.svg");
+                            label: "친구들 보기";
+                            clicked => { root.close-talk(); }
+                        }
+                    }
                     Text {
-                        text: root.busy ? root.call-title : "";
+                        text: root.busy ? root.call-title : root.talking;
                         color: Theme.ink;
                         font-weight: 600;
                         vertical-alignment: center;
@@ -329,6 +374,31 @@ export component AppWindow inherits Window {
                         padding-right: 8px;
                         spacing: 2px;
                         horizontal-stretch: 0;
+                        if root.talk-full && root.talk-can-call: HorizontalLayout {
+                            padding: 2px;
+                            padding-right: 6px;
+                            Btn {
+                                text: "통화";
+                                label: root.talking + " 님에게 전화";
+                                kind: BtnKind.go;
+                                enabled: root.server-connected;
+                                clicked => { root.call-friend(root.talking); }
+                            }
+                        }
+                        if root.talk-full: menu := ContextMenuArea {
+                            width: 28px;
+                            more := IconBtn {
+                                icon: @image-url("icons/more.svg");
+                                label: "대화 메뉴";
+                                clicked => { menu.show({ x: self.x, y: self.y + self.height + 2px }); }
+                            }
+                            Menu {
+                                MenuItem {
+                                    title: "대화 지우기…";
+                                    activated => { root.asking-clear = true; }
+                                }
+                            }
+                        }
                         if root.busy: IconBtn {
                             icon: @image-url("icons/chat.svg");
                             label: root.chat-unread ? "채팅, 새 말 있음" : "채팅";
@@ -356,13 +426,14 @@ export component AppWindow inherits Window {
                 vertical-stretch: 1;
                 background: Theme.win;
                 clip: true;
-                if !root.busy: Idle {
+                if !root.busy && root.talking == "": Idle {
                     friends: root.friends;
                     online: root.online-count;
                     can-call: root.server-connected;
                     note: !root.nickname-chosen || !root.server-connected ? "" :
                         root.friends.length == 0 ? "친구를 추가하면 여기에 앉아요" : "켜져 있는 친구가 없어요";
                     call(n) => { root.call-friend(n); }
+                    talk(n) => { root.open-talk(n); }
                 }
                 if root.busy && !body.watching: WireView {
                     y: 0px;
@@ -399,7 +470,34 @@ export component AppWindow inherits Window {
                         text: root.video-stats;
                     }
                 }
-                if root.busy && root.chat-open: ChatPanel {
+                // 평소에는 오른쪽 칸 전체, 통화 중에는 채팅 자리에 뜬다.
+                if root.talking != "" && (!root.busy || root.chat-open): TalkPanel {
+                    x: parent.width - self.width;
+                    y: root.busy && !body.watching ? 236px : 0px;
+                    width: root.busy && body.watching ? body.side : parent.width;
+                    height: parent.height - self.y;
+                    titled: root.busy;
+                    friend: root.talking;
+                    lines: root.talk;
+                    more: root.talk-more;
+                    cut: root.talk-cut;
+                    grown: root.talk-grown;
+                    to-end: root.talk-to-end;
+                    hint: root.talk-hint;
+                    news <=> root.talk-news;
+                    draft <=> root.talk-draft;
+                    asking <=> root.asking-clear;
+                    property <string> who: root.talking;
+                    init => { self.focus-input(); }
+                    changed who => { self.focus-input(); }
+                    changed at-end => { root.talk-at-end = self.at-end; }
+                    send(t) => { return root.send-talk(t); }
+                    older => { root.older-talk(); }
+                    latest => { root.latest-talk(); }
+                    clear => { root.clear-talk(); }
+                    close => { root.close-talk(); }
+                }
+                if root.busy && root.chat-open && root.talking == "": ChatPanel {
                     x: parent.width - self.width;
                     y: body.watching ? 0px : 236px;
                     width: body.watching ? body.side : parent.width;

@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
+use jojal_core::chat::{ChatEvent, Message, Page};
 use jojal_core::lobby::{FriendStatus, LobbyState, Person, SentStatus};
 use jojal_core::protocol::Tag;
 use jojal_core::{Handle, Identity, PublicKey};
@@ -15,6 +16,7 @@ use slint::{ComponentHandle, Global, Image, Model, ModelRc, VecModel};
 
 use crate::call;
 use crate::friends::{self, CallView};
+use crate::talk;
 use crate::{AppWindow, ChatLine, NoticeItem, ShareSource, Theme, ThemeMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -51,6 +53,14 @@ pub enum Sample {
     ShareWeak,
     /// 전화가 옴 (작은 창은 4초 뒤에 뜬다)
     Ring,
+    /// 통화 밖의 대화: 켜져 있는 친구와 이야기하는데 다른 친구의 말이 와 있음
+    Talk,
+    /// 꺼져 있는 친구에게 써 둔 말이 기다림
+    TalkWaiting,
+    /// 통화하면서 다른 친구와의 대화를 봄
+    TalkInCall,
+    /// 새들 옆에 안 읽은 말의 수
+    Unread,
 }
 
 impl Sample {
@@ -63,6 +73,7 @@ impl Sample {
             | Self::WatchWeak
             | Self::ShareWeak => &["지우", "harin", "민재", "도윤"],
             Self::CallOne => &["지우"],
+            Self::TalkInCall => &["harin", "민재"],
             Self::CallSeven => &["지우", "harin", "민재", "도윤", "yuna", "서준"],
             _ => &[],
         }
@@ -204,7 +215,10 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
     }
     if !members.is_empty() {
         w.set_call_phase("in-call".into());
-        w.set_chat_open(matches!(sample, Sample::Call | Sample::Pick));
+        w.set_chat_open(matches!(
+            sample,
+            Sample::Call | Sample::Pick | Sample::TalkInCall
+        ));
         for (i, name) in members.iter().enumerate() {
             let on = i != 3;
             call::upsert_peer(w, name, if on { "" } else { "연결 중" }, on);
@@ -270,7 +284,74 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
             call::push_chat(w, who, text, who == "동균");
         }
     }
+    show_talk(w, sample, &state);
     Ok(())
+}
+
+/// 통화 밖의 대화와 안 읽은 수.
+fn show_talk(w: &AppWindow, sample: Sample, state: &LobbyState) {
+    let friend = match sample {
+        Sample::Talk | Sample::TalkInCall => "지우",
+        Sample::TalkWaiting => "서준",
+        Sample::Unread => "",
+        _ => return,
+    };
+    talk::friends_changed(w, state);
+    let key = |name: &str| state.friends.iter().find(|f| f.name == name).map(|f| f.key);
+    for (name, unread) in [("민재", 2), ("오리너구리", 1)] {
+        if let Some(friend) = key(name) {
+            let waiting = 0;
+            talk::on_event(
+                w,
+                ChatEvent::Counts {
+                    friend,
+                    unread,
+                    waiting,
+                },
+            );
+        }
+    }
+    let Some(friend_key) = key(friend) else {
+        return;
+    };
+    let now = chrono::Local::now().timestamp_millis() as u64;
+    let minute = 60_000;
+    let yesterday = now - 24 * 60 * minute;
+    let mut messages = vec![];
+    for (mine, at, text) in [
+        (false, yesterday, "내일 저녁에 시간 돼?"),
+        (true, yesterday + minute, "ㅇㅇ 8시 이후면 언제든"),
+        (true, yesterday + minute, "근데 뭐 하게"),
+        (false, yesterday + 9 * minute, "그냥 오랜만에 떠들자고 ㅋㅋ"),
+        (
+            false,
+            now - 40 * minute,
+            "나 지금 버스 탔어. 집에 가면 9시쯤 될 것 같은데 그때 전화해도 돼? 늦으면 미리 말할게",
+        ),
+        (true, now - 12 * minute, "그래 천천히 와"),
+        (true, now - 11 * minute, "오면 불러줘"),
+    ] {
+        messages.push(Message {
+            mine,
+            seq: messages.len() as u64 + 1,
+            at_ms: at,
+            text: text.into(),
+            pending: sample == Sample::TalkWaiting && at > now - 30 * minute,
+        });
+    }
+    talk::open(w, friend);
+    let page = Page {
+        messages,
+        earlier: None,
+    };
+    talk::on_event(
+        w,
+        ChatEvent::Page {
+            friend: friend_key,
+            page,
+            older: false,
+        },
+    );
 }
 
 /// 견본 창을 띄운다. `snapshot`이 있으면 그림으로 저장하고 닫고, 없으면 `seconds`초 동안 열어 둔다.

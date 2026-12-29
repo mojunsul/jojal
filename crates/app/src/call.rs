@@ -23,6 +23,7 @@ use tokio::task::JoinHandle;
 use crate::friends::{self, CallView};
 use crate::notify;
 use crate::share::{show_remote, RemoteSlot};
+use crate::talk;
 use crate::toast;
 use crate::{AppWindow, ChatLine, PeerItem};
 
@@ -144,6 +145,7 @@ impl Phone {
         let (view, incoming) = (self.view.clone(), self.incoming.clone());
         ui(&self.window, move |w| {
             friends::render(w, &state, &view, &incoming);
+            talk::friends_changed(w, &state);
             show_ringing(w, &view.ringing);
             toast::sync(w);
         });
@@ -476,8 +478,7 @@ async fn run(
                     LobbyEvent::Introduced(p) => {
                         notify::show(&window, "같은 통화에 있는 사람", format!("{} 님과 친구가 되면 서로 들려요", p.handle));
                     }
-                    // 화면은 다음 PR에서 붙인다. 그때까지 받은 말은 파일에 안 읽은 채로 남는다.
-                    LobbyEvent::Chat(_) => {}
+                    LobbyEvent::Chat(ev) => ui(&window, move |w| talk::on_event(w, ev)),
                     LobbyEvent::Notice(text) => say(&window, text),
                 }
             }
@@ -948,7 +949,7 @@ pub fn upsert_peer(w: &AppWindow, name: &str, state: &str, connected: bool) {
 }
 
 /// 친구 목록에 있는 그 친구의 새 번호.
-fn bird_of(w: &AppWindow, name: &str) -> Option<i32> {
+pub fn bird_of(w: &AppWindow, name: &str) -> Option<i32> {
     let friends = w.get_friends();
     let found = friends.iter().find(|f| f.name == name);
     found.map(|f| f.bird)
@@ -1081,6 +1082,7 @@ pub fn push_chat(w: &AppWindow, who: &str, text: &str, mine: bool) {
             text: text.into(),
             mine,
             first: !same,
+            ..ChatLine::default()
         });
         if !w.get_chat_open() && !mine {
             w.set_chat_unread(true);

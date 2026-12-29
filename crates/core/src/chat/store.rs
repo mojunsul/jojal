@@ -727,7 +727,8 @@ fn random_id() -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-fn check_text(text: &str) -> Result<()> {
+/// 보낼 수 있는 말인지 본다.
+pub fn check_text(text: &str) -> Result<()> {
     if text.trim().is_empty() {
         bail!("빈 말은 보낼 수 없어요");
     }

@@ -6,7 +6,7 @@ import { Head } from "birds.slint";
 import { Field } from "widgets.slint";
 import { ChatLine } from "data.slint";
 
-component Line inherits Rectangle {
+export component Line inherits Rectangle {
     in property <ChatLine> line;
     in property <bool> top;
     height: body.preferred-height;
@@ -28,19 +28,40 @@ component Line inherits Rectangle {
         }
         VerticalLayout {
             horizontal-stretch: 1;
-            if root.line.first: Text {
+            if root.line.first: HorizontalLayout {
                 height: 16px;
-                text: root.line.who;
-                color: Theme.ink;
-                font-size: Theme.button;
-                font-weight: 600;
-                vertical-alignment: center;
-                overflow: elide;
+                spacing: 6px;
+                alignment: start;
+                Text {
+                    text: root.line.who;
+                    color: Theme.ink;
+                    font-size: Theme.button;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.line.time != "": Text {
+                    text: root.line.time;
+                    color: Theme.sub;
+                    font-size: Theme.small;
+                    vertical-alignment: center;
+                }
             }
-            Text {
-                text: root.line.text;
-                color: Theme.ink;
-                wrap: word-wrap;
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: root.line.text;
+                    color: Theme.ink;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
+                if root.line.waiting: Text {
+                    text: "대기 중";
+                    color: Theme.sub;
+                    font-size: Theme.small;
+                    vertical-alignment: bottom;
+                    horizontal-stretch: 0;
+                }
             }
         }
     }
