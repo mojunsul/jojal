@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 jojal-protocol = { path = "../protocol" }
+# 통화에서 얼굴을 보낼 카메라 (Mac, Windows)
+jojal-camera = { path = "../camera" }
 # 화면 공유에 함께 보낼 컴퓨터 소리 (Mac, Windows)
 jojal-sysaudio = { path = "../sysaudio" }
 anyhow = "1"

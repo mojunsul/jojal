@@ -779,7 +779,7 @@ fn convert_desktop_frame(frame: &DesktopFrame, max_size: (u32, u32)) -> Option<I
     bgra_to_i420_fit(frame.data(), frame.stride(), w as u32, h as u32, max_size)
 }
 
-fn now_us() -> i64 {
+pub(crate) fn now_us() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as i64)

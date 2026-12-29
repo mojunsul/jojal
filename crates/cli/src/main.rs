@@ -28,6 +28,7 @@ use jojal_core::Revocation;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 mod bench;
+mod camera;
 mod group_bench;
 mod probe;
 mod share;
@@ -78,6 +79,12 @@ enum Command {
 
     /// 공유할 수 있는 화면과 창 목록을 보여준다
     Sources,
+
+    /// 연결된 카메라 목록을 보여준다
+    Cameras,
+
+    /// 카메라만 켜서 찍히는 크기와 장 수, CPU 사용률을 잰다 (아무에게도 보내지 않음)
+    CameraTest(camera::CameraTestArgs),
 
     /// 이 컴퓨터에서 쓸 수 있는 영상 인코더(하드웨어, 소프트웨어)를 보여준다
     Codecs,
@@ -207,6 +214,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Devices => devices(),
         Command::Call(args) => call(&profile, args).await,
         Command::Sources => share::sources(),
+        Command::Cameras => camera::cameras(),
+        Command::CameraTest(args) => tokio::task::block_in_place(|| camera::camera_test(args)),
         Command::Codecs => share::codecs(),
         // 캡처는 자기 스레드에서 돌고, 여기서는 1초마다 숫자만 읽으므로 막아도 괜찮다.
         Command::CaptureTest(args) => tokio::task::block_in_place(|| share::capture_test(args)),
