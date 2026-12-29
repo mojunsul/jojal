@@ -17,15 +17,7 @@ jobs:
         with:
           save-if: false
       - run: cargo build -p jojal-app
-      - run: |
-          go() {
-            echo "=== $*"
-            env "$@" target/debug/jojal-app --bench --view full --seconds 1 --size 640x360 --renderer software --home "$RUNNER_TEMP/h$RANDOM" --report "$RUNNER_TEMP/r.json" 2>&1 | grep TRACE || true
-            python3 -c "import json,sys; d=json.load(open(sys.argv[1]))['full_view']; print(json.dumps(d))" "$RUNNER_TEMP/r.json"
-          }
-          go P_START=900x600 P_SET=800x560 P_MOVE=60x60
-          go P_START=900x600 P_KEEP=1
-          go P_START=1280x780 P_SET=800x560 P_MOVE=60x60
+      - run: cargo clippy -p jojal-app --all-targets -- -D warnings
       - if: always()
         env:
           JOJAL_WINDOW_TEST: "1"

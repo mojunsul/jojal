@@ -233,7 +233,13 @@ impl Visit {
         w.invoke_close_full();
         settle()?;
         let (after, left) = (frame(w), is_out(w));
-        w.window().set_maximized(true);
+        // 화면이 도는 중에 바꿔야 새 크기를 듣는다.
+        let weak = w.as_weak();
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let Some(w) = weak.upgrade() {
+                w.window().set_maximized(true);
+            }
+        });
         settle()?;
         let largest = frame(w);
         w.invoke_open_full();
