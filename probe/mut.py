@@ -22,7 +22,6 @@ M=[
 ('e1',E,"        if let Some(name) = self.share.taken_by() {\n            bail!(\"{name} 님이 공유하고 있어요\");\n        }\n","",CORE),
 ('e2',E,"            if was_sharing {","            if false {",CORE),
 ('e3',E,"let picking = config.target == CaptureTarget::Picker;","let picking = true;",CORE),
-('e4',E,"        self.picking = false;\n        if sharing {","        if sharing {",CORE),
 ('e5',E,"            self.turn.stop_mine();\n","",CORE),
 ('e6',E,"            self.turn.start_mine(now_ms());\n","            self.turn.start_mine(0);\n",CORE),
 ('e7',E,"            since: self.turn.mine(),\n","            since: None,\n",CORE),
@@ -43,8 +42,7 @@ M=[
 ('e21',E,"for (who, sharing) in [(before, false), (shown, true)] {","for (who, sharing) in [(shown, true)] {let _ = before;",CORE),
 ('e22',E,"            self.send_control(&loser, &ControlMessage::ShareBusy { key, since });\n","            let _ = (loser, key, since);\n",CORE),
 ('e23',E,"        self.give_way(winner);\n    }\n\n    /// 공유 소리","        let _ = winner;\n    }\n\n    /// 공유 소리",CORE),
-('e24',E,"        if !matches!(ev, CaptureEvent::Failed(_)) && !self.may_share() {","        if !self.may_share() {",CORE),
-('e25',E,"        if !matches!(ev, CaptureEvent::Failed(_)) && !self.may_share() {","        if false {",CORE),
+('e25',E,"        if !self.may_share() {\n            return;\n        }\n        match ev {","        match ev {",CORE),
 ('e26',E,"                if self.picking {","                if false {",CORE),
 ('e27',E,"                    self.send_control(&peer, &self.share_message());\n","",CORE),
 ('e28',E,"if self.shown_sharer == Some(peer) {","if self.turn.has(&peer) {",CORE),
@@ -54,7 +52,7 @@ M=[
 ('e32',E,"            self.on_sharer_gone(peer);\n        }\n        self.settle_share();","            self.on_sharer_gone(peer);\n        }",CORE),
 ('e33',E,"            self.remote_plans.remove(&peer);\n            self.on_sharer_gone(peer);\n        }\n        self.settle","            self.on_sharer_gone(peer);\n        }\n        self.settle",CORE),
 ('e34',E,"can_forward: !self.turn.has(&s.peer)","can_forward: true",CORE),
-('e35',E,"            self.picking = false;\n            self.emit(CallEvent::ShareStopped { reason });","            let _ = reason;",CORE),
+('e35',E,"            // 고르기 화면을 닫는 등, 알리기 전에 끝났다.\n            self.emit(CallEvent::ShareStopped { reason });","            let _ = reason;",CORE),
 ('e36',E,"            self.on_share_ended(Some(format!","            self.on_share_ended(Some(format!",None),
 ('s1',S,'        #[serde(default, skip_serializing_if = "Option::is_none")]\n        since','        #[serde(default)]\n        since',CORE),
 # 진짜 연결
@@ -74,6 +72,7 @@ M=[
 ('a10',U+'controls.slint',"        y: -self.height - 10px;","        y: 10px;",APP),
 ('a11',U+'controls.slint',"        x: (parent.width - self.width) / 2;\n        y: -self","        x: 0px;\n        y: -self",APP),
 ('a12',A,"        } else if s.as_deref() == Some(name) {","        } else {",APP),
+('a14',U+'controls.slint',"        border-color: Theme.ctl-line;\n        background: Theme.float;","        border-color: Theme.ctl-line;\n        opacity: 0.0;",APP),
 ('a13',U+'controls.slint',"        enabled: root.can;\n","        enabled: root.enabled;\n",APP),
 ]
 want=sys.argv[1:]
