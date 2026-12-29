@@ -90,8 +90,9 @@ pub struct Visit {
     before: Rc<Cell<Option<Frame>>>,
 }
 
-/// 창의 자리와 크기 (왼쪽, 위, 폭, 높이).
-type Frame = (i32, i32, u32, u32);
+/// 창 안쪽의 자리와 크기 (왼쪽, 위, 폭, 높이), 최대화했는지.
+/// 바깥쪽으로 재면 Windows에서 최대화한 창의 안 보이는 테두리(8픽셀)까지 들어간다.
+type Frame = (i32, i32, u32, u32, bool);
 
 #[derive(Debug, serde::Serialize)]
 pub struct Visited {
@@ -116,27 +117,16 @@ const SETTLE: Duration = Duration::from_secs(1);
 fn frame(w: &AppWindow) -> Option<Frame> {
     let size = w.window().size();
     w.window()
-        .with_winit_window(|win| win.outer_position().ok())
+        .with_winit_window(|win| Some((win.inner_position().ok()?, win.is_maximized())))
         .flatten()
-        .map(|at| (at.x, at.y, size.width, size.height))
+        .map(|(at, maximized)| (at.x, at.y, size.width, size.height, maximized))
 }
 
-/// 화면보다 큰 창은 운영체제가 줄여 두었다가 되돌리므로, 먼저 화면 안에 넉넉히 들어오게 한다.
+/// 화면보다 큰 창은 운영체제가 줄여 두므로, 먼저 화면 안에 넉넉히 들어오게 한다.
 fn fit_the_monitor(w: &AppWindow) {
     let Some(Some(monitor)) = w.window().with_winit_window(|win| win.current_monitor()) else {
         return;
     };
-    if std::env::var_os("P_KEEP").is_some() {
-        return;
-    }
-    if let Some((x, y)) = probe("P_SET") {
-        w.window().set_size(slint::PhysicalSize::new(x, y));
-        if let Some((x, y)) = probe("P_MOVE") {
-            w.window()
-                .set_position(slint::PhysicalPosition::new(x as i32, y as i32));
-        }
-        return;
-    }
     let size = w.window().size();
     let room = monitor.size();
     let (width, height) = (room.width * 4 / 5, room.height * 3 / 4);
@@ -146,12 +136,6 @@ fn fit_the_monitor(w: &AppWindow) {
             size.height.min(height),
         ));
     }
-}
-
-pub fn probe(name: &str) -> Option<(u32, u32)> {
-    let v = std::env::var(name).ok()?;
-    let (a, b) = v.split_once('x')?;
-    Some((a.parse().ok()?, b.parse().ok()?))
 }
 
 fn trace(w: &AppWindow) {
@@ -166,7 +150,8 @@ fn trace(w: &AppWindow) {
             .window()
             .with_winit_window(|win| {
                 format!(
-                    "pos {:?} outer {:?} inner {:?} slint {}x{} zoomed {} fs {} full_view {}",
+                    "in {:?} pos {:?} outer {:?} inner {:?} slint {}x{} zoomed {} fs {} full_view {}",
+                    win.inner_position().map(|p| (p.x, p.y)).ok(),
                     win.outer_position().map(|p| (p.x, p.y)).ok(),
                     <(u32, u32)>::from(win.outer_size()),
                     <(u32, u32)>::from(win.inner_size()),
@@ -183,6 +168,7 @@ fn trace(w: &AppWindow) {
         }
     });
 }
+
 
 fn is_out(w: &AppWindow) -> bool {
     !w.get_full_view() && !w.window().is_fullscreen()
@@ -252,6 +238,15 @@ impl Visit {
         let again = w.get_full_view();
         w.window().with_winit_window(|win| win.set_fullscreen(None));
         settle()?;
+        let after_system = frame(w);
+        let weak = w.as_weak();
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let Some(w) = weak.upgrade() {
+                w.window().set_maximized(false);
+            }
+        });
+        settle()?;
+        println!("TRACE unmaximized {:?}", frame(w));
         Ok(Visited {
             monitor: monitor.flatten(),
             before: self.before.get(),
@@ -261,7 +256,7 @@ impl Visit {
             buttons_hidden,
             left,
             maximized,
-            after_system: frame(w),
+            after_system,
             followed_the_system: again && is_out(w),
         })
     }

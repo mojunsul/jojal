@@ -6,7 +6,11 @@ permissions:
   contents: read
 jobs:
   check:
-    runs-on: macos-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -16,9 +20,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: false
-      - run: cargo build -p jojal-app
-      - run: cargo clippy -p jojal-app --all-targets -- -D warnings
       - if: always()
         env:
           JOJAL_WINDOW_TEST: "1"
-        run: for i in 1 2 3 4; do cargo test -p jojal-app --test full_view -- --nocapture 2>&1 | grep -E "test |panicked|left:|right:|assert|TRACE" || true; done
+        shell: bash
+        run: for i in 1 2; do cargo test -p jojal-app --test full_view -- --nocapture 2>&1 | grep -E "test |panicked|left:|right:|assert|TRACE|^ +(-?[0-9]+|true|false),?|max|after|before" || true; done
