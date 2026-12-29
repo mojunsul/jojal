@@ -55,7 +55,7 @@ fn style(seen: bool) -> Style {
 }
 
 /// 창에 포커스가 있는지. 창이 아직 없으면 `false`.
-fn is_focused(window: &AppWindow) -> bool {
+pub fn is_focused(window: &AppWindow) -> bool {
     window
         .window()
         .with_winit_window(|w| w.has_focus())

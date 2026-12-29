@@ -23,6 +23,7 @@ mod call;
 mod desktop;
 mod frame;
 mod friends;
+mod full_view;
 mod gpu_video;
 #[cfg(test)]
 mod look;
@@ -114,9 +115,21 @@ struct Args {
     #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=240))]
     fps: u32,
 
+    /// 영상을 어디에 그리며 잴지. 고르지 않으면 정보 창의 "재기"와 같은 자리다
+    #[arg(long, value_enum, requires = "bench")]
+    view: Option<View>,
+
     /// 측정 결과를 JSON 파일로도 저장한다
     #[arg(long)]
     report: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum View {
+    /// 친구 화면을 창에서 볼 때
+    Window,
+    /// 친구 화면을 전체 화면으로 볼 때
+    Full,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -327,7 +340,11 @@ fn run(args: Args, home: &Home) -> Result<i32> {
     wire_desktop(&window, home);
 
     // 영상 시험
-    let slot = FrameSlot::new(window.as_weak(), stats.clone());
+    let place = match args.view {
+        Some(_) => gpu_video::Place::Friend,
+        None => gpu_video::Place::Test,
+    };
+    let slot = FrameSlot::new(window.as_weak(), place, stats.clone());
     let runner: Rc<RefCell<Option<VideoRunner>>> = Rc::new(RefCell::new(None));
     let (width, height) = args.size;
     let fps = args.fps;
@@ -443,6 +460,7 @@ fn prepare(window: &AppWindow) {
         .set_native_buttons(cfg!(target_os = "macos"));
     birds::wire(window);
     frame::wire(window);
+    full_view::wire(window);
 }
 
 /// 그리기 방식을 고른다. GPU가 안 되면 CPU 그리기로 바꾼다.
@@ -674,6 +692,14 @@ fn run_bench(
         .window()
         .set_size(slint::LogicalSize::new(1280.0, 780.0));
     window.show().context("창을 띄우지 못했어요")?;
+    let visit = args
+        .view
+        .map(|v| full_view::Visit::start(window, v == View::Full));
+    let warmup = match args.view {
+        // 조작 버튼이 사라진 뒤부터 잰다.
+        Some(_) => Duration::from_secs(7),
+        None => WARMUP,
+    };
 
     /// 잰 숫자, GPU에서 색을 바꿨는지, 색 차이
     type Measured = (stats::Summary, bool, Option<u8>);
@@ -681,7 +707,7 @@ fn run_bench(
     let warmup_timer = slint::Timer::default();
     {
         let stats = stats.clone();
-        warmup_timer.start(slint::TimerMode::SingleShot, WARMUP, move || stats.reset());
+        warmup_timer.start(slint::TimerMode::SingleShot, warmup, move || stats.reset());
     }
     let done_timer = slint::Timer::default();
     {
@@ -692,7 +718,7 @@ fn run_bench(
         let fps = args.fps;
         done_timer.start(
             slint::TimerMode::SingleShot,
-            WARMUP + Duration::from_secs(args.seconds),
+            warmup + Duration::from_secs(args.seconds),
             move || {
                 let summary = stats.summary(fps);
                 // 다 잰 뒤에 영상을 멈추고, GPU가 바꾼 색이 CPU와 같은지 이 기기에서 본다.
@@ -710,12 +736,16 @@ fn run_bench(
     }
     slint::run_event_loop_until_quit().context("화면 실행 실패")?;
     runner.borrow_mut().take();
+    let size = window.window().size();
+    let visited = visit
+        .map(|v| v.finish(window))
+        .transpose()
+        .context("화면 실행 실패")?;
     let _ = window.hide();
 
     let Some((summary, gpu_frames, color_diff)) = result.borrow_mut().take() else {
         bail!("측정이 끝나기 전에 창이 닫혔어요");
     };
-    let size = window.window().size();
     let report = BenchReport {
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
@@ -728,6 +758,7 @@ fn run_bench(
             .map(|n| n.get())
             .unwrap_or(1),
         smooth: summary.smooth(),
+        full_view: visited,
         summary,
     };
     print_report(&report);
@@ -753,6 +784,8 @@ struct BenchReport {
     window_px: (u32, u32),
     cpu_cores: usize,
     smooth: bool,
+    /// 전체 화면에 들어갔다 나온 기록 (`--view`를 골랐을 때만 있다)
+    full_view: Option<full_view::Visited>,
     summary: stats::Summary,
 }
 
