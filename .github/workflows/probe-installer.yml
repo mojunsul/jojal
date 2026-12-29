@@ -1,0 +1,42 @@
+name: probe installer
+on:
+  push:
+    branches: [probe/installer]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+env:
+  PYTHONUTF8: "1"
+  GH_TOKEN: ${{ github.token }}
+jobs:
+  windows:
+    name: windows ${{ matrix.v }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        v: [chats-deleted, key-deleted]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          printf '127.0.0.1 jojal.mojunsul.com\n::1 jojal.mojunsul.com\n' >> /c/Windows/System32/drivers/etc/hosts
+          ipconfig //flushdns
+          id=$(gh api repos/$GITHUB_REPOSITORY/actions/runs/52450886485/artifacts --jq '.artifacts[]|select(.name=="Jojal-windows.zip").id')
+          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip > Jojal-windows.zip
+          7z x Jojal-windows.zip -otarget/zip
+          f=packaging/windows/jojal.iss
+          if [ ${{ matrix.v }} = chats-deleted ]; then
+            sed -i 's#^\[UninstallDelete\]#&\nType: filesandordirs; Name: "{userappdata}\\jojal\\config\\chats"#' $f
+          else
+            printf '\n[UninstallRun]\nFilename: "powershell"; Parameters: "-Command ""cmdkey /list | Select-String io.github.mojunsul.jojal | ForEach-Object {{ cmdkey (chr47 + chr100) }"""; RunOnceId: x\n' > /dev/null
+            cat probe/key.txt >> $f
+          fi
+          git diff $f
+      - shell: pwsh
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp packaging\windows\jojal.iss
+          exit $LASTEXITCODE
+      - run: python3 packaging/windows/test-installer.py Jojal-windows-setup.exe target/zip/Jojal/Jojal.exe

@@ -1,0 +1,3 @@
+
+[UninstallRun]
+Filename: "powershell"; Parameters: "-NoProfile -Command ""cmdkey /list | Select-String 'target=(.*io.github.mojunsul.jojal)' | ForEach-Object {{ cmdkey ('/delete:' + $_.Matches[0].Groups[1].Value) }"""; Flags: runhidden; RunOnceId: "x"
