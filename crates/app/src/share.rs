@@ -153,7 +153,8 @@ fn sound_by_default(target: &CaptureTarget) -> bool {
     match target {
         CaptureTarget::Screen(_)
         | CaptureTarget::TestPattern { .. }
-        | CaptureTarget::MovingWindow { .. } => true,
+        | CaptureTarget::MovingWindow { .. }
+        | CaptureTarget::StillWindow { .. } => true,
         CaptureTarget::Window(_) | CaptureTarget::Picker => false,
     }
 }

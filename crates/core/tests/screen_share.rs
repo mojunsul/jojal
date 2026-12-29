@@ -13,7 +13,7 @@ use jojal_core::call::{
 use jojal_core::capture::{CaptureConfig, CaptureTarget};
 use jojal_core::profile::Friends;
 use jojal_core::share_audio::SHARE_TEST_TONE_HZ;
-use jojal_core::video::{rgba_len, write_rgba, TestPattern};
+use jojal_core::video::{rgba_len, write_rgba, I420Buffer, MovingWindow, TestPattern, VideoBuffer};
 use jojal_core::Identity;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::timeout;
@@ -573,6 +573,74 @@ async fn drag_and_count(room: &str, width: u32, height: u32, fps: u32) {
     drain.abort();
     a.handle.hang_up().await;
     b.handle.hang_up().await;
+}
+
+/// 화면이 멈추면 업로드가 남는 만큼 또렷해진다. 전에는 Mac의 하드웨어 인코더가 흐린 채로 멈췄다 (#220).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_still_screen_becomes_sharp() {
+    let (width, height) = (1920, 1080);
+    let (a, mut b) = connected_pair("still-room").await;
+    if b.video.is_none() {
+        b.wait("B 영상 자리", 10, |e| {
+            matches!(e, CallEvent::RemoteVideo { .. })
+        })
+        .await;
+    }
+    let sent = MovingWindow::new(width, height, 30).now();
+    a.handle
+        .start_share(CaptureConfig {
+            target: CaptureTarget::StillWindow { width, height },
+            ..pattern(width, height, 30)
+        })
+        .unwrap();
+    let started = std::time::Instant::now();
+    let video = b.video.as_mut().unwrap();
+    let mut best = 0.0_f64;
+    // 보통 2~3초면 되지만, 느린 CI 기기에서는 대역폭 추정이 늦게 오른다.
+    while best < STILL_DB && started.elapsed() < Duration::from_secs(30) {
+        if let Ok(Some(frame)) = timeout(Duration::from_secs(5), video.next_frame()).await {
+            if (frame.buffer.width(), frame.buffer.height()) == (width, height) {
+                best = best.max(likeness(&sent, &frame.buffer.to_i420()));
+            }
+        }
+    }
+    let line = a.handle.stats().await.unwrap()[0].stats.send_line();
+    println!(
+        "{best:.1}dB, {:.1}초, {line:?}",
+        started.elapsed().as_secs_f64()
+    );
+    assert!(
+        best >= STILL_DB,
+        "멈춘 화면이 {best:.1}dB에 머무름, {line:?}"
+    );
+    a.handle.hang_up().await;
+    b.handle.hang_up().await;
+}
+
+/// 멈춘 글자가 원본만큼 또렷하다고 볼 선 (밝기의 PSNR). 이 그림에서 VP9는 43~45dB, Mac의
+/// 하드웨어는 45dB까지 간다. #220을 고치기 전의 Mac은 30초를 기다려도 35dB다.
+const STILL_DB: f64 = 40.0;
+
+/// 가운데 있는 글자 창의 밝기가 얼마나 같은지 (PSNR, dB). 클수록 같다.
+fn likeness(a: &I420Buffer, b: &I420Buffer) -> f64 {
+    let (w, h) = (a.width() as usize, a.height() as usize);
+    let row = |f: &I420Buffer, y: usize| -> Vec<i32> {
+        let from = y * f.strides().0 as usize;
+        f.data().0[from..from + w]
+            .iter()
+            .map(|v| i32::from(*v))
+            .collect()
+    };
+    let apart: i64 = (h / 5..h * 4 / 5)
+        .map(|y| {
+            let pairs = row(a, y).into_iter().zip(row(b, y));
+            pairs
+                .map(|(a, b)| i64::from((a - b) * (a - b)))
+                .sum::<i64>()
+        })
+        .sum();
+    let mean = (apart as f64 / (w * h * 9 / 25) as f64).max(1e-6);
+    10.0 * (255.0 * 255.0 / mean).log10()
 }
 
 /// 두 쪽이 VP8을 고르면 VP8로 오간다 (코덱 순서 정하기가 실제로 먹는지).
