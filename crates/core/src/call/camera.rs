@@ -18,7 +18,7 @@ use libwebrtc::video_track::RtcVideoTrack;
 use super::*;
 use crate::camera::plan::{is_tight, sending, Link, Sending, DEFAULT_VIEW};
 use crate::camera::{FPS, MAX_SIZE};
-use crate::quality::{camera_codec, share_start_bitrate};
+use crate::quality::{camera_codec, receiver_video_codecs, share_start_bitrate};
 
 /// 카메라 트랙의 이름.
 pub(crate) const CAMERA_TRACK: &str = "jojal-camera";
@@ -129,9 +129,18 @@ impl Engine {
         let track = self
             .factory
             .create_video_track(CAMERA_TRACK, self.camera.source.clone());
+        let id = track.id();
         let sender = pc
             .add_track(MediaStreamTrack::Video(track), &[STREAM])
             .map_err(|e| anyhow!("카메라 트랙 추가 실패: {e:?}"))?;
+        // 화면 자리와 같은 목록을 쓴다. 정하지 않으면 Mac에서 두 자리가 같은 번호를 다른 H.264
+        // 수준(5.2와 3.1)으로 적어 libwebrtc가 번호가 겹친다고 한다. 보낼 코덱은 켤 때 고른다.
+        let mut all = pc.transceivers().into_iter();
+        let place = all.find(|t| t.sender().track().is_some_and(|t| t.id() == id));
+        let codecs = receiver_video_codecs(&self.factory);
+        if let Some(Err(e)) = place.map(|t| t.set_codec_preferences(codecs)) {
+            log::warn!("카메라 코덱 목록 정하기 실패: {e:?}");
+        }
         if let Some(s) = self.sessions.get_mut(peer) {
             s.camera_sender = Some(sender);
         }

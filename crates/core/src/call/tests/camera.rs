@@ -163,12 +163,47 @@ async fn both_sides_have_a_place_for_a_camera_and_nothing_goes_out_yet() {
             }
         }
         assert_eq!(kinds, ["screen", "camera"]);
+        let sdp = s.s(&k).pc.current_local_description().unwrap();
+        assert_eq!(clashing_formats(&sdp.to_string()), [""; 0]);
         let again =
             s.e.factory
                 .create_video_track("x", s.e.share.source.clone());
         s.e.on_remote_camera_track(k, again);
         assert!(s.log().is_empty(), "연결마다 한 번만 넘긴다");
     }
+}
+
+/// 영상 자리마다 다른 형식으로 적힌 코덱 번호들. 한 연결 안에서는 번호 하나가 한 형식이어야 한다.
+fn clashing_formats(sdp: &str) -> Vec<String> {
+    let (mut seen, mut clashing) = (HashMap::new(), vec![]);
+    for section in sdp.split("m=").filter(|s| s.starts_with("video ")) {
+        for line in section.lines() {
+            let format = ["a=rtpmap:", "a=fmtp:"].iter().find_map(|kind| {
+                let (number, format) = line.strip_prefix(kind)?.split_once(' ')?;
+                Some(((*kind, number), format.trim()))
+            });
+            let Some((key, format)) = format else {
+                continue;
+            };
+            if *seen.entry(key).or_insert(format) != format {
+                clashing.push(line.trim().to_owned());
+            }
+        }
+    }
+    clashing
+}
+
+#[test]
+fn a_number_with_two_formats_is_found() {
+    // Mac에서 실제로 나왔던 것
+    let video = |level: &str| {
+        format!("m=video 9 X 98\r\na=rtpmap:98 H264/90000\r\na=fmtp:98 profile-level-id=42e0{level}\r\n")
+    };
+    assert_eq!(clashing_formats(&(video("34") + &video("34"))), [""; 0]);
+    assert_eq!(
+        clashing_formats(&(video("34") + &video("1f"))),
+        ["a=fmtp:98 profile-level-id=42e01f"]
+    );
 }
 
 /// 카메라가 생기기 전의 앱은 영상 자리를 하나만 제안한다.
