@@ -154,7 +154,8 @@ async fn one_person_shares_at_a_time() {
     // 멈추면 다른 사람이 시작할 수 있다.
     all[0].handle.stop_share();
     until("가가 멈춤", &mut all, |all| {
-        all.iter().all(|m| m.shown.is_none())
+        // 내가 멈췄다는 알림까지 기다려야 다음 판의 것으로 여기지 않는다.
+        !all[0].stopped.is_empty() && all.iter().all(|m| m.shown.is_none())
     })
     .await;
 
@@ -175,14 +176,17 @@ async fn one_person_shares_at_a_time() {
         for (i, m) in all.iter().enumerate() {
             for why in &m.stopped {
                 let why = why.as_deref().unwrap_or_default();
-                assert!(i != one && why.ends_with("이 먼저 공유하고 있어요"));
+                let given_way = why.ends_with("이 먼저 공유하고 있어요");
+                assert!(i != one && given_way, "{} {why:?}", m.name);
             }
         }
         println!("{round}: {}", all[one].name);
         all[one].handle.stop_share();
         until("다시 빈자리", &mut all, |all| {
-            all.iter()
-                .all(|m| m.shown.is_none() && !m.handle.is_sharing())
+            !all[one].stopped.is_empty()
+                && all
+                    .iter()
+                    .all(|m| m.shown.is_none() && !m.handle.is_sharing())
         })
         .await;
     }
