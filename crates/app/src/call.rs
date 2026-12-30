@@ -580,6 +580,13 @@ async fn run(
                     }
                     refresh_secure(w);
                 });
+                for p in &peers {
+                    for line in p.stats.camera_lines() {
+                        log::info!("카메라 {} {line}", p.name);
+                    }
+                }
+                let numbers = camera::Numbers::of(&peers);
+                ui(&window, move |w| camera::set_numbers(w, &numbers));
                 let mine = handle.is_sharing();
                 if !mine {
                     last_capture = None;

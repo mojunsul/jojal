@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 
-use jojal_core::call::RemoteVideo;
+use jojal_core::call::{PeerStats, RemoteVideo};
 use jojal_core::camera::{list_cameras, mirrored, Camera, CameraInfo, CameraProblem, CameraTarget};
 use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel, Weak};
 use tokio::sync::mpsc::UnboundedSender;
@@ -182,6 +182,60 @@ pub fn set_picture(w: &AppWindow, place: u8, image: Image) {
     w.set_face_pictures(ModelRc::new(VecModel::from(all)));
 }
 
+/// 얼굴에 보여 줄 크기와 fps. 자세한 것은 로그에만 남긴다.
+#[derive(Debug, Default, PartialEq)]
+pub struct Numbers {
+    mine: String,
+    friends: Vec<(String, String)>,
+}
+
+impl Numbers {
+    pub fn of(peers: &[PeerStats]) -> Self {
+        let text = |w: u32, h: u32, fps: f64| format!("{w}×{h} {fps:.0}fps");
+        // 보내기를 멈춘 연결에는 앞의 크기가 남아 있고 fps만 0이다.
+        let mine = peers
+            .iter()
+            .filter_map(|p| p.stats.camera_send.as_ref())
+            .filter(|s| s.width > 0 && s.fps > 0.0)
+            .max_by_key(|s| s.height);
+        let friends = peers.iter().filter_map(|p| {
+            let r = p.stats.camera_recv.as_ref().filter(|r| r.width > 0)?;
+            Some((p.name.clone(), text(r.width, r.height, r.fps)))
+        });
+        Self {
+            mine: mine.map_or_else(String::new, |s| text(s.width, s.height, s.fps)),
+            friends: friends.collect(),
+        }
+    }
+}
+
+/// 얼굴마다의 숫자를 바꾼다. 카메라를 끈 사람의 것은 지운다.
+pub fn set_numbers(w: &AppWindow, numbers: &Numbers) {
+    keep_numbers(w, |name, _| match name {
+        None => numbers.mine.as_str().into(),
+        Some(name) => {
+            let found = numbers.friends.iter().find(|(n, _)| n == name);
+            found.map_or_else(SharedString::new, |(_, text)| text.into())
+        }
+    });
+}
+
+/// 얼굴이 있는 자리마다(나는 이름이 없다) 새 숫자를 묻고, 빈자리는 지운다. 달라진 것만 바꾼다.
+fn keep_numbers(w: &AppWindow, new: impl Fn(Option<&str>, SharedString) -> SharedString) {
+    let numbers = w.get_face_numbers();
+    let mut all = vec![SharedString::new(); FACES];
+    let old = |place: usize| numbers.row_data(place).unwrap_or_default();
+    if w.get_camera_on() {
+        all[0] = new(None, old(0));
+    }
+    for p in w.get_peers().iter().filter(|p| p.camera && p.face > 0) {
+        all[p.face as usize] = new(Some(&p.name), old(p.face as usize));
+    }
+    if all.iter().enumerate().any(|(i, text)| *text != old(i)) {
+        w.set_face_numbers(ModelRc::new(VecModel::from(all)));
+    }
+}
+
 /// 내 카메라가 친구들에게 보이기 시작했거나 꺼졌다.
 pub fn set_mine(w: &AppWindow, on: bool) {
     w.set_camera_on(on);
@@ -224,6 +278,7 @@ pub fn seat(w: &AppWindow) {
     let (faces, sitting) = peers.iter().partition(|p| p.camera && p.face > 0);
     update(w.get_faces(), faces, |m| w.set_faces(m));
     update(w.get_sitting(), sitting, |m| w.set_sitting(m));
+    keep_numbers(w, |_, old| old);
 }
 
 /// 같은 사람들이면 줄마다 바꾼다. 목록을 통째로 바꾸면 열어 둔 메뉴가 닫힌다.

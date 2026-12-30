@@ -6,12 +6,15 @@
 import { Theme } from "theme.slint";
 import { Btn, BtnKind, Icon, IconBtn, Picker } from "widgets.slint";
 import { PeerItem } from "data.slint";
+import { Numbers } from "share.slint";
 
 export enum FacePlace { stage, beside, above-chat, floating }
 
 component FaceTile inherits Rectangle {
     in property <image> picture;
     in property <string> name;
+    // 오가는 크기와 fps. 비어 있으면 보이지 않는다.
+    in property <string> numbers;
     // 화면을 공유하는 사람
     in property <bool> sharing;
     // 아래 그림과 구별되게 테두리와 그림자를 두를지
@@ -91,6 +94,15 @@ component FaceTile inherits Rectangle {
             }
         }
     }
+    // 이름은 왼쪽 아래, 메뉴는 오른쪽 위에 있다.
+    if root.numbers != "": Numbers {
+        x: 8px;
+        y: 8px;
+        small: true;
+        text: root.numbers;
+        // 칸이 너무 좁으면 얼굴만 보인다. 메뉴가 나올 때는 그 옆에 들어갈 때만 보인다.
+        visible: self.width + (root.menu-shown ? 46px : 16px) <= root.width;
+    }
     if root.sharing || root.raised: Rectangle {
         border-radius: root.radius;
         border-width: root.sharing ? 2.5px : 1px;
@@ -104,6 +116,9 @@ export component FaceLayer inherits Rectangle {
     in property <[PeerItem]> people;
     // 자리마다의 그림. 0번은 나다.
     in property <[image]> pictures;
+    // 자리마다의 크기와 fps, 그것을 보일지
+    in property <[string]> numbers;
+    in property <bool> numbers-shown;
     in property <bool> mine;
     // 아래 줄에 앉은 새가 있는지 (stage에서만)
     in property <bool> birds;
@@ -171,6 +186,7 @@ export component FaceLayer inherits Rectangle {
         radius: root.place == FacePlace.stage || root.place == FacePlace.floating ? 8px : 6px;
         picture: root.pictures[p.face];
         name: p.name;
+        numbers: root.numbers-shown ? root.numbers[p.face] : "";
         sharing: p.sharing;
         raised: root.place == FacePlace.floating;
         has-menu: true;
@@ -185,6 +201,7 @@ export component FaceLayer inherits Rectangle {
         radius: root.place == FacePlace.stage || root.place == FacePlace.floating ? 8px : 6px;
         picture: root.pictures[0];
         name: "나";
+        numbers: root.numbers-shown ? root.numbers[0] : "";
         raised: root.place == FacePlace.floating || root.place == FacePlace.stage;
     }
 }

@@ -275,6 +275,13 @@ fn turn_cameras_on(w: &AppWindow, members: &[&str], count: usize) -> Result<()> 
         camera::show_as_face(w, name, place);
         camera::set_picture(w, place, face_picture(i + 1)?);
     }
+    // 친구마다 보내고 받는 크기가 조금씩 다르다.
+    let size = if count > 2 { "480×270" } else { "1280×720" };
+    let mut numbers = vec![slint::SharedString::default(); crate::gpu_video::FACES];
+    for (place, text) in numbers.iter_mut().enumerate().take(count + 1) {
+        *text = format!("{size} {}fps", 30 - place % 2).into();
+    }
+    w.set_face_numbers(model(numbers));
     Ok(())
 }
 
