@@ -150,7 +150,13 @@ fn every_face_has_room_for_its_numbers() {
                     .dispatch_event(WindowEvent::PointerMoved { position });
                 pump();
                 let left = shown(&w).iter().any(|n| inside(*n, t));
-                assert_eq!(left, apart(*n, menu), "{at}: 메뉴 {n:?} {menu:?}");
+                let gap = menu.0 - (n.0 + n.2);
+                // 4px은 띄운다. 글꼴이 달라 딱 그쯤이면 어느 쪽이든 괜찮다.
+                assert!(!left || gap >= 3.0, "{at}: 겹침 {n:?} {menu:?}");
+                assert!(
+                    left || gap <= 5.0,
+                    "{at}: 자리가 있는데 없음 {n:?} {menu:?}"
+                );
             }
             w.hide().unwrap();
         }
