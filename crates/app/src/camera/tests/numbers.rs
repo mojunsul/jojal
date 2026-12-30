@@ -3,16 +3,42 @@
 use i_slint_backend_testing::ElementHandle;
 use jojal_core::media_key::MediaEncryption;
 use jojal_core::quality::{CallStats, VideoRecvStats, VideoSendStats};
-use slint::platform::WindowEvent;
+use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{LogicalPosition, LogicalSize};
 
 use super::view::{
     apart, area, button, inside, mine, no_tiles, people, tile, tiles, watch, Area, NAMES,
 };
 use super::*;
-use crate::testing::skip;
+use crate::settings::ThemeChoice;
+use crate::testing::{skip, TempDir};
 
 const TEXT: &str = "1280×720 30fps";
+const SHARE: &str = "1920×1080 60fps";
+const SHARE_CHECK: &str = "공유 화면에 크기와 fps 보기";
+const CAMERA_CHECK: &str = "카메라에 크기와 fps 보기";
+
+/// 정보 창을 열어 누르고 닫는다. 누른 뒤에 켜져 있는지.
+fn check(w: &AppWindow, what: &str) -> bool {
+    w.set_show_about(true);
+    pump();
+    find(w, what).mock_single_click(PointerEventButton::Left);
+    pump();
+    let on = find(w, what).accessible_checked() == Some(true);
+    w.set_show_about(false);
+    pump();
+    on
+}
+
+/// 이 폴더의 설정으로 켠 앱에서 얼굴 셋이 보인다.
+fn open(dir: &TempDir) -> AppWindow {
+    let w = people(2, 0);
+    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    wire(&w, &tx, Faces::new(w.as_weak()), &dir.0);
+    mine(&w, true);
+    everyone(&w);
+    w
+}
 
 fn stats(name: &str, sent: (u32, u32, f64), got: (u32, u32, f64)) -> PeerStats {
     PeerStats {
@@ -170,23 +196,19 @@ fn numbers_follow_the_setting_and_the_buttons() {
         let w = people(2, 0);
         crate::full_view::wire(&w);
         mine(&w, true);
-        w.set_share_stats("1920×1080 60fps".into());
+        w.set_share_stats(SHARE.into());
         watch(&w);
         assert!(shown(&w).is_empty(), "아직 모르면 비운다");
         everyone(&w);
         assert_eq!(shown(&w).len(), 3);
-        w.set_show_share_stats(false);
-        pump();
-        assert!(shown(&w).is_empty() && !shows(&w, "1920×1080 60fps"));
-        w.set_show_share_stats(true);
-        w.set_show_about(true);
-        pump();
-        find(&w, "화면과 얼굴에 크기와 fps 보기").invoke_accessible_default_action();
-        pump();
-        assert!(!w.get_show_share_stats());
-        w.set_show_share_stats(true);
-        w.set_show_about(false);
-        pump();
+        // 둘은 따로 켜고 끈다
+        let seen = || (shown(&w).len(), shows(&w, SHARE));
+        for (what, left) in [(SHARE_CHECK, (3, false)), (CAMERA_CHECK, (0, true))] {
+            check(&w, what);
+            assert_eq!(seen(), left, "{what}");
+            check(&w, what);
+            assert_eq!(seen(), (3, true), "{what}");
+        }
 
         button(&w, "전체 화면");
         w.window().set_size(LogicalSize::new(1920.0, 1080.0));
@@ -250,5 +272,40 @@ fn everyone_has_their_own_numbers() {
             assert!(inside(words, tile(&w, name)), "{name}");
         }
         w.hide().unwrap();
+    });
+}
+
+/// 10, 11, 12
+#[test]
+fn only_a_real_choice_is_remembered() {
+    on_ui(|| {
+        let dir = TempDir::new();
+        let saved = || AppSettings::load(&dir.0).camera_stats;
+        let theme = |theme| {
+            let s = AppSettings::load(&dir.0);
+            AppSettings { theme, ..s }.save(&dir.0);
+        };
+        // 고른 적이 없으면 켜져 있고, 켜 보거나 다른 것을 저장해도 고른 것이 되지 않는다
+        for choice in [ThemeChoice::Dark, ThemeChoice::Light] {
+            let w = open(&dir);
+            assert_eq!(shown(&w).len(), 3);
+            w.hide().unwrap();
+            theme(choice);
+            assert_eq!(saved(), None);
+        }
+        for on in [false, true] {
+            let w = open(&dir);
+            assert_eq!(check(&w, CAMERA_CHECK), on);
+            assert_eq!(saved(), Some(on));
+            let kept = AppSettings::load(&dir.0).theme;
+            assert_eq!(kept, ThemeChoice::Light, "다른 설정은 그대로다");
+            w.hide().unwrap();
+            theme(ThemeChoice::Dark);
+            theme(ThemeChoice::Light);
+            let again = open(&dir);
+            assert_eq!(shown(&again).len(), if on { 3 } else { 0 });
+            assert_eq!(saved(), Some(on));
+            again.hide().unwrap();
+        }
     });
 }

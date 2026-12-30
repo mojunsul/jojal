@@ -988,9 +988,10 @@ mod tests {
             let device = |mic, speaker| AudioMode::Device { mic, speaker };
             assert_eq!(read_audio(&w, &dir.0), device(None, None));
             assert_eq!(AppSettings::load(&dir.0).microphone, "");
-            // 통화를 시작하며 소리 장치를 저장해도 고른 테마는 그대로다
+            // 통화를 시작하며 소리 장치를 저장해도 고른 테마와 얼굴 숫자는 그대로다
             AppSettings {
                 theme: ThemeChoice::Dark,
+                camera_stats: Some(false),
                 ..AppSettings::default()
             }
             .save(&dir.0);
@@ -1004,6 +1005,7 @@ mod tests {
                 tone_mode: false,
                 theme: ThemeChoice::Dark,
                 camera: String::new(),
+                camera_stats: Some(false),
             };
             assert_eq!(AppSettings::load(&dir.0), want);
 

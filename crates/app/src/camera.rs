@@ -532,6 +532,20 @@ pub fn wire(
     dir: &Path,
 ) {
     wire_source(window, commands, faces, dir, REAL);
+    remember_numbers(window, dir);
+}
+
+/// 얼굴의 숫자를 지난번에 고른 대로 보이고, 새로 고르면 바로 저장한다.
+fn remember_numbers(window: &AppWindow, dir: &Path) {
+    window.set_show_camera_stats(AppSettings::load(dir).shows_camera_stats());
+    let dir = dir.to_path_buf();
+    window.on_camera_stats_picked(move |on| {
+        AppSettings {
+            camera_stats: Some(on),
+            ..AppSettings::load(&dir)
+        }
+        .save(&dir);
+    });
 }
 
 /// 화면 스레드에서 카메라 스레드에 일을 시킨다. 스레드는 카메라를 처음 쓸 때 만든다.

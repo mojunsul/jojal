@@ -31,9 +31,19 @@ pub struct AppSettings {
     pub theme: ThemeChoice,
     /// 고른 카메라 (비어 있으면 기본 카메라)
     pub camera: String,
+    /// 얼굴에 크기와 fps를 보일지. 직접 고른 적이 없으면 비워 두고 파일에도 적지 않는다.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera_stats: Option<bool>,
 }
 
+/// 고른 적이 없는 사람에게 얼굴의 크기와 fps를 보일지. 정식 버전부터는 끈다(#226).
+const SHOW_CAMERA_STATS: bool = true;
+
 impl AppSettings {
+    pub fn shows_camera_stats(&self) -> bool {
+        self.camera_stats.unwrap_or(SHOW_CAMERA_STATS)
+    }
+
     /// 읽는다. 파일이 없거나 깨졌으면 기본값.
     pub fn load(dir: &Path) -> Self {
         fs::read_to_string(dir.join(FILE))
@@ -81,6 +91,7 @@ mod tests {
             tone_mode: true,
             theme: ThemeChoice::Dark,
             camera: "FaceTime".into(),
+            camera_stats: Some(false),
         };
         s.save(&dir);
         assert_eq!(AppSettings::load(&dir), s);
@@ -111,6 +122,11 @@ mod tests {
         let s = AppSettings::load(&dir.0);
         assert_eq!((s.microphone.as_str(), s.tone_mode), ("마이크", false));
         assert_eq!(s.theme, ThemeChoice::System, "테마를 고를 수 없던 판");
+        assert_eq!(s.camera_stats, None);
+        // 고른 적이 없으면 파일에도 적지 않는다. 그래야 나중에 기본을 바꿀 수 있다.
+        s.save(&dir.0);
+        let saved = fs::read_to_string(dir.0.join(FILE)).unwrap();
+        assert!(!saved.contains("camera_stats"), "{saved}");
         // 다음 판이 새로 만든 테마를 모르더라도 나머지 설정은 읽는다
         let new = r#"{"theme":"sepia","microphone":"마이크","tone_mode":true}"#;
         fs::write(dir.0.join(FILE), new).unwrap();

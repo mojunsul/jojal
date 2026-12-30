@@ -296,6 +296,9 @@ export component AppWindow inherits Window {
     changed camera-sheet-open => { if !root.camera-sheet-open && root.full-view { keys.focus(); } }
 
     in-out property <bool> show-share-stats: true;
+    // 얼굴의 크기와 fps. 처음 값은 Rust가 정한다.
+    in-out property <bool> show-camera-stats: true;
+    callback camera-stats-picked(bool);
     // 신호가 약해서 화질을 낮췄다는 안내 (숫자 보기를 꺼도 아래 막대 왼쪽에 보인다)
     in property <string> send-weak;
     in property <string> recv-weak;
@@ -715,7 +718,7 @@ export component AppWindow inherits Window {
                             people: root.faces;
                             pictures: root.face-pictures;
                             numbers: root.face-numbers;
-                            numbers-shown: root.show-share-stats && (!root.full-view || root.awake);
+                            numbers-shown: root.show-camera-stats && (!root.full-view || root.awake);
                             mine: root.camera-on;
                             birds: root.sitting.length + root.ringing.length > 0;
                             is-host: root.is-host;
@@ -1157,8 +1160,14 @@ export component AppWindow inherits Window {
         }
         Rectangle { height: 14px; }
         Check {
-            text: "화면과 얼굴에 크기와 fps 보기";
+            text: "공유 화면에 크기와 fps 보기";
             checked <=> root.show-share-stats;
+        }
+        Rectangle { height: 6px; }
+        Check {
+            text: "카메라에 크기와 fps 보기";
+            checked <=> root.show-camera-stats;
+            toggled => { root.camera-stats-picked(self.checked); }
         }
         Rectangle { height: 14px; }
         SectionTitle { text: "문제가 생겼을 때"; }
