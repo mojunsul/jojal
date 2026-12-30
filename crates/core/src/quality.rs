@@ -548,6 +548,62 @@ pub struct VideoRecvStats {
     pub codec: String,
 }
 
+impl VideoSendStats {
+    /// 영상 하나의 요약.
+    fn line(&self) -> String {
+        let bitrate = if self.bitrate_known {
+            format!("{:.2}Mbps", self.bitrate_bps / 1e6)
+        } else {
+            "비트레이트 재는 중".to_owned()
+        };
+        let mut line = format!(
+            "{}x{} {:.0}fps {} (목표 {:.2}Mbps) {} {}{}",
+            self.width,
+            self.height,
+            self.fps,
+            bitrate,
+            self.target_bitrate_bps / 1e6,
+            short_codec(&self.codec),
+            self.encoder,
+            if self.hardware { "(하드웨어)" } else { "" }
+        );
+        if let (Some(ms), Some(qp)) = (self.encode_ms, self.qp) {
+            line.push_str(&format!(", 압축 {ms:.1}ms QP {qp:.0}"));
+        }
+        if !self.limited_by.is_empty() {
+            line.push_str(&format!(", {} 때문에 낮춤", self.limited_by));
+        }
+        line
+    }
+}
+
+impl VideoRecvStats {
+    /// 영상 하나의 요약.
+    fn line(&self) -> String {
+        format!(
+            "{}x{} {:.0}fps {:.2}Mbps {} {}{}",
+            self.width,
+            self.height,
+            self.fps,
+            self.bitrate_bps / 1e6,
+            short_codec(&self.codec),
+            self.decoder,
+            if self.hardware { "(하드웨어)" } else { "" }
+        )
+    }
+
+    /// 매끄럽지 않았으면 그 숫자.
+    fn trouble(&self) -> String {
+        if self.freezes == 0 && self.frames_dropped == 0 {
+            return String::new();
+        }
+        format!(
+            ", 멈춤 {}번, 버린 프레임 {}",
+            self.freezes, self.frames_dropped
+        )
+    }
+}
+
 /// 통화 숫자 한 묶음.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CallStats {
@@ -605,31 +661,21 @@ impl CallStats {
         })
     }
 
+    /// 오가는 카메라의 한 줄 요약들 (예: "보냄 640x360 30fps 0.50Mbps (목표 0.60Mbps) VP8 libvpx").
+    pub fn camera_lines(&self) -> Vec<String> {
+        let sent = self.camera_send.as_ref();
+        let got = self.camera_recv.as_ref();
+        let sent = sent.filter(|s| s.width > 0 && s.fps > 0.0);
+        let got = got.filter(|r| r.width > 0);
+        let sent = sent.map(|s| format!("보냄 {}", s.line()));
+        let got = got.map(|r| format!("받음 {}{}", r.line(), r.trouble()));
+        sent.into_iter().chain(got).collect()
+    }
+
     /// 보내는 화면 한 줄 요약 (예: "1920x1080 30fps 2.1Mbps H264 VideoToolbox(하드웨어)").
     pub fn send_line(&self) -> Option<String> {
         let s = self.video_send.as_ref().filter(|s| s.width > 0)?;
-        let bitrate = if s.bitrate_known {
-            format!("{:.2}Mbps", s.bitrate_bps / 1e6)
-        } else {
-            "비트레이트 재는 중".to_owned()
-        };
-        let mut line = format!(
-            "{}x{} {:.0}fps {} (목표 {:.2}Mbps) {} {}{}",
-            s.width,
-            s.height,
-            s.fps,
-            bitrate,
-            s.target_bitrate_bps / 1e6,
-            short_codec(&s.codec),
-            s.encoder,
-            if s.hardware { "(하드웨어)" } else { "" }
-        );
-        if let (Some(ms), Some(qp)) = (s.encode_ms, s.qp) {
-            line.push_str(&format!(", 압축 {ms:.1}ms QP {qp:.0}"));
-        }
-        if !s.limited_by.is_empty() {
-            line.push_str(&format!(", {} 때문에 낮춤", s.limited_by));
-        }
+        let mut line = s.line();
         if let Some(bps) = self.available_outgoing_bps {
             line.push_str(&format!(", 업로드 여유 {:.1}Mbps", bps / 1e6));
         }
@@ -648,25 +694,11 @@ impl CallStats {
     /// 받는 화면 한 줄 요약.
     pub fn recv_line(&self) -> Option<String> {
         let r = self.video_recv.as_ref().filter(|r| r.width > 0)?;
-        let mut line = format!(
-            "{}x{} {:.0}fps {:.2}Mbps {} {}{}",
-            r.width,
-            r.height,
-            r.fps,
-            r.bitrate_bps / 1e6,
-            short_codec(&r.codec),
-            r.decoder,
-            if r.hardware { "(하드웨어)" } else { "" }
-        );
+        let mut line = r.line();
         if let Some(level) = self.share_level {
             line.push_str(&format!(", 소리 {level:.2}"));
         }
-        if r.freezes > 0 || r.frames_dropped > 0 {
-            line.push_str(&format!(
-                ", 멈춤 {}번, 버린 프레임 {}",
-                r.freezes, r.frames_dropped
-            ));
-        }
+        line.push_str(&r.trouble());
         if let Some(rtt) = self.rtt_ms {
             line.push_str(&format!(", 왕복 {rtt:.0}ms"));
         }
@@ -1768,6 +1800,23 @@ mod tests {
             (r.freezes, r.frames_dropped) = (freezes, dropped);
             assert!(s.recv_line().unwrap().contains("멈춤"));
         }
+
+        // 카메라의 숫자는 화면과 따로 로그에 남는다
+        assert!(s.camera_lines().is_empty(), "화면의 숫자는 섞지 않는다");
+        s.camera_send = s.video_send.take();
+        s.camera_recv = s.video_recv.take();
+        assert_eq!(
+            s.camera_lines(),
+            ["받음 2x0 0fps 0.00Mbps VP8 D, 멈춤 0번, 버린 프레임 1"],
+            "보내기를 멈추면 fps가 0이다"
+        );
+        s.camera_send.as_mut().unwrap().fps = 30.0;
+        assert_eq!(
+            s.camera_lines()[0],
+            "보냄 2x0 30fps 0.00Mbps (목표 0.00Mbps) H264 VT(하드웨어)"
+        );
+        s.camera_recv.as_mut().unwrap().width = 0;
+        assert_eq!(s.camera_lines().len(), 1);
     }
 
     #[test]

@@ -9,12 +9,12 @@ use crate::call::with_peers;
 use crate::testing::{log, skip};
 use crate::NoticeItem;
 
-type Area = (f32, f32, f32, f32);
+pub type Area = (f32, f32, f32, f32);
 
-const NAMES: [&str; 7] = ["가온", "나래", "다솜", "라온", "마루", "바다", "사랑이네"];
+pub const NAMES: [&str; 7] = ["가온", "나래", "다솜", "라온", "마루", "바다", "사랑이네"];
 
 /// 앞의 `faces`명은 얼굴, 뒤의 `birds`명은 새인 통화.
-fn people(faces: usize, birds: usize) -> AppWindow {
+pub fn people(faces: usize, birds: usize) -> AppWindow {
     let w = window();
     w.window().set_size(LogicalSize::new(972.0, 656.0));
     w.set_call_phase("in-call".into());
@@ -38,12 +38,12 @@ fn people(faces: usize, birds: usize) -> AppWindow {
     w
 }
 
-fn mine(w: &AppWindow, on: bool) {
+pub fn mine(w: &AppWindow, on: bool) {
     set_mine(w, on);
     pump();
 }
 
-fn watch(w: &AppWindow) {
+pub fn watch(w: &AppWindow) {
     set_peer_sharing(w, "가온", true);
     w.set_remote_sharer("가온".into());
     w.set_remote_sharing(true);
@@ -53,7 +53,7 @@ fn watch(w: &AppWindow) {
 /// 친구 화면을 보는 동안 내 공유 버튼은 막혀 있다.
 const SHARE: &str = "화면 공유, 가온 님이 공유하고 있어요";
 
-fn area(e: &ElementHandle) -> Area {
+pub fn area(e: &ElementHandle) -> Area {
     let (at, size) = (e.absolute_position(), e.size());
     (at.x, at.y, size.width, size.height)
 }
@@ -66,12 +66,12 @@ fn bottom(a: Area) -> f32 {
     a.1 + a.3
 }
 
-fn apart(a: Area, b: Area) -> bool {
+pub fn apart(a: Area, b: Area) -> bool {
     let e = 0.01;
     right(a) <= b.0 + e || right(b) <= a.0 + e || bottom(a) <= b.1 + e || bottom(b) <= a.1 + e
 }
 
-fn inside(a: Area, room: Area) -> bool {
+pub fn inside(a: Area, room: Area) -> bool {
     let e = 0.01;
     a.0 >= room.0 - e
         && a.1 >= room.1 - e
@@ -84,7 +84,7 @@ fn all_apart(all: &[Area]) -> bool {
 }
 
 /// 보이는 얼굴들. 나는 "나"로 끝에 있다.
-fn tiles(w: &AppWindow) -> Vec<Area> {
+pub fn tiles(w: &AppWindow) -> Vec<Area> {
     let found = ElementHandle::find_by_element_type_name(w, "FaceTile");
     found
         .filter(|e| e.computed_opacity() > 0.0 && e.size().width > 0.0)
@@ -92,7 +92,7 @@ fn tiles(w: &AppWindow) -> Vec<Area> {
         .collect()
 }
 
-fn tile(w: &AppWindow, name: &str) -> Area {
+pub fn tile(w: &AppWindow, name: &str) -> Area {
     let labels = [
         format!("{name}, 카메라 켬"),
         format!("{name}, 화면 공유 중, 카메라 켬"),
@@ -102,7 +102,7 @@ fn tile(w: &AppWindow, name: &str) -> Area {
     area(&found.remove(0))
 }
 
-fn no_tiles(w: &AppWindow) -> bool {
+pub fn no_tiles(w: &AppWindow) -> bool {
     !NAMES.iter().chain(&["나"]).any(|n| {
         shows(w, &format!("{n}, 카메라 켬")) || shows(w, &format!("{n}, 화면 공유 중, 카메라 켬"))
     })
@@ -132,7 +132,7 @@ fn press(w: &AppWindow, key: impl Into<SharedString>) {
     pump();
 }
 
-fn button(w: &AppWindow, label: &str) {
+pub fn button(w: &AppWindow, label: &str) {
     find(w, label).invoke_accessible_default_action();
     pump();
 }

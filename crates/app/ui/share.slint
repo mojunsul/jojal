@@ -9,14 +9,16 @@ import { PeerItem, ShareSource } from "data.slint";
 // 영상 위에 얹는 숫자 ("1660×1080 60fps")
 export component Numbers inherits Rectangle {
     in property <string> text;
-    width: words.preferred-width + 16px;
+    // 얼굴처럼 좁은 곳에 얹는지
+    in property <bool> small;
+    width: words.preferred-width + (root.small ? 12px : 16px);
     height: words.preferred-height + 6px;
     border-radius: 4px;
     background: #000000A6;
     words := Text {
         text: root.text;
         color: #FFFFFF;
-        font-size: 12px;
+        font-size: root.small ? 11px : 12px;
         horizontal-alignment: center;
     }
 }

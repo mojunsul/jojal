@@ -13,6 +13,7 @@ use crate::testing::{
     find, find_all, needs_drawing, on_ui, pump, shows, wait_until, window, TempDir,
 };
 
+mod numbers;
 mod view;
 
 /// 한 가지 밝기로 채운 얼굴 한 장.

@@ -1015,6 +1015,24 @@ fn faces_are_seen_both_ways() {
         let place = r.w.get_faces().row_data(0).unwrap().face;
         r.wait("친구 얼굴 그림", |w| person_in(w, place) == Some(2));
         assert_eq!(r.w.get_sitting().row_count(), 0);
+        let number = |w: &AppWindow, place: i32| {
+            let text = w.get_face_numbers().row_data(place as usize);
+            text.unwrap_or_default().to_string()
+        };
+        let looks_right = |text: &str| {
+            // "480×264 30fps". 칸에 보이는 만큼만 받으므로 찍은 640×360보다 작을 수 있다.
+            let numbers: Option<Vec<u32>> = text.strip_suffix("fps").and_then(|t| {
+                let parts = t.split(['×', ' ']);
+                parts.map(|n| n.parse().ok()).collect()
+            });
+            numbers.is_some_and(|n| {
+                n.len() == 3
+                    && (100..=640).contains(&n[0])
+                    && n[1] <= 360
+                    && (1..=40).contains(&n[2])
+            })
+        };
+        r.wait("친구 숫자", |w| looks_right(&number(w, place)));
 
         // 내가 켜면 친구가 본다
         let camera = Camera::open(face(5), |_| {}, |_| {}).unwrap();
@@ -1023,8 +1041,12 @@ fn faces_are_seen_both_ways() {
         friend.wait("켰다는 소식", |ev| {
             matches!(ev, CallEvent::RemoteCamera { on: true, .. })
         });
+        assert_eq!(number(&r.w, 0), "", "아직 아무도 보지 않는다");
+        friend.handle.set_camera_view(r.me.public_key(), 360);
+        r.wait("내 숫자", |w| looks_right(&number(w, 0)));
         r.send(UiCommand::StopCamera);
         r.wait("내 카메라 끔", |w| !w.get_camera_on());
+        assert_eq!(number(&r.w, 0), "");
         friend.wait("껐다는 소식", |ev| {
             matches!(ev, CallEvent::RemoteCamera { on: false, .. })
         });
@@ -1035,6 +1057,7 @@ fn faces_are_seen_both_ways() {
             w.get_faces().row_count() == 0 && w.get_sitting().row_count() == 1
         });
         assert!(!r.w.get_any_camera());
+        assert_eq!(number(&r.w, place), "");
         r.send(UiCommand::HangUp);
         r.idle();
         r.quit();

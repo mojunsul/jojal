@@ -262,6 +262,8 @@ export component AppWindow inherits Window {
     in property <[PeerItem]> sitting;
     // 얼굴 자리마다의 그림. 0번은 나다.
     in property <[image]> face-pictures;
+    // 얼굴 자리마다의 숫자 ("1280×720 30fps"). 0번은 나다.
+    in property <[string]> face-numbers;
     // 친구 화면을 볼 때 얼굴을 숨겨 두었는지
     in-out property <bool> faces-hidden;
     // 카메라를 켠 사람이 있는지 (나 포함). 숨겨서 받지 않는 얼굴도 센다.
@@ -294,6 +296,9 @@ export component AppWindow inherits Window {
     changed camera-sheet-open => { if !root.camera-sheet-open && root.full-view { keys.focus(); } }
 
     in-out property <bool> show-share-stats: true;
+    // 얼굴의 크기와 fps. 처음 값은 Rust가 정한다.
+    in-out property <bool> show-camera-stats: true;
+    callback camera-stats-picked(bool);
     // 신호가 약해서 화질을 낮췄다는 안내 (숫자 보기를 꺼도 아래 막대 왼쪽에 보인다)
     in property <string> send-weak;
     in property <string> recv-weak;
@@ -712,6 +717,8 @@ export component AppWindow inherits Window {
                             visible: root.faces-shown;
                             people: root.faces;
                             pictures: root.face-pictures;
+                            numbers: root.face-numbers;
+                            numbers-shown: root.show-camera-stats && (!root.full-view || root.awake);
                             mine: root.camera-on;
                             birds: root.sitting.length + root.ringing.length > 0;
                             is-host: root.is-host;
@@ -1155,6 +1162,12 @@ export component AppWindow inherits Window {
         Check {
             text: "공유 화면에 크기와 fps 보기";
             checked <=> root.show-share-stats;
+        }
+        Rectangle { height: 6px; }
+        Check {
+            text: "카메라에 크기와 fps 보기";
+            checked <=> root.show-camera-stats;
+            toggled => { root.camera-stats-picked(self.checked); }
         }
         Rectangle { height: 14px; }
         SectionTitle { text: "문제가 생겼을 때"; }
