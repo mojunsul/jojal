@@ -16,7 +16,7 @@ cp "$here/build-name.sh" packaging/
 ok() { echo "통과: $*"; }
 fail() { echo "::error::실패: $*"; exit 1; }
 change() { # <Cargo.toml의 번호>: 커밋 하나를 더한다. 커밋 시각은 1초씩 늘어난다.
-  printf '[package]\nrust-version = "9.9.9"\n\n[workspace.package]\nedition = "2021"\nversion = "%s" # 글\n' "$1" > Cargo.toml
+  printf '[package]\nversion = "9.9.9"\n\n[workspace.package]\nedition = "2021"\nversion = "%s" # 글\n\n[x]\nversion = "9.9.9"\n' "$1" > Cargo.toml
   at=$((${at:-1767340000} + 1))
   git add -A
   GIT_COMMITTER_DATE="@$at +0900" git commit -q --allow-empty -m 바꿈
