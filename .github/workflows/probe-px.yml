@@ -9,13 +9,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: |
-          (cargo build --release -p jojal-core --example labconv > build.log 2>&1 || tail -40 build.log) & B=$!
+          (cargo build --release -p jojal-core --examples > build.log 2>&1 || tail -40 build.log) & B=$!
           python3 -m venv v; . v/bin/activate; pip -q install numpy pillow imageio-ffmpeg
           swiftc -O .probe/vt.swift -o vt
           clang++ -std=c++20 -O2 -fobjc-arc .probe/px.mm -o px -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics 2>&1 | grep -E "error" || true; ./px & P=$!; (sleep 120; kill $P) & wait $P || true; ls -la *.bgra
-          curl -sL -r 0-940000000 -o crowd.y4m https://media.xiph.org/video/derf/y4m/crowd_run_1080p50.y4m & C=$!
           curl -sLf -o bbb.zip https://download.blender.org/demo/movies/BBB/bbb_sunflower_1080p_60fps_normal.mp4.zip && unzip -q bbb.zip || true; ls -la *.mp4 *.y4m || true
           wait $B; cp target/release/examples/labconv .
+          cp target/release/examples/shrinkms .; for i in 1 2; do echo 예전; JOJAL_OLD=1 ./shrinkms | grep '1080)'; echo 새; ./shrinkms | grep '1080)'; done
           python .probe/stages.py still || true
+          (cargo test -p jojal-sysaudio 2>&1 | grep -E 'nominal|result|error') || true
           python .probe/stages.py video bbb_sunflower_1080p_60fps_normal.mp4 bbb || true
-          wait $C; python .probe/stages.py video crowd.y4m crowd || true

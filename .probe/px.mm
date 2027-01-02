@@ -74,4 +74,13 @@ int main() { setvbuf(stdout, nullptr, _IONBF, 0); @autoreleasepool {
       spin(.5); out.save = [NSString stringWithFormat:@"%d-%s", kind, q.n]; page.needsDisplay = YES; spin(.7); double c0 = cpu(); NSDate* t0 = [NSDate date]; out.n = 0; while (-t0.timeIntervalSinceNow < 3) { page.shift = (page.shift + 1) % 200; page.needsDisplay = YES; spin(1 / 60.); }
       printf("    흐름 %.0ffps CPU %.0f%% (그리기 포함)\n", out.n / 3., (cpu() - c0) / 3 * 100); on = NO; [st stopCaptureWithCompletionHandler:^(NSError* e) { on = YES; }]; while (!on) spin(.05); page.shift = 0; page.needsDisplay = YES; spin(.5);
     } }
+  // 찍는 중에 창이 커지면 (libwebrtc처럼 contentScale을 보고 크기를 다시 정한다)
+  [w setFrame:NSMakeRect(fr.origin.x + 100, fr.origin.y + 100, 972, 656) display:YES]; spin(1); done = NO;
+  [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent* x, NSError* e) { c = x; done = YES; }]; while (!done) spin(.1);
+  for (SCWindow* x in c.windows) if (x.windowID == (CGWindowID)w.windowNumber) win = x;
+  for (int best = 0; best < 2; best++) { [w setFrame:NSMakeRect(fr.origin.x + 100, fr.origin.y + 100, 972, 656) display:YES]; spin(1);
+    SCContentFilter* f = [[SCContentFilter alloc] initWithDesktopIndependentWindow:win]; SCStreamConfiguration* g = [SCStreamConfiguration new]; g.pixelFormat = kCVPixelFormatType_32BGRA; g.captureResolution = best ? SCCaptureResolutionBest : SCCaptureResolutionNominal; g.width = 972 * 2; g.height = 656 * 2;
+    SCStream* st = [[SCStream alloc] initWithFilter:f configuration:g delegate:nil]; Out* out = [Out new]; [st addStreamOutput:out type:SCStreamOutputTypeScreen sampleHandlerQueue:nil error:nil]; __block BOOL on = NO; [st startCaptureWithCompletionHandler:^(NSError* e) { on = YES; }]; while (!on) spin(.05);
+    printf("창 키우기, %s\n", best ? "best" : "nominal"); for (NSString* step in @[ @"작을때", @"커진뒤", @"다시정한뒤" ]) { if ([step isEqual:@"커진뒤"]) [w setFrame:fr display:YES]; if ([step isEqual:@"다시정한뒤"]) { g.width = 3420; g.height = 2224; [st updateConfiguration:g completionHandler:nil]; } spin(1); page.needsDisplay = YES; spin(.3); out.save = [NSString stringWithFormat:@"grow%d-%@", best, step]; page.shift++; page.needsDisplay = YES; spin(.7); }
+    on = NO; [st stopCaptureWithCompletionHandler:^(NSError* e) { on = YES; }]; while (!on) spin(.05); }
 } return 0; }

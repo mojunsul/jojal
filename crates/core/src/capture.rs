@@ -858,6 +858,7 @@ pub fn bgra_to_i420_fit(
     if (fw, fh) == (w, h) {
         Some(full)
     } else {
+        if std::env::var_os("JOJAL_OLD").is_some() { return Some(full.scale(fw as i32, fh as i32)); }
         Some(shrink(&full, (fw, fh)))
     }
 }
