@@ -23,11 +23,11 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 use libwebrtc::desktop_capturer::{
     CaptureError, CaptureSource, DesktopCaptureSourceType, DesktopCapturer, DesktopCapturerOptions,
-    DesktopFrame,
 };
 use libwebrtc::native::yuv_helper;
 use libwebrtc::video_frame::{I420Buffer, VideoBuffer};
 
+use crate::fit::Fitter;
 use crate::shrink::shrink;
 use crate::video::{MovingWindow, TestPattern};
 
@@ -427,7 +427,7 @@ fn new_capturer(kind: CapturerKind, cursor: bool) -> Result<DesktopCapturer> {
     let mut options = DesktopCapturerOptions::new(source_type);
     options.set_include_cursor(cursor);
     #[cfg(target_os = "macos")]
-    jojal_sysaudio::capture_real_pixels();
+    jojal_screen::capture_real_pixels();
     #[cfg(target_os = "macos")]
     options.set_sck_system_picker(kind == CapturerKind::SystemPicker);
     DesktopCapturer::new(options).ok_or_else(|| match kind {
@@ -616,12 +616,12 @@ impl Worker {
         };
         let mailbox: Mailbox = Arc::new(Mutex::new(None));
         let slot = mailbox.clone();
-        let max_size = self.config.max_size;
+        let mut fitter = Fitter::new(self.config.max_size);
         let counters = self.counters.clone();
         capturer.start_capture(source, move |result| {
             let converted = result.map(|frame| {
                 let started = Instant::now();
-                let buffer = convert_desktop_frame(&frame, max_size);
+                let buffer = fitter.fit_frame(&frame);
                 counters
                     .convert_us
                     .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -786,14 +786,6 @@ const UNEVEN_CAPTURE: [Duration; 6] = [
     Duration::from_millis(1),
     Duration::from_millis(7),
 ];
-
-fn convert_desktop_frame(frame: &DesktopFrame, max_size: (u32, u32)) -> Option<I420Buffer> {
-    let (w, h) = (frame.width(), frame.height());
-    if w < 2 || h < 2 {
-        return None;
-    }
-    bgra_to_i420_fit(frame.data(), frame.stride(), w as u32, h as u32, max_size)
-}
 
 pub(crate) fn now_us() -> i64 {
     std::time::SystemTime::now()

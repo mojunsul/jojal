@@ -7,8 +7,6 @@
 //! - Mac: ScreenCaptureKit 소리 녹음, `excludesCurrentProcessAudio` (macOS 13 이상, 화면 기록 권한)
 //! - 그 밖의 운영체제: 지원하지 않음
 //!
-//! Mac의 ScreenCaptureKit을 다루는 곳이라, 화면을 찍는 픽셀 수를 정하는 일(`mac_pixels`)도 여기 있다.
-//!
 //! 녹음한 소리는 48kHz 모노 f32(-1.0~1.0)로 바꿔 아무 길이로 넘긴다.
 
 #![deny(unsafe_code)]
@@ -16,15 +14,9 @@
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod mac;
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-mod mac_pixels;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
-
-#[cfg(target_os = "macos")]
-pub use mac_pixels::capture_real_pixels;
 
 /// 넘기는 소리의 샘플 수 (1초에).
 pub const SAMPLE_RATE: u32 = 48_000;
