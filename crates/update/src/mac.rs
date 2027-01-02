@@ -95,7 +95,7 @@ fn detach(disk: &Path) {
 pub fn swap(staged: &Path, app: &Path) -> Result<(), Problem> {
     // 새 앱의 내용이 디스크에 다 적힌 다음에 바꾼다. 그래야 바로 전원이 꺼져도 온전하다.
     run(&mut Command::new("/bin/sync"))?;
-    exchange(staged, app).map_err(install)
+    exchange(staged, app).map_err(denied)
 }
 
 #[allow(unsafe_code)]
@@ -143,7 +143,7 @@ pub fn clean(app: &Path) {
 
 fn remove(dir: &Path) -> Result<(), Problem> {
     match fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(install(e)),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(denied(e)),
         _ => Ok(()),
     }
 }
@@ -154,11 +154,26 @@ fn run(command: &mut Command) -> Result<Output, Problem> {
         return Ok(out);
     }
     let why = String::from_utf8_lossy(&out.stderr);
-    Err(Problem::Install(format!(
+    let why = format!(
         "{}: {}",
         command.get_program().to_string_lossy(),
         why.trim()
-    )))
+    );
+    Err(if why.contains(NOT_PERMITTED) {
+        Problem::Blocked(why)
+    } else {
+        Problem::Install(why)
+    })
+}
+
+/// 권한이 아니라 macOS의 보호 기능(앱 관리)이 막았을 때의 오류 글 (EPERM)
+const NOT_PERMITTED: &str = "Operation not permitted";
+
+fn denied(e: io::Error) -> Problem {
+    match e.raw_os_error() {
+        Some(libc::EPERM) => Problem::Blocked(e.to_string()),
+        _ => install(e),
+    }
 }
 
 fn install(e: impl std::fmt::Display) -> Problem {
@@ -271,6 +286,22 @@ mod tests {
             place(Path::new("/x/target/release/jojal-app")),
             Err(Problem::Place(_))
         ));
+    }
+
+    #[test]
+    fn being_blocked_by_macos_is_told_apart() {
+        let blocked = denied(io::Error::from_raw_os_error(libc::EPERM));
+        assert!(matches!(blocked, Problem::Blocked(_)), "{blocked:?}");
+        let other = denied(io::Error::from_raw_os_error(libc::EACCES));
+        assert!(matches!(other, Problem::Install(_)), "{other:?}");
+        let script = |text: &str| {
+            run(Command::new("/bin/sh").args(["-c", &format!("echo '{text}' >&2; exit 1")]))
+                .unwrap_err()
+        };
+        let blocked = script("ditto: /Applications/x: Operation not permitted");
+        assert!(matches!(blocked, Problem::Blocked(_)), "{blocked:?}");
+        let other = script("ditto: No space left on device");
+        assert!(matches!(other, Problem::Install(_)), "{other:?}");
     }
 
     #[test]

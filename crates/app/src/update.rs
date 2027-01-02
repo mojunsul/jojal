@@ -269,6 +269,7 @@ fn explain(e: &Problem) -> &'static str {
         Problem::NotOurs(_) => "Jojal이 올린 파일인지 확인할 수 없어서 멈췄어요",
         Problem::Disk(_) => "컴퓨터에 남은 자리가 있는지 확인해 주세요",
         Problem::Place(_) => "Jojal을 응용 프로그램 폴더로 옮긴 다음 다시 해 주세요",
+        Problem::Blocked(_) => "시스템 설정의 앱 관리에서 Jojal을 켠 다음 다시 해 주세요",
         Problem::Install(_) | Problem::Stopped => "쓰던 버전은 그대로예요",
     }
 }

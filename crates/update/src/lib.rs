@@ -28,7 +28,9 @@ pub enum Problem {
     Disk(String),
     /// 앱이 바꿀 수 없는 자리에 있다 (디스크 이미지에서 바로 켠 때)
     Place(String),
-    /// 운영체제가 막았거나 바꾸지 못했다
+    /// macOS가 다른 앱을 바꾸는 일로 보고 막았다 (시스템 설정의 앱 관리)
+    Blocked(String),
+    /// 바꾸지 못했다
     Install(String),
     /// 그만두라고 했다
     Stopped,
@@ -42,6 +44,7 @@ impl fmt::Display for Problem {
             Problem::Different(e) => write!(f, "안내와 다른 파일: {e}"),
             Problem::Disk(e) => write!(f, "저장하지 못함: {e}"),
             Problem::Place(e) => write!(f, "바꿀 수 없는 자리: {e}"),
+            Problem::Blocked(e) => write!(f, "운영체제가 막음: {e}"),
             Problem::Install(e) => write!(f, "바꾸지 못함: {e}"),
             Problem::Stopped => f.write_str("그만둠"),
         }

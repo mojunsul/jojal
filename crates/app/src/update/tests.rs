@@ -264,6 +264,10 @@ fn a_problem_is_explained_and_can_be_tried_again() {
                 Problem::Place(String::new()),
                 "Jojal을 응용 프로그램 폴더로 옮긴 다음 다시 해 주세요",
             ),
+            (
+                Problem::Blocked(String::new()),
+                "시스템 설정의 앱 관리에서 Jojal을 켠 다음 다시 해 주세요",
+            ),
             (Problem::Install(String::new()), "쓰던 버전은 그대로예요"),
         ];
         for (problem, why) in problems {
