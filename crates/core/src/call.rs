@@ -553,6 +553,9 @@ pub struct PeerUplink {
 const TURN_MAX_HEIGHT: u32 = 720;
 /// TURN을 거치는 화면 공유의 비트레이트 상한
 const TURN_MAX_BITRATE_BPS: u64 = 1_500_000;
+/// 업로드나 CPU가 모자라서 화면의 상한을 내렸으면 이만큼은 다시 올리지 않는다 (#247).
+/// 풀리자마자 올리면 또 모자라서 오르내리기만 한다.
+const CAP_REST: Duration = Duration::from_secs(60);
 /// 업로드를 직접 정하지 않았을 때, 대역폭 때문에 화질을 낮추는 것이 이만큼 이어지면 업로드가 모자라다고 본다.
 const LIMITED_FOR: Duration = Duration::from_secs(6);
 
@@ -832,6 +835,10 @@ struct Session {
     stats_history: StatsHistory,
     /// 신호가 약할 때 낮출 해상도 단계 (공유 중에만)
     ladder: Option<Ladder>,
+    /// 여유를 보고 정해 둔 화면의 비트레이트 상한 (bps, 아직 정하지 않았으면 0)
+    share_cap: u64,
+    /// 업로드나 CPU가 모자라서 그 상한을 내린 마지막 때
+    share_short: Option<Instant>,
     /// 해상도 단계 판단용 지난 통계 (앱이 읽는 숫자와 따로 둔다)
     ladder_history: StatsHistory,
     /// 업로드 재기용 지난 보낸 바이트
@@ -1993,13 +2000,7 @@ impl Engine {
             return;
         }
         let session = self.sessions.get(peer);
-        let relayed = session.is_some_and(|s| s.relayed);
-        // TURN(서버 PC)을 거치면 720p, 1.5Mbps까지만 보낸다 (#61).
-        let max_bitrate = if relayed {
-            self.share_max_bitrate().min(TURN_MAX_BITRATE_BPS)
-        } else {
-            self.share_max_bitrate()
-        };
+        let max_bitrate = self.roomy_link_cap(peer);
         // 신호가 약해서 낮춘 해상도가 있으면 그 크기로 보낸다 (#167).
         let height = self.share_size.map(|(_, h)| h).unwrap_or(0) as f64;
         let wanted = session
@@ -2126,6 +2127,7 @@ impl Engine {
         if let Some(room) = stats.available_outgoing_bps {
             self.on_camera_room(peer, room);
         }
+        self.fit_share_bitrate(&peer, stats, now);
         if self.share_settings.quality == ShareQuality::Sharp {
             return;
         }
@@ -2244,12 +2246,70 @@ impl Engine {
         }
     }
 
-    /// 이 연결의 비트레이트 상한 (TURN이면 1.5Mbps까지).
+    /// 이 연결의 비트레이트 상한 (TURN이면 1.5Mbps까지). 업로드가 모자란지는 이 값으로 본다.
     fn link_cap(&self, peer: &PublicKey) -> u64 {
         if self.sessions.get(peer).is_some_and(|s| s.relayed) {
             self.share_max_bitrate().min(TURN_MAX_BITRATE_BPS)
         } else {
             self.share_max_bitrate()
+        }
+    }
+
+    /// 압축기에 줄 상한. 보는 사람이 적고 업로드에 여유가 있으면 [`Self::link_cap`]보다 크다 (#247).
+    fn roomy_link_cap(&self, peer: &PublicKey) -> u64 {
+        let set = self.sessions.get(peer).map_or(0, |s| s.share_cap);
+        let base = self.link_cap(peer);
+        set.clamp(base, self.most_link_cap(peer))
+    }
+
+    /// 여유가 넉넉할 때 이 연결에 쓸 수 있는 가장 큰 상한
+    fn most_link_cap(&self, peer: &PublicKey) -> u64 {
+        let base = self.link_cap(peer);
+        // 받은 화면을 그대로 넘기므로, 크게 보내면 대신 넘겨 주는 친구의 업로드가 는다.
+        let forwarded = (self.planner.current()).is_some_and(|(_, p)| p.forwarder().is_some());
+        let relayed = self.sessions.get(peer).is_some_and(|s| s.relayed);
+        if forwarded || relayed || !self.share_settings.max_bitrate_auto {
+            return base;
+        }
+        crate::quality::most_bitrate(base, self.viewers())
+    }
+
+    /// 지금 이어져 있는 사람 수
+    fn viewers(&self) -> usize {
+        self.sessions.values().filter(|s| s.connected).count()
+    }
+
+    /// 1초마다 잰 여유에 맞춰 이 연결의 상한을 다시 정한다.
+    fn fit_share_bitrate(&mut self, peer: &PublicKey, stats: &CallStats, now: Instant) {
+        // 더 크게 압축하면 CPU도 더 들므로, CPU가 모자라면 여유가 없는 것으로 본다.
+        let busy = (stats.video_send.as_ref()).is_some_and(|v| v.limited_by == "CPU");
+        let room = stats.available_outgoing_bps.filter(|_| !busy);
+        let camera = self.camera_bps(peer) as f64;
+        let room = room.map_or(0.0, |room| room - camera);
+        let (base, most) = (self.link_cap(peer), self.most_link_cap(peer));
+        let viewers = self.viewers();
+        let Some(s) = self.sessions.get_mut(peer).filter(|s| !s.forwarding_to) else {
+            return;
+        };
+        let resting =
+            (s.share_short).is_some_and(|at| now.saturating_duration_since(at) < CAP_REST);
+        let limit = if resting {
+            s.share_cap.clamp(base, most)
+        } else {
+            most
+        };
+        let cap = crate::quality::roomy_bitrate(base, limit, room, s.share_cap, viewers);
+        if busy || cap < s.share_cap.min(most) {
+            s.share_short = Some(now);
+        }
+        if cap != s.share_cap {
+            s.share_cap = cap;
+            log::info!(
+                "{}에게 보내는 화면의 상한 {:.1}Mbps",
+                self.name(peer),
+                cap as f64 / 1e6
+            );
+            self.apply_video_params(peer);
         }
     }
 
@@ -2388,6 +2448,8 @@ impl Engine {
         // 공유를 새로 켜면 원래 크기부터 다시 본다.
         for s in self.sessions.values_mut() {
             s.ladder = None;
+            s.share_cap = 0;
+            s.share_short = None;
         }
         for s in self.sessions.values_mut() {
             s.camera_tight = false;
@@ -2719,6 +2781,8 @@ impl Engine {
                 remote_video_sent: false,
                 stats_history: StatsHistory::default(),
                 ladder: None,
+                share_cap: 0,
+                share_short: None,
                 ladder_history: StatsHistory::default(),
                 uplink_history: None,
                 relayed: false,

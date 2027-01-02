@@ -102,6 +102,36 @@ impl Default for ShareSettings {
 /// 자동 상한의 범위 (bps).
 const AUTO_MAX_BITRATE_RANGE: (u64, u64) = (1_000_000, 6_000_000);
 
+/// 이만큼 볼 때까지는 상한을 그대로 쓴다. 더 적으면 남는 몫을 나눠 가진다 (#247).
+/// 공유 업로드를 모두 합친 것이 5명 통화(보는 사람 4명)에서 쓰는 양을 넘지 않는다.
+const BUSY_VIEWERS: u64 = 4;
+/// 잰 업로드 여유 가운데 화면이 이 비율까지만 쓴다. 나머지는 소리가 밀리지 않게 비워 둔다.
+const ROOM_SHARE: f64 = 0.8;
+
+/// 보는 사람이 `viewers`명일 때 한 명에게 쓸 수 있는 가장 큰 비트레이트 (bps).
+/// `base`는 늘 쓰는 상한([`ShareSettings::max_bitrate_for`])이고, 많아야 그 5/3배다.
+pub(crate) fn most_bitrate(base: u64, viewers: usize) -> u64 {
+    (base * BUSY_VIEWERS / viewers.max(1) as u64).clamp(base, base * 5 / 3)
+}
+
+/// 여유(`room_bps`)를 보고 `base`와 `most` 사이에서 정한 상한 (bps). `was`는 지금 상한이다.
+///
+/// 잰 여유는 가만히 있어도 1초마다 10~20%씩 흔들린다. 그때마다 바꾸지 않으려고 `base`의
+/// 1/12(1080p 60fps에서 0.5Mbps)씩 끊어 올리고, `was`가 여유에 들어가는 동안은 내리지 않는다.
+///
+/// 여유는 연결마다 따로 재서, 같은 업로드의 남는 몫이 보는 사람 모두에게 보인다.
+/// 그래서 `base`를 넘는 몫은 `viewers`명이 함께 더 써도 들어갈 만큼만 준다.
+pub(crate) fn roomy_bitrate(base: u64, most: u64, room_bps: f64, was: u64, viewers: usize) -> u64 {
+    let viewers = viewers.max(1) as u64;
+    let step = (base / 12).max(1);
+    let room = room_bps.max(0.0) as u64;
+    let spare = ((room as f64 * ROOM_SHARE) as u64).saturating_sub(base) / viewers;
+    let fits = (base + spare) / step * step;
+    let together = base + was.saturating_sub(base) * viewers;
+    let keep = if together <= room { was } else { 0 };
+    fits.max(keep).clamp(base, most)
+}
+
 /// 공유를 시작할 때 거는 비트레이트 바닥을 이만큼 뒤에 푼다.
 ///
 /// 시작 비트레이트만 다시 정해서는 libwebrtc의 낮아진 추정이 그대로라서, 잠깐 바닥(최소 비트레이트)을
@@ -169,6 +199,9 @@ impl ShareSettings {
     /// 자동이면 1080p 30fps의 `max_bitrate_bps`를 기준으로 화소 수 × fps에 비례해 정하고 1~6Mbps 안으로
     /// 맞춘다. 화면 공유는 libwebrtc가 해상도를 지키고 fps를 낮추므로, 1080p 60fps에 30fps 기준 상한을
     /// 쓰면 fps가 떨어진다 (#104, #130).
+    ///
+    /// 업로드가 모자란지, 친구가 대신 보낼지는 이 값으로 정한다. 보는 사람이 적고 여유가 있을 때
+    /// 더 보내는 몫은 [`most_bitrate`]가 정한다.
     pub fn max_bitrate_for(&self, size: Option<(u32, u32)>, fps: u32) -> u64 {
         if !self.max_bitrate_auto {
             return self.max_bitrate_bps;
@@ -1372,6 +1405,73 @@ mod tests {
         assert_eq!(m(Some((640, 360)), 15), 1_000_000);
         // 아직 크기를 모르면 1080p로 본다
         assert_eq!(m(None, 30), 3_000_000);
+    }
+
+    #[test]
+    fn a_few_viewers_share_what_four_would_use() {
+        const M: u64 = 1_000_000;
+        // 1080p 60fps
+        let sixty: Vec<u64> = (0..9).map(|n| most_bitrate(6 * M, n)).collect();
+        let want = [10, 10, 10, 8, 6, 6, 6, 6, 6].map(|m| m * M);
+        assert_eq!(sixty, want);
+        // 1080p 30fps
+        assert_eq!(
+            [1, 2, 3, 4].map(|n| most_bitrate(3 * M, n)),
+            [5, 5, 4, 3].map(|m| m * M)
+        );
+        // 보는 사람을 모두 합쳐도 네 명이 볼 때보다 많이 쓰지 않는다
+        for base in [M, 2_666_667, 3 * M, 6 * M] {
+            for n in 1..=4 {
+                assert!(most_bitrate(base, n) * n as u64 <= base * 4, "{base} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn more_is_used_only_when_there_is_room() {
+        const M: u64 = 1_000_000;
+        let got = |room: f64| roomy_bitrate(6 * M, 10 * M, room * 1e6, 6 * M, 1);
+        // 여유가 7.5Mbps는 넘어야 6Mbps보다 더 쓴다
+        assert_eq!([0.0, 3.0, 6.0, 7.5].map(got), [6 * M; 4]);
+        assert_eq!(got(10.0), 8 * M);
+        assert_eq!([12.5, 13.0, 100.0].map(got), [10 * M; 3]);
+        // 한 번 올린 뒤에는 그만큼 들어가는 동안 그대로 둬서, 여유가 흔들려도 압축기를 자꾸 건드리지 않는다
+        let after = |was: u64, room: f64| roomy_bitrate(6 * M, 10 * M, room * 1e6, was, 1);
+        assert_eq!(
+            [12.0, 10.0, 8.0].map(|r| after(8 * M, r)),
+            [9_500_000, 8 * M, 8 * M]
+        );
+        assert_eq!([7.9, 3.0].map(|r| after(8 * M, r)), [6 * M; 2]);
+        assert_eq!(after(10 * M, 9.5), 7_500_000);
+        // 보는 사람이 늘면 여유와 상관없이 나눈 몫까지 내려간다
+        assert_eq!(roomy_bitrate(6 * M, 8 * M, 50e6, 10 * M, 3), 8 * M);
+        for room in 0..200 {
+            let room = room as f64 / 10.0;
+            let used = got(room);
+            assert!(used == 6 * M || used as f64 <= room * 0.8e6 + 1.0, "{room}");
+        }
+        assert_eq!(roomy_bitrate(6 * M, 6 * M, 100e6, 6 * M, 4), 6 * M);
+    }
+
+    #[test]
+    fn viewers_do_not_use_the_same_room_twice() {
+        const M: u64 = 1_000_000;
+        // 여유 10Mbps가 두 연결에서 똑같이 보인다. 한 명이면 8Mbps지만 둘이면 7Mbps씩이다.
+        let two = |room: f64, was| roomy_bitrate(6 * M, 10 * M, room * 1e6, was, 2);
+        assert_eq!(
+            [10.0, 12.5, 17.5].map(|r| two(r, 6 * M)),
+            [7 * M, 8 * M, 10 * M]
+        );
+        // 둘이 2Mbps씩 더 쓰는 것이 여유에 들어가는 동안만 그대로 둔다
+        assert_eq!([10.0, 9.9].map(|r| two(r, 8 * M)), [8 * M, 6_500_000]);
+        for (n, room) in (1..4).flat_map(|n| (0..40).map(move |r| (n, r as f64))) {
+            let cap = roomy_bitrate(6 * M, 10 * M, room * 1e6, 0, n);
+            let extra = (cap - 6 * M) * n as u64;
+            assert!(
+                extra == 0 || (6 * M + extra) as f64 <= room * 0.8e6,
+                "{n} {room}"
+            );
+        }
     }
 
     #[test]
