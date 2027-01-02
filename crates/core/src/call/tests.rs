@@ -1071,6 +1071,48 @@ async fn bye_removes_the_friend_only_from_the_call() {
     );
 }
 
+/// 소리와 영상 자리는 모두 한 길로 묶여 가므로 첫 자리의 후보만 쓰인다 (#239). 나머지까지 보내면
+/// 8명 방에서 서버로 나가는 줄이 밀려, 새로 들어온 사람에게 줄 제안이 몇 초씩 늦는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_candidates_of_the_first_line_go_to_the_server() {
+    let [ia, ib] = identities();
+    let (mut a, b) = (Side::with(ia, config()), ib.public_key());
+    a.friend_with("나", b);
+    a.e.on_signaling(SignalingEvent::PeerJoined(b)).await;
+    a.signals();
+    // 자리마다 후보가 나올 때까지 모아 그대로 엔진에 넘긴다
+    let (mut first, mut rest) = (0, 0);
+    let gather = async {
+        while first == 0 || rest < 2 {
+            let (_, ev) = a.pc.recv().await.unwrap();
+            if let PcEvent::Candidate { mline_index, .. } = &ev {
+                *(if *mline_index == 0 {
+                    &mut first
+                } else {
+                    &mut rest
+                }) += 1;
+                a.e.on_pc_event(b, ev).await;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), gather)
+        .await
+        .expect("후보");
+    let lines: Vec<i32> = a
+        .signals()
+        .into_iter()
+        .filter_map(|s| match s.body {
+            SignalBody::Candidate { mline_index, .. } => Some(mline_index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        vec![0; first],
+        "첫 자리 {first}개, 나머지 {rest}개가 나옴"
+    );
+}
+
 #[tokio::test]
 async fn hiding_ip_never_sends_other_candidates() {
     for hide_ip in [false, true] {

@@ -2856,6 +2856,11 @@ impl Engine {
                 mline_index,
                 candidate,
             } => {
+                // 모든 자리가 첫 자리의 길로 묶여(BUNDLE) 간다. 나머지 자리의 후보는 쓰이지 않는데도
+                // 서버로 보내는 줄을 차지해, 사람이 많으면 다음 제안이 몇 초씩 늦는다 (#239).
+                if mline_index > 0 {
+                    return;
+                }
                 // IP 숨기기에서는 libwebrtc가 중계 후보만 만들지만, 혹시 다른 후보가 나와도 보내지 않는다.
                 if self.hide_ip && !is_relay_candidate(&candidate) {
                     log::warn!("IP 숨기기 중이라 중계가 아닌 후보를 보내지 않음");
