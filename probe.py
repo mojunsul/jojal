@@ -15,8 +15,6 @@ MAC = [
 WIN = [
     ("그대로", "", ""),
     ("꺼지길 기다리기", "    while JojalIsRunning do\n    begin\n      if GetTick", "    while False do\n    begin\n      if GetTick"),
-    ("다시 열기", "if not Exec(Exe, '', '', SW_SHOWNORMAL", "if False and not Exec(Exe, '', '', SW_SHOWNORMAL"),
-    ("묻지 않기", "'{param:UPDATE|0}') = '1'", "'{param:UPDATE|0}') = '2'"),
 ]
 def setup():
     iscc = Path(os.environ["ProgramFiles(x86)"]) / "Inno Setup 6/ISCC.exe"

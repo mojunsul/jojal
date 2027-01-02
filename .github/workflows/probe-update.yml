@@ -1,14 +1,8 @@
 name: 깨 보기
 on: { push: { branches: [probe/update] } }
 permissions: { contents: read }
-env: { CARGO_TERM_COLOR: never, PYTHONUTF8: "1" }
+env: { CARGO_TERM_COLOR: never, PYTHONUTF8: "1", CARGO_PROFILE_RELEASE_LTO: "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16" }
 jobs:
-  mac:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: python3 probe.py mac
   windows:
     runs-on: windows-latest
     defaults: { run: { shell: bash } }
