@@ -19,7 +19,7 @@ fi
 
 # CI는 build-name.sh가 정한 번호를 준다. 여기에는 숫자만 쓸 수 있어 시험용 표시(-test)는 뺀다.
 version=${JOJAL_BUILD:-$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)}
-version=${version%%[ -]*}
+version=${version%% *}
 build=$(git log -1 --format=%cd --date=format:%Y%m%d.%H%M)
 min_macos=$(otool -l "$bin" | awk '/LC_BUILD_VERSION/ {f=1} f && /minos/ {print $2; exit}')
 sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" -e "s/@MIN_MACOS@/$min_macos/" \

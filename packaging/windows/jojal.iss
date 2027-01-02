@@ -19,7 +19,7 @@
 ; 앱 목록에서 Jojal을 알아보는 이름. 바꾸면 새 판이 덮어 설치되지 않고 둘이 되니 바꾸지 않는다.
 AppId=io.github.mojunsul.jojal
 AppName=Jojal
-AppVersion={#Number}
+AppVersion={#Copy(Version, 1, RPos(".", Version) - 1)}
 AppVerName=Jojal
 AppPublisher=mojunsul
 AppPublisherURL=https://github.com/mojunsul/jojal
