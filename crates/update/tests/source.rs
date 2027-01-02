@@ -35,7 +35,7 @@ fn notice(built: u64, mac: &[u8], windows: &[u8]) -> Value {
     json!({
         "app": "jojal",
         "built": built,
-        "label": "2027-01-02 abcdef0",
+        "label": "0.1.7",
         "files": {DMG: file(mac), SETUP: file(windows)},
     })
 }
@@ -183,10 +183,7 @@ fn a_newer_version_is_offered() {
     let r = Release::start();
     r.publish(200, b"mac!", b"windows");
     let o = offer(&r, Os::Mac, 199).unwrap();
-    assert_eq!(
-        (o.built, o.label.as_str(), o.size),
-        (200, "2027-01-02 abcdef0", 4)
-    );
+    assert_eq!((o.built, o.label.as_str(), o.size), (200, "0.1.7", 4));
     assert_eq!(offer(&r, Os::Windows, 1).unwrap().size, 7);
     assert_eq!(offer(&r, Os::Mac, 200), None, "같은 버전");
     assert_eq!(offer(&r, Os::Mac, 201), None, "지금보다 오래된 버전");

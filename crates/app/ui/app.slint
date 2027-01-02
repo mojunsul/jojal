@@ -215,7 +215,7 @@ export component AppWindow inherits Window {
     in property <string> renderer-name;
 
     // ── 정보 창 ──
-    in property <string> build-label;
+    in property <string> version;
     // 시험용으로 연 창이면 "시험용 2"
     in property <string> person-label;
 
@@ -1187,7 +1187,7 @@ export component AppWindow inherits Window {
             }
         }
         Text {
-            text: "버전 " + root.build-label;
+            text: "버전 " + root.version;
             color: Theme.sub;
             wrap: word-wrap;
         }

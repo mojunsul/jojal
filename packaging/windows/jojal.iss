@@ -1,5 +1,5 @@
 ; Windows 설치 파일 Jojal-windows-setup.exe를 만든다 (Inno Setup 6).
-;   ISCC.exe /DBuild="2026-12-29 abc1234" packaging\windows\jojal.iss
+;   ISCC.exe /DNumber=0.1.0 packaging\windows\jojal.iss
 ; target\installer에 Jojal.exe와 THIRD-PARTY-LICENSES.txt를 넣어 두고 돌리면 저장소 맨 위에 생긴다.
 ;
 ; 지금 로그인한 사람에게만 설치해서 관리자 확인 창이 뜨지 않는다.
@@ -10,15 +10,16 @@
 #endif
 #define Exe Source + "\Jojal.exe"
 #define Version GetVersionNumbersString(Exe)
-#ifndef Build
-  #define Build "직접 만듦"
+; 앱 목록에 나오는 번호. 정해 주지 않으면 실행 파일의 것이다.
+#ifndef Number
+  #define Number Copy(Version, 1, RPos(".", Version) - 1)
 #endif
 
 [Setup]
 ; 앱 목록에서 Jojal을 알아보는 이름. 바꾸면 새 판이 덮어 설치되지 않고 둘이 되니 바꾸지 않는다.
 AppId=io.github.mojunsul.jojal
 AppName=Jojal
-AppVersion={#Copy(Version, 1, RPos(".", Version) - 1)} ({#Build})
+AppVersion={#Number}
 AppVerName=Jojal
 AppPublisher=mojunsul
 AppPublisherURL=https://github.com/mojunsul/jojal
@@ -62,7 +63,7 @@ UninstalledAll=Jojal을 지웠어요. 친구 목록과 대화는 남아 있습�
 ConfirmUninstall=Jojal을 지울까요?%n%n친구 목록과 대화는 이 컴퓨터에 남아서, 다시 설치하면 그대로 이어집니다.
 
 [Files]
-; ignoreversion: 판 번호(0.1.0)가 같아도 늘 새 파일로 바꾼다.
+; ignoreversion: 번호가 같거나 작아도 늘 새 파일로 바꾼다.
 Source: "Jojal.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 

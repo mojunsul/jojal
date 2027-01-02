@@ -18,15 +18,56 @@ const LOG_FILTER: &str = "warn,jojal_app=info,jojal_core=info,libwebrtc=off";
 /// 한 통화의 최대 인원(8명)만큼만 띄운다.
 const MAX_PERSON: u32 = 8;
 
-/// 이 실행 파일이 어떤 판인지. CI가 묶을 때 `JOJAL_BUILD`로 날짜와 커밋을 넣어 준다.
-pub fn build_label() -> String {
-    format!(
-        "{} ({})",
-        env!("CARGO_PKG_VERSION"),
-        option_env!("JOJAL_BUILD")
-            .filter(|s| !s.is_empty())
-            .unwrap_or("직접 빌드")
-    )
+/// 이 실행 파일이 어떤 버전인지
+pub struct Build {
+    /// "0.1.0". 릴리스에 올리지 않은 앱은 "0.1.0-test"
+    pub version: &'static str,
+    /// 커밋과 커밋 시각(1970년부터 초). 직접 빌드한 앱에는 없다.
+    made: Option<(&'static str, u64)>,
+}
+
+/// CI가 묶을 때 `packaging/build-name.sh`가 정한 것을 `JOJAL_BUILD`로 넣어 준다.
+pub fn build() -> Build {
+    // black_box: CI가 실행 파일에 적힌 이 글만 바꿔 다음 버전을 만들 수 있게, 글자 그대로 남긴다.
+    Build::read(std::hint::black_box(option_env!("JOJAL_BUILD")).unwrap_or_default())
+}
+
+impl Build {
+    /// "0.1.0 5acafbf 1798902358" (번호, 커밋, 커밋 시각)
+    fn read(text: &'static str) -> Self {
+        let mut parts = text.split(' ');
+        match (parts.next(), parts.next(), parts.next().map(str::parse)) {
+            (Some(version), Some(commit), Some(Ok(built))) => Self {
+                version,
+                made: Some((commit, built)),
+            },
+            _ => Self {
+                version: env!("CARGO_PKG_VERSION"),
+                made: None,
+            },
+        }
+    }
+
+    /// 사람이 보는 버전
+    pub fn shown(&self) -> String {
+        match self.made {
+            Some(_) => self.version.into(),
+            None => format!("{} (직접 빌드)", self.version),
+        }
+    }
+
+    /// 로그에 적는 버전. 어느 커밋인지도 있다.
+    pub fn full(&self) -> String {
+        match self.made {
+            Some((commit, _)) => format!("{} ({commit})", self.version),
+            None => self.shown(),
+        }
+    }
+
+    /// 커밋 시각. 이 숫자가 큰 쪽이 새 버전이다.
+    pub fn built(&self) -> Option<u64> {
+        self.made.map(|(_, built)| built)
+    }
 }
 
 /// 이 앱이 쓰는 폴더 (신원 키, 친구 목록, 설정, 로그).
@@ -421,10 +462,24 @@ mod tests {
     }
 
     #[test]
-    fn label_has_the_version() {
-        let label = build_label();
-        assert!(label.starts_with(env!("CARGO_PKG_VERSION")), "{label}");
-        assert!(label.ends_with(')') && !label.ends_with("()"), "{label}");
+    fn a_packaged_app_knows_its_number_and_commit() {
+        let build = Build::read("0.1.7 abc1234 1767340000");
+        assert_eq!(build.shown(), "0.1.7", "사람이 보는 곳에는 번호만");
+        assert_eq!(build.full(), "0.1.7 (abc1234)", "로그에는 커밋도");
+        assert_eq!(build.built(), Some(1_767_340_000));
+        let test = Build::read("0.1.8-test abc1234 1767340000");
+        assert_eq!(test.shown(), "0.1.8-test", "올리지 않은 앱은 보면 안다");
+    }
+
+    #[test]
+    fn a_hand_built_app_says_so() {
+        let first = env!("CARGO_PKG_VERSION");
+        for text in ["", "0.1.7", "0.1.7 abc1234", "0.1.7 abc1234 어제"] {
+            let build = Build::read(text);
+            assert_eq!(build.shown(), format!("{first} (직접 빌드)"), "{text:?}");
+            assert_eq!(build.full(), build.shown(), "{text:?}");
+            assert_eq!(build.built(), None, "업데이트하지 않는다: {text:?}");
+        }
     }
 
     fn args(cmd: &Command) -> Vec<&Path> {

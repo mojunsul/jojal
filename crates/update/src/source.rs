@@ -61,7 +61,7 @@ impl Os {
 pub struct Offer {
     /// 커밋 시각 (1970년부터 초). 클수록 새 버전이다
     pub built: u64,
-    /// "2027-01-02 523de0b"
+    /// 사람이 보는 번호 ("0.1.1")
     pub label: String,
     /// 받을 크기 (바이트)
     pub size: u64,

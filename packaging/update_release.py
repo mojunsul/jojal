@@ -4,6 +4,7 @@
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -12,9 +13,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).parent
-BUILT, BUILD = os.environ["JOJAL_BUILT"], os.environ["JOJAL_BUILD"]
-NEXT_BUILT, NEXT_BUILD = str(int(BUILT) + 3600), "2099-12-31 fffffff"
-assert len(NEXT_BUILT) == len(BUILT) and len(NEXT_BUILD) == len(BUILD)
+BUILD = os.environ["JOJAL_BUILD"]
+VERSION, COMMIT, BUILT = BUILD.split(" ")
+# 다음 버전. 실행 파일에 적힌 글을 그 자리에서 바꾸므로 길이가 같아야 한다.
+NEXT_VERSION, NEXT_COMMIT, NEXT_BUILT = re.sub(r"\d", "9", VERSION), "fffffff", str(int(BUILT) + 3600)
+NEXT_BUILD = f"{NEXT_VERSION} {NEXT_COMMIT} {NEXT_BUILT}"
+assert len(NEXT_BUILD) == len(BUILD)
 
 
 def need_key():
@@ -40,10 +44,8 @@ def wait_until(what, check, seconds=60):
 def make_next(exe):
     """실행 파일에 적힌 버전만 다음 버전으로 바꾼다."""
     data = exe.read_bytes()
-    for now, then in ((BUILT, NEXT_BUILT), (BUILD, NEXT_BUILD)):
-        assert now.encode() in data, f"실행 파일에 버전이 없음: {now}"
-        data = data.replace(now.encode(), then.encode())
-    exe.write_bytes(data)
+    assert BUILD.encode() in data, f"실행 파일에 버전이 없음: {BUILD}"
+    exe.write_bytes(data.replace(BUILD.encode(), NEXT_BUILD.encode()))
 
 
 class Release:
@@ -85,7 +87,7 @@ class Release:
     def publish(self, built=NEXT_BUILT):
         """지금 폴더에 있는 설치 파일로 안내를 만들어 서명한다."""
         made = subprocess.run(
-            [sys.executable, HERE / "update-notice.py", self.folder, built, NEXT_BUILD],
+            [sys.executable, HERE / "update-notice.py", self.folder, built, NEXT_VERSION],
             stdout=subprocess.PIPE,
             check=True,
         )
