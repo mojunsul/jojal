@@ -10,14 +10,12 @@
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use libwebrtc::video_frame::{I420Buffer, VideoFrame, VideoRotation};
-use libwebrtc::video_source::native::NativeVideoSource;
-use libwebrtc::video_source::VideoResolution;
 use libwebrtc::video_track::RtcVideoTrack;
 
 use super::*;
 use crate::camera::plan::{first_bps, is_tight, sending, Link, Sending, DEFAULT_VIEW};
 use crate::camera::{FPS, MAX_SIZE};
+use crate::fanout::Fanout;
 use crate::quality::{camera_codec, receiver_video_codecs, share_start_bitrate};
 
 /// 카메라 트랙의 이름.
@@ -31,8 +29,8 @@ pub(super) type Applied = (Option<Sending>, (u32, u32));
 
 /// 내 카메라. [`CallHandle`]과 통화 엔진이 함께 쓴다.
 pub(super) struct LocalCamera {
-    /// 연결마다 만드는 카메라 트랙이 장면을 받는 곳 (통화 내내 하나)
-    source: NativeVideoSource,
+    /// 찍은 장면을 연결마다 나눠 주는 곳
+    pictures: Arc<Fanout>,
     running: Mutex<Running>,
 }
 
@@ -44,25 +42,9 @@ struct Running {
 }
 
 impl LocalCamera {
-    /// tokio 런타임 안에서 불러야 한다 (`LocalShare::new`와 같은 까닭).
     pub(super) fn new() -> Arc<Self> {
-        const IDLE: u32 = 16;
-        let source = NativeVideoSource::new(
-            VideoResolution {
-                width: IDLE,
-                height: IDLE,
-            },
-            false,
-        );
-        // 첫 장면이 올 때까지 libwebrtc가 검은 화면을 넣지 않게 한다 (`LocalShare::new` 참고).
-        source.capture_frame(&VideoFrame {
-            rotation: VideoRotation::VideoRotation0,
-            timestamp_us: 0,
-            frame_metadata: None,
-            buffer: I420Buffer::new_black(IDLE, IDLE),
-        });
         Arc::new(Self {
-            source,
+            pictures: Fanout::new(false),
             running: Mutex::default(),
         })
     }
@@ -89,7 +71,7 @@ impl LocalCamera {
         let mut running = self.running();
         running.number += 1;
         let number = running.number;
-        camera.send_to(self.source.clone(), move |problem| {
+        camera.send_to(self.pictures.clone(), move |problem| {
             on_stopped(number, problem)
         });
         let before = running.camera.replace(camera);
@@ -126,9 +108,10 @@ impl Engine {
     /// 카메라 영상 트랙을 연결에 붙인다. 화면과 소리 트랙 다음, 맨 뒤에 붙인다. 그래야 응답하는 쪽이
     /// 제안의 첫 영상 자리를 화면에, 두 번째 자리를 카메라에 쓴다.
     pub(super) fn add_camera_track(&mut self, peer: &PublicKey, pc: &PeerConnection) -> Result<()> {
+        let outlet = self.camera.pictures.outlet();
         let track = self
             .factory
-            .create_video_track(CAMERA_TRACK, self.camera.source.clone());
+            .create_video_track(CAMERA_TRACK, outlet.source());
         let id = track.id();
         let sender = pc
             .add_track(MediaStreamTrack::Video(track), &[STREAM])
@@ -143,6 +126,7 @@ impl Engine {
         }
         if let Some(s) = self.sessions.get_mut(peer) {
             s.camera_sender = Some(sender);
+            s.outlets.push(outlet);
         }
         Ok(())
     }

@@ -126,8 +126,6 @@ fn a_large_camera_is_never_sent_larger_than_720p() {
 
 #[tokio::test]
 async fn nothing_goes_to_the_call_until_it_is_connected() {
-    use libwebrtc::video_source::VideoResolution;
-    let source = NativeVideoSource::new(VideoResolution::default(), false);
     let (tx, rx) = mpsc::channel();
     let camera = Camera::open(
         pattern(320, 180),
@@ -140,7 +138,7 @@ async fn nothing_goes_to_the_call_until_it_is_connected() {
     let has_call = |c: &Camera| c.shared.sinks().call.is_some();
     rx.recv_timeout(WAIT).unwrap();
     assert!(!has_call(&camera));
-    camera.send_to(source, |_| {});
+    camera.send_to(Fanout::new(false), |_| {});
     assert!(has_call(&camera));
     // 이어 준 뒤에도 미리 보기는 끊기지 않는다
     while rx.try_recv().is_ok() {}
@@ -162,8 +160,7 @@ fn the_call_hears_when_the_camera_stops() {
 
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _inside = runtime.enter();
-    let source = NativeVideoSource::new(Default::default(), false);
-    camera.send_to(source, to_call);
+    camera.send_to(Fanout::new(false), to_call);
     camera.shared.stopped(CameraProblem::Unplugged);
     assert_eq!(call.try_recv(), Ok(CameraProblem::Unplugged));
     assert!(app.try_recv().is_err());
