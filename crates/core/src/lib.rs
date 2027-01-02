@@ -21,6 +21,7 @@ pub mod camera;
 pub mod capture;
 pub mod chat;
 mod fanout;
+mod fit;
 pub mod lobby;
 pub mod media_key;
 pub mod profile;
