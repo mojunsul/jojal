@@ -27,9 +27,18 @@ def joint(y,U,V,sig):
             w=spl(dy-off(H))[:,None]*spl(dx-off(W))[None]*(np.exp(-(near(L,H,W,dy,dx)-y)**2/(2*sig*sig))+.02); n=n+w; su=su+w*near(U,H,W,dy,dx); sv=sv+w*near(V,H,W,dy,dx)
     return su/n,sv/n
 def full(y,u,v): l=1.164383*(y.astype(float)-16); u=u-128.; v=v-128.; return Image.fromarray(np.clip(np.stack([l+1.596*v,l-.3918*u-.813*v,l+2.017*u],2)+.5,0,255).astype(np.uint8))
-ways={"지금":rgb}
-for e in(4,16,64): ways[f"맞춤 eps{e}"]=(lambda e:lambda y,u,v:full(y,*fit_(y,u,v,e,False)))(e); ways[f"더하기 eps{e}"]=(lambda e:lambda y,u,v:full(y,*fit_(y,u,v,e,True)))(e)
-ways["비슷한밝기 12"]=lambda y,u,v:full(y,*joint(y,u,v,12.))
+def four(y,U,V,eps,slack):
+    y,U,V,L=cells(y,U,V); H,W=y.shape; ml=vl=0; mc=[0,0]; cv=[0,0]; lo=[999,999]; hi=[-9,-9]; sy=np.arange(H)%2*2-1; sx=np.arange(W)%2*2-1; h,w=U.shape
+    pick=lambda c,a,b: c[np.clip(np.arange(H)//2+(sy if a else 0),0,h-1)][:,np.clip(np.arange(W)//2+(sx if b else 0),0,w-1)]
+    for a in(0,1):
+        for b in(0,1):
+            k_=(.25 if a else .75)*(.25 if b else .75); l=pick(L,a,b); ml=ml+k_*l; vl=vl+k_*l*l
+            for k,C in enumerate((U,V)): c=pick(C,a,b); mc[k]=mc[k]+k_*c; cv[k]=cv[k]+k_*l*c; lo[k]=np.minimum(lo[k],c); hi[k]=np.maximum(hi[k],c)
+    vl=vl-ml*ml; out=[]
+    for k in(0,1): ex=(hi[k]-lo[k])*slack; out.append(np.clip(np.clip(mc[k]+(cv[k]-ml*mc[k])/(vl+eps)*(y-ml),lo[k]-ex,hi[k]+ex),0,255))
+    return out
+ways={"지금":rgb,"아홉 칸":lambda y,u,v:full(y,*fit_(y,u,v,16,True))}
+for e,k in((16,.5),(16,1.),(8,1.),(32,1.)): ways[f"네 칸 {e}/{k}"]=(lambda e,k:lambda y,u,v:full(y,*four(y,u,v,e,k)))(e,k)
 F="/System/Library/Fonts/"
 def web():
     im=Image.new("RGB",(SW,SH),(255,255,255)); d=ImageDraw.Draw(im); k=lambda s:ImageFont.truetype(F+"AppleSDGothicNeo.ttc",s); cs=[(20,60,200),(200,30,30),(0,120,60),(230,100,0),(130,40,180),(30,30,30),(0,140,190),(190,0,110)]
@@ -56,8 +65,8 @@ for name,(get,n) in scenes.items():
             im={k:f(*fr[k]) for k in keys}; o.append(f"{w} {ss2([ref[k] for k in keys],[im[k] for k in keys]):.1f}/{np.mean([psnr(A(im[k]),A(ref[k])) for k in keys]):.1f}dB")
         print(f"  {t}: "+" | ".join(o),flush=True)
     score("압축 전",r420); fr=shrink(get,n,False)
-    for m in((5.19,) if still else (5.19,8.6)):
+    for m in((5.19,) if still else (5.19,8.6) if "만화" in name else (8.6,)):
         d=vt("v.nv12","lowh52fps",m,"still:3" if still else "move:3","vv"); d={f:x for f,x in d[-1:]} if still else {f:x for f,x in d}; score(f"받은 그림 {m}Mbps",d)
     if still:
         b=(40,20,520,240); png(name.replace(" ","_")+"-ref",ref[0],b)
-        for w in("지금","맞춤 eps4","더하기 eps16"): png(name.replace(" ","_")+"-"+w.replace(" ","_"),ways[w](*d[max(d)]),b)
+        for w in("지금","아홉 칸","네 칸 16/0.5","네 칸 16/1.0"): png(name.replace(" ","_")+"-"+w.replace(" ","_").replace("/","-"),ways[w](*d[max(d)]),b)
