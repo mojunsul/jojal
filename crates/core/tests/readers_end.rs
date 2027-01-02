@@ -229,8 +229,8 @@ async fn a_screen_that_came_through_a_friend_ends_with_that_friend() {
     let ids = identities(3);
     let uploads = [1_000_000, 100_000_000, 2_000_000];
     let mut m = Vec::new();
-    for i in 0..3 {
-        m.push(Member::join(&url, &ids, i, Some(uploads[i])).await);
+    for (i, upload) in uploads.into_iter().enumerate() {
+        m.push(Member::join(&url, &ids, i, Some(upload)).await);
     }
     for (i, member) in m.iter_mut().enumerate() {
         let others = (0..3).filter(|j| *j != i);
