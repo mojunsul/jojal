@@ -104,7 +104,7 @@ pub struct QualityArgs {
     pub quality: QualityArg,
 
     /// 화면 공유 최대 비트레이트 (kbps). 비워 두면 화면 크기와 fps에 맞춰 정해요
-    /// (1080p 30fps 3000kbps 기준, 1000~6000kbps)
+    /// (1080p 30fps 3000kbps 기준, 1000~6000kbps, 보는 사람이 적고 업로드에 여유가 있으면 10000kbps까지)
     #[arg(long = "share-max-kbps",
           value_parser = clap::value_parser!(u64).range(100..=50_000))]
     pub max_kbps: Option<u64>,
