@@ -23,6 +23,14 @@ RestartSec=3
 StateDirectory=jojal
 StateDirectoryMode=0700
 Environment=JOJAL_SIGNALING_REVOKED=/var/lib/jojal/revoked.txt
+# 이 폴더는 관리자만 볼 수 있고, 서버가 꺼지면 없어진다.
+# calls: 지금 통화가 있는지만 적는 파일. jojal-server가 통화 중에 업데이트하지 않으려고 본다.
+RuntimeDirectory=jojal-signaling
+RuntimeDirectoryMode=0700
+Environment=JOJAL_SIGNALING_CALLS=/run/jojal-signaling/calls
+# 새 판이 나왔다는 신호를 받으면 만드는 빈 파일. 'jojal-server auto on'을 했을 때만 받는다.
+Environment=JOJAL_SIGNALING_UPDATE=/run/jojal-signaling/update-wanted
+Environment=JOJAL_SIGNALING_UPDATE_ENABLED=/opt/jojal/auto
 EnvironmentFile=/etc/jojal/signaling.env
 
 # 같은 서버 PC에서 도는 다른 서비스를 지키는 상한 (평소에는 몇 MB만 쓴다)

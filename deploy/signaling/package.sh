@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # CI가 쓰는 묶기 스크립트: 빌드한 서버 실행 파일을 서버 PC가 받을 모양으로 만든다.
-#   package.sh <실행 파일> <판> <나갈 폴더>
+#   package.sh <실행 파일> <판> <나갈 폴더> [jojal-server]   (마지막은 시험용 열쇠가 든 사본을 묶을 때만)
 # 나오는 것: jojal-signaling-<판>-x86_64-linux.tar.gz, latest.txt(판, 체크섬, 파일 이름), jojal-server
+# 여기에 sign.sh가 서명한 latest-signed.txt를 더해야 서버 PC가 받아들인다.
+# latest.txt는 서명을 모르는 옛 jojal-server도 이 판으로 올 수 있게 남긴다.
 set -euo pipefail
 bin=$1 version=$2 out=$3
 here=$(cd "$(dirname "$0")" && pwd)
+script=${4:-$here/jojal-server}
 target=x86_64-unknown-linux-musl
 name=jojal-signaling-$version-x86_64-linux.tar.gz
 
@@ -12,7 +15,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "${work:?}"' EXIT
 mkdir -p "$out"
 install -m 0755 "$bin" "$work/jojal-signaling"
-install -m 0755 "$here/jojal-server" "$work/jojal-server"
+install -m 0755 "$script" "$work/jojal-server"
 install -m 0644 "$here/jojal-signaling.service" "$work/"
 echo "$version" > "$work/VERSION"
 
@@ -41,4 +44,4 @@ tar -czf "$out/$name" --sort=name --owner=0 --group=0 --numeric-owner \
   --mtime="@${SOURCE_DATE_EPOCH:-0}" -C "$work" \
   VERSION jojal-signaling jojal-server jojal-signaling.service THIRD-PARTY-LICENSES.txt
 printf '%s %s %s\n' "$version" "$(sha256sum "$out/$name" | cut -d' ' -f1)" "$name" > "$out/latest.txt"
-install -m 0755 "$here/jojal-server" "$out/jojal-server"
+install -m 0755 "$script" "$out/jojal-server"

@@ -6,11 +6,11 @@ set -euo pipefail
 [ "${GITHUB_ACTIONS:-}" = true ] || { echo "CI 러너에서만 돌린다"; exit 1; }
 bin=$(realpath "$1")
 here=$(cd "$(dirname "$0")" && pwd)
-www=$(mktemp -d); chmod 755 "$www"
 tls=$(mktemp -d)
 port=18081 sport=18788 host=jojal.example.test
 conf=/etc/jojal/signaling.env
-export JOJAL_RELEASE_URL=http://127.0.0.1:$port
+# shellcheck source=deploy/signaling/test-release.sh
+. "$here/test-release.sh"
 
 step() { echo "::group::$*"; }
 ok() { echo "::endgroup::"; echo "통과: $*"; }
@@ -18,11 +18,10 @@ fail() { echo "::endgroup::"; echo "::error::실패: $*"; sudo cat "$conf" || tr
 server() { sudo --preserve-env=JOJAL_RELEASE_URL jojal-server "$@"; }
 has() { sudo grep -qxF -- "$1" "$conf"; }
 
-"$here/package.sh" "$bin" 20260101-aaaaaaa "$www"
-python3 -I -m http.server "$port" --bind 127.0.0.1 --directory "$www" >/dev/null 2>&1 &
-web=$! tunnel=
+web='' tunnel=''
 trap 'kill $web $tunnel 2>/dev/null || true' EXIT
-sleep 1
+publish "$bin" 20260101-aaaaaaa
+serve_release
 
 # Cloudflare와 cloudflared가 하는 일을 흉내 낸다: TLS를 풀고, 실제 주소를 헤더에 적어 서버로 넘긴다.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=$host" -addext "subjectAltName=DNS:$host" \

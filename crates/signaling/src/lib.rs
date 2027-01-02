@@ -43,11 +43,15 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{accept_hdr_async_with_config, WebSocketStream};
 
+mod calls;
 mod ice;
 mod limits;
+mod new_version;
 
 pub use ice::IceConfig;
 use limits::{visitor, Limits, Seat};
+use new_version::Knock;
+pub use new_version::UpdateSignal;
 
 /// 서버 설정.
 #[derive(Debug, Clone)]
@@ -66,6 +70,10 @@ pub struct ServerConfig {
     pub message_burst: f64,
     /// 폐기된 키 목록 파일 (폐기 증명서 한 줄에 하나). 있으면 시작할 때 읽고, 새 폐기를 덧붙인다.
     pub revoked_file: Option<PathBuf>,
+    /// 지금 통화가 있는지 적어 둘 파일. 서버 PC의 업데이트가 통화 중을 피하는 데 쓴다.
+    pub calls_file: Option<PathBuf>,
+    /// 새 판이 나왔다는 신호를 받았을 때 쓸 파일들. 없으면 신호를 받지 않는다.
+    pub update_signal: Option<UpdateSignal>,
     /// 이 컴퓨터의 `cloudflared`(Cloudflare Tunnel)를 거쳐 온 접속을 실제 주소로 센다.
     /// 터널을 쓰지 않으면 꺼 둔다. 켜면 이 컴퓨터에서 온 접속의 `CF-Connecting-IP` 헤더를 믿는다.
     pub cloudflare_tunnel: bool,
@@ -113,6 +121,8 @@ impl Default for ServerConfig {
             messages_per_second: 20.0,
             message_burst: 100.0,
             revoked_file: None,
+            calls_file: None,
+            update_signal: None,
             cloudflare_tunnel: false,
             // 앱 하나가 접속 둘(로비, 통화)을 쓴다. 한 공유기 뒤에 여러 명이 있어도 넉넉하다.
             per_address_connections: 32,
@@ -158,6 +168,18 @@ struct Shared {
     limits: Limits,
 }
 
+impl Shared {
+    /// 통화가 있는지를 파일에 맞춘다. 방이 생기거나 없어질 수 있는 일 뒤에 부른다.
+    fn note_calls(&self) {
+        let Some(path) = &self.config.calls_file else {
+            return;
+        };
+        // 잠금을 쥔 채로 적어야 거의 동시에 들어오고 나가도 마지막 값이 맞는다.
+        let state = self.state.lock().expect("상태 잠금");
+        calls::write(path, !state.rooms.is_empty());
+    }
+}
+
 /// 이미 열어 둔 `listener`로 서버를 돌린다. 오류가 나지 않는 한 끝나지 않는다.
 /// 이 작업을 취소하면 붙어 있던 접속도 모두 끊긴다.
 pub async fn serve(listener: TcpListener, config: ServerConfig) -> std::io::Result<()> {
@@ -177,6 +199,7 @@ pub async fn serve(listener: TcpListener, config: ServerConfig) -> std::io::Resu
         connections: AtomicUsize::new(0),
         next_conn_id: AtomicU64::new(1),
     });
+    shared.note_calls();
     let mut connections = JoinSet::new();
     loop {
         let (stream, addr) = listener.accept().await?;
@@ -272,9 +295,10 @@ async fn shake_hands(
     seat: Seat,
 ) -> Result<(WebSocketStream<TcpStream>, SocketAddr, Seat), String> {
     let mut place = (addr, Some(seat));
+    let mut knocked = false;
     // 라이브러리가 정한 모양이라 오류 값의 크기를 줄일 수 없다.
     #[allow(clippy::result_large_err)]
-    let check = |request: &Request, response: Response| {
+    let check = |request: &Request, mut response: Response| {
         let header = request
             .headers()
             .get("CF-Connecting-IP")
@@ -286,18 +310,32 @@ async fn shake_hands(
                 shared.limits.enter(ip, Instant::now()),
             );
         }
-        if place.1.is_some() {
-            return Ok(response);
+        let refuse = |status| {
+            let mut refusal = ErrorResponse::new(None);
+            *refusal.status_mut() = status;
+            Err(refusal)
+        };
+        if place.1.is_none() {
+            return refuse(StatusCode::TOO_MANY_REQUESTS);
         }
-        let mut refusal = ErrorResponse::new(None);
-        *refusal.status_mut() = StatusCode::TOO_MANY_REQUESTS;
-        Err(refusal)
+        if let Some(signal) = &shared.config.update_signal {
+            match signal.listen(request, &mut response) {
+                Knock::No => {}
+                Knock::Kept => knocked = true,
+                Knock::Lost => return refuse(StatusCode::SERVICE_UNAVAILABLE),
+            }
+        }
+        Ok(response)
     };
     let hello = accept_hdr_async_with_config(stream, check, Some(ws_config()));
     let ws = tokio::time::timeout(shared.config.join_timeout, hello)
         .await
         .map_err(|_| "웹소켓 인사가 너무 오래 걸림".to_owned())?
         .map_err(|e| format!("웹소켓 핸드셰이크 실패: {e}"))?;
+    if knocked {
+        // 답을 보냈으니 할 일이 끝났다. 통화용 접속으로 이어 가지 않는다.
+        return Err("새 판 신호를 받음".into());
+    }
     match place {
         (addr, Some(seat)) => Ok((ws, addr, seat)),
         (addr, None) => Err(format!("{addr}: 이 주소의 접속이 너무 많음")),
@@ -394,6 +432,7 @@ async fn handle_connection(
             return Err(message);
         }
     };
+    shared.note_calls();
     log::info!(
         "{addr}: {} 가 방 '{room}'에 들어옴 (방 인원 {}명)",
         peer.short(),
@@ -413,6 +452,7 @@ async fn handle_connection(
     // 4. 정리
     unregister(&shared, &room, peer, conn_id);
     log::info!("{addr}: {} 가 방 '{room}'에서 나감", peer.short());
+    shared.note_calls();
     result
 }
 
@@ -642,6 +682,9 @@ fn revoke(
             });
         }
     }
+    drop(state);
+    // 내보낸 접속이 닫히기까지는 시간이 걸릴 수 있다. 방은 이미 비었으므로 바로 적는다.
+    shared.note_calls();
     Ok(())
 }
 
