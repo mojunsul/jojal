@@ -9,9 +9,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: |
-          cargo build --release -p jojal-core --example grabwin > build.log 2>&1 || tail -60 build.log
-          clang++ -std=c++20 -O2 -fobjc-arc .probe/px.mm -o px -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics
-          clang -fobjc-arc -dynamiclib .probe/pick.m -o pick.dylib -framework Foundation -framework ScreenCaptureKit; cp target/release/examples/grabwin .
-          one() { echo "== $1"; env HOLD=1 $2 ./px > /dev/null & sleep 8; env DYLD_INSERT_LIBRARIES=$PWD/pick.dylib $3 ./grabwin || true; wait $! || true; }
-          for i in 1 2; do one "움직임 CPU" A=1 JOJAL_CPU=1; one "움직임 GPU" A=1 A=1; done; one "멈춤 CPU" STILL=1 JOJAL_CPU=1; one "멈춤 GPU" STILL=1 A=1
-          cargo test --release -p jojal-screen -p jojal-core --lib -- fit:: shrink:: mac_pixels --nocapture 2>&1 | grep -E "^error|dB|^test|panicked|GPU" -A4
+          t() { cargo test -p jojal-core --lib -- fit:: shrink:: --nocapture > t.log 2>&1 || true; echo "== $1 | $(grep -E 'FAILED$|could not compile' t.log | tr '\n' ' ')"; }
+          t 그대로; grep dB t.log
+          m() { cp $2 keep; sed -i '' "$3" $2; cmp -s keep $2 && echo "안 바뀜 $1"; t "$1"; cp keep $2; touch $2; }
+          S=crates/screen/src
+          m 반올림 $S/shrink.metal 's/float4 sum = 0.5;/float4 sum = 0;/'
+          m 비율자리 $S/shrink.metal 's/sizes.down_count + i\]/sizes.down_count]/'
+          m 한칸밀림 $S/shrink.metal 's/firsts\[at.x\] + i/firsts[at.x]/'
+          m 넘친값 $S/shrink.metal 's/uchar4(clamp(sum, 0.0, 255.0))/uchar4(int4(sum))/'
+          m 가로세로 $S/mac_gpu.rs 's/let \[down, across\] = mixes;/let [across, down] = mixes;/'
+          m 크기 $S/mac_gpu.rs 's/r.from == from \&\& r.to == to/true/'
+          m 복사안함 $S/mac_gpu.rs 's/source.copy_from_nonoverlapping(bgra.as_ptr(), needed);/source.copy_from_nonoverlapping(bgra.as_ptr(), 4);/'

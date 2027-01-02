@@ -39,7 +39,7 @@ impl Fitter {
             #[cfg(target_os = "macos")]
             gpu: jojal_screen::GpuShrink::new()
                 .inspect_err(|e| log::warn!("화면을 CPU로 줄임: {e}"))
-                .ok().filter(|_| std::env::var_os("JOJAL_CPU").is_none()),
+                .ok(),
         }
     }
 
@@ -54,7 +54,7 @@ impl Fitter {
             stride: frame.stride(),
             size: (w as u32, h as u32),
             // 다른 운영체제의 캡처기가 바뀐 곳을 빠짐없이 적는지는 확인하지 않았다.
-            marked: cfg!(target_os = "macos") && std::env::var_os("JOJAL_CPU").is_none() && frame.changed(),
+            marked: cfg!(target_os = "macos") && frame.changed(),
         })
     }
 
@@ -196,32 +196,86 @@ mod tests {
         }
     }
 
-    /// GPU로 줄인 그림이 CPU로 줄인 그림과 같다. 색까지 본다.
+    /// 글자에 여러 색을 입힌 화면.
+    fn colored(x: u32, y: u32) -> [u8; 3] {
+        let [v, ..] = letters(x, y);
+        [v, (x / 3 % 256) as u8, (y / 2 % 256) as u8]
+    }
+
+    /// 빨강, 초록, 파랑을 따로 기준(Lanczos)으로 줄이고 나서 I420으로 바꾼 것.
+    fn reference(size: (u32, u32), to: (u32, u32), at: impl Fn(u32, u32) -> [u8; 3]) -> I420Buffer {
+        let plain = |(w, h): (u32, u32)| (w as usize, h as usize);
+        let colors = [0, 1, 2].map(|color| {
+            let pixels = (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y)));
+            let plane: Vec<f64> = pixels.map(|(x, y)| f64::from(at(x, y)[color])).collect();
+            lanczos(&plane, plain(size), plain(to))
+        });
+        let small = (0..to.0 * to.1).flat_map(|i| {
+            let [b, g, r] = [0, 1, 2].map(|color| colors[color][i as usize] as u8);
+            [b, g, r, 255]
+        });
+        let small: Vec<u8> = small.collect();
+        bgra_to_i420_fit(&small, to.0 * 4, to.0, to.1, to).unwrap()
+    }
+
+    fn likenesses(a: &I420Buffer, b: &I420Buffer) -> [f64; 3] {
+        let planes = |f: &I420Buffer| {
+            let (y, u, v) = f.data();
+            [y, u, v].map(|p| p.iter().map(|v| f64::from(*v)).collect::<Vec<_>>())
+        };
+        let (a, b) = (planes(a), planes(b));
+        [0, 1, 2].map(|i| likeness(&a[i], &b[i]))
+    }
+
+    #[test]
+    fn colored_letters_stay_close_to_the_reference() {
+        let size = (684, 444);
+        let now = screen(size, colored);
+        for max in [(332, 1080), (514, 334), (650, 1080)] {
+            let small = Fitter::new(max).fit(&shot(&now, size, true)).unwrap();
+            let want = reference(size, (small.width(), small.height()), colored);
+            let same = likenesses(&small, &want);
+            println!("{max:?} 밝기, 파랑, 빨강: {same:.1?}dB");
+            assert!(
+                same[0] > 40.0 && same[1].min(same[2]) > 33.0,
+                "{max:?}: {same:.1?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_color_stays_exactly_the_same() {
+        for color in [[200, 120, 40], [0, 0, 0], [255, 255, 255], [1, 254, 129]] {
+            let size = (300, 200);
+            let now = screen(size, |_, _| color);
+            let whole = Fitter::new(size).fit(&shot(&now, size, true)).unwrap();
+            let small = Fitter::new((146, 200))
+                .fit(&shot(&now, size, true))
+                .unwrap();
+            assert_eq!((small.width(), small.height()), (146, 96));
+            assert_eq!(levels(&small), levels(&whole), "{color:?}");
+        }
+    }
+
+    /// GPU로 줄인 그림의 밝기가 CPU로 줄인 것과 같고, 어느 판도 CPU보다 기준에서 멀어지지 않는다.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_gpu_gives_the_same_picture_as_the_cpu() {
         let size = (684, 444);
-        let colors = |x: u32, y: u32| {
-            let [v, ..] = letters(x, y);
-            [v, (x / 3 % 256) as u8, (y / 2 % 256) as u8]
-        };
         for max in [(332, 1080), (514, 334), (650, 1080)] {
-            for at in [&letters as &dyn Fn(u32, u32) -> [u8; 3], &colors] {
+            for at in [letters as fn(u32, u32) -> [u8; 3], colored] {
                 let now = screen(size, at);
                 let now = shot(&now, size, true);
                 let mut fitter = Fitter::new(max);
                 let gpu = fitter.convert_with_gpu(&now).expect("GPU로 줄이지 못함");
                 let cpu = bgra_to_i420_fit(now.data, now.stride, size.0, size.1, max).unwrap();
-                let plane = |p: &[u8]| p.iter().map(|v| f64::from(*v)).collect::<Vec<_>>();
-                let (gpu, cpu) = (gpu.data(), cpu.data());
-                for (name, gpu, cpu) in [
-                    ("밝기", gpu.0, cpu.0),
-                    ("파랑", gpu.1, cpu.1),
-                    ("빨강", gpu.2, cpu.2),
-                ] {
-                    let same = likeness(&plane(gpu), &plane(cpu));
-                    println!("{max:?} {name}: {same:.1}dB");
-                    assert!(same > 45.0, "{max:?} {name}: {same:.1}dB만 같음");
+                let bright = likenesses(&gpu, &cpu)[0];
+                assert!(bright > 45.0, "{max:?}: 밝기가 {bright:.1}dB만 같음");
+                let want = reference(size, (gpu.width(), gpu.height()), at);
+                let (gpu, cpu) = (likenesses(&gpu, &want), likenesses(&cpu, &want));
+                println!("{max:?} GPU {gpu:.1?}dB, CPU {cpu:.1?}dB");
+                for (gpu, cpu) in gpu.iter().zip(cpu) {
+                    assert!(*gpu > cpu - 1.0, "{max:?}: GPU {gpu:.1}dB, CPU {cpu:.1}dB");
                 }
             }
         }
