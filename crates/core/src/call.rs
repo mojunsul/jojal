@@ -835,7 +835,7 @@ struct Session {
     /// 해상도 단계 판단용 지난 통계 (앱이 읽는 숫자와 따로 둔다)
     ladder_history: StatsHistory,
     /// 업로드 재기용 지난 보낸 바이트
-    uplink_history: Option<(i64, u64)>,
+    uplink_history: crate::quality::PathHistory,
     /// 이 친구와 TURN 중계(서버 PC)로만 이어졌는지 (2초마다 다시 본다)
     relayed: bool,
     started: Instant,
@@ -2720,7 +2720,7 @@ impl Engine {
                 stats_history: StatsHistory::default(),
                 ladder: None,
                 ladder_history: StatsHistory::default(),
-                uplink_history: None,
+                uplink_history: Default::default(),
                 relayed: false,
                 started: Instant::now(),
                 connected: false,
