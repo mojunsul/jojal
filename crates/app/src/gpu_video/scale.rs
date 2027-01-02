@@ -40,7 +40,7 @@ pub fn weight(x: f32) -> f32 {
 pub fn expected(frame: &I420Buffer, area: (u32, u32)) -> SharedPixelBuffer<Rgb8Pixel> {
     let size = (frame.width(), frame.height());
     let to = fitted(size, area);
-    let mut rgb = colors(frame);
+    let mut rgb = super::color::colors(frame);
     if to != size {
         rgb = resize(&rgb, size, to.0, true);
         rgb = resize(&rgb, (to.0, size.1), to.1, false);
@@ -49,41 +49,7 @@ pub fn expected(frame: &I420Buffer, area: (u32, u32)) -> SharedPixelBuffer<Rgb8P
     SharedPixelBuffer::clone_from_slice(&bytes, to.0, to.1)
 }
 
-/// 색을 바꾼다. 색 판은 절반 크기라 둘레를 이어 가며 늘린다.
-fn colors(frame: &I420Buffer) -> Vec<[f32; 3]> {
-    let (w, h) = (frame.width() as usize, frame.height() as usize);
-    let (y, u, v) = frame.data();
-    let (sy, su, sv) = frame.strides();
-    let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
-    // 픽셀 가운데가 놓이는 색 칸 둘과 섞는 비율
-    let near = |at: usize, end: usize| {
-        let p = (at as f32 + 0.5) / 2.0 - 0.5;
-        let first = p.floor();
-        let cell = |i: f32| i.clamp(0.0, (end - 1) as f32) as usize;
-        (cell(first), cell(first + 1.0), p - first)
-    };
-    let chroma = |plane: &[u8], stride: u32, x: usize, row: usize| {
-        let ((x0, x1, fx), (y0, y1, fy)) = (near(x, hw), near(row, hh));
-        let at = |x: usize, y: usize| f32::from(plane[y * stride as usize + x]);
-        let line = |y| at(x0, y) * (1.0 - fx) + at(x1, y) * fx;
-        line(y0) * (1.0 - fy) + line(y1) * fy - 128.0
-    };
-    (0..h)
-        .flat_map(|row| (0..w).map(move |x| (x, row)))
-        .map(|(x, row)| {
-            let l = 1.164383 * (f32::from(y[row * sy as usize + x]) - 16.0);
-            let (u, v) = (chroma(u, su, x, row), chroma(v, sv, x, row));
-            [
-                l + 1.596027 * v,
-                l - 0.391762 * u - 0.812968 * v,
-                l + 2.0 * u,
-            ]
-            .map(whole)
-        })
-        .collect()
-}
-
-fn whole(v: f32) -> f32 {
+pub(super) fn whole(v: f32) -> f32 {
     v.round().clamp(0.0, 255.0)
 }
 
@@ -121,7 +87,7 @@ fn resize(src: &[[f32; 3]], (w, h): (u32, u32), to: u32, across: bool) -> Vec<[f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jojal_core::video::{color_chart, rgba_len, write_rgba};
+    use jojal_core::video::{rgba_len, write_rgba};
 
     fn gray(w: u32, h: u32, luma: impl Fn(u32, u32) -> u8) -> I420Buffer {
         let mut f = I420Buffer::new_black(w, h);
@@ -246,35 +212,5 @@ mod tests {
                 assert!(a.r.abs_diff(b[0]) <= 1, "{a:?} {b:?}");
             }
         }
-    }
-
-    /// 4: 넓은 자리의 색은 CPU로 바꾼 것과 같고, 색이 바뀌는 자리는 계단지지 않는다.
-    #[test]
-    fn colors_match_and_change_smoothly() {
-        let chart = color_chart(640, 352, 0);
-        let mut rgba = vec![0; rgba_len(640, 352)];
-        write_rgba(&chart, &mut rgba);
-        let got = expected(&chart, (640, 352));
-        // 색 그림은 색 칸이 20x11칸씩 같은 색이다. 색이 바뀌는 자리의 둘레는 뺀다.
-        let inside = |at: usize, end: usize| (at - 2) * 16 / end == (at + 2) * 16 / end;
-        let mut flat = 0;
-        for (y, x) in (2..350).flat_map(|y| (2..638).map(move |x| (y, x))) {
-            if inside(x, 640) && inside(y, 352) {
-                flat += 1;
-                let g = got.as_slice()[y * 640 + x];
-                let want = rgba.as_chunks::<4>().0[y * 640 + x];
-                for (a, b) in [g.r, g.g, g.b].into_iter().zip(want) {
-                    assert!(a.abs_diff(b) <= 2, "({x}, {y}) {g:?} {want:?}");
-                }
-            }
-        }
-        assert!(flat > 100_000, "넓은 자리가 {flat}픽셀뿐");
-
-        // 왼쪽은 파랑 쪽, 오른쪽은 노랑 쪽: 가운데 두 픽셀이 그 사이 색이다.
-        let mut f = gray(8, 2, |_, _| 120);
-        f.data_mut().1[..4].copy_from_slice(&[100, 100, 156, 156]);
-        let blue = |x: usize| expected(&f, (8, 2)).as_slice()[x].b;
-        let steps: Vec<u8> = (2..6).map(blue).collect();
-        assert!(steps.is_sorted() && steps[0] < steps[1] && steps[1] < steps[2]);
     }
 }
