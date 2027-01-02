@@ -523,10 +523,15 @@ fn half_written_words_stay_with_the_friend_they_are_for() {
         find(&b.w, "나래 대화").invoke_accessible_default_action();
         assert_eq!(field(&b), "");
         b.wait("열림", |w| !w.get_talk_more());
+        assert!(
+            is_writing(&b.w),
+            "다른 친구에게 쓰던 글도 앱을 닫으면 사라진다"
+        );
         b.open("가온");
         assert_eq!(field(&b), "가온에게 쓰던 글");
         find(&b.w, "친구들 보기").invoke_accessible_default_action();
         pump();
+        assert!(is_writing(&b.w));
         b.open("가온");
         assert_eq!(field(&b), "가온에게 쓰던 글");
         press(&b.w, Key::Return);
@@ -535,6 +540,7 @@ fn half_written_words_stay_with_the_friend_they_are_for() {
         b.open("나래");
         b.open("가온");
         assert_eq!(field(&b), "", "보낸 글은 돌아오지 않는다");
+        assert!(!is_writing(&b.w));
     });
 }
 

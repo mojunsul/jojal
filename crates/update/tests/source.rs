@@ -269,7 +269,11 @@ fn an_endless_notice_is_not_read_forever() {
     let r = Release::start();
     let text = signed(&notice(9, b"mac!", b"windows"), OURS);
     r.put(NOTICE, Answer::Endless(text));
-    assert!(r.source().check(Os::Mac, 1).is_err());
+    let got = r.source().check(Os::Mac, 1);
+    assert!(
+        matches!(got, Err(Problem::NotOurs("안내가 너무 큼"))),
+        "{got:?}"
+    );
 }
 
 #[test]
@@ -320,7 +324,10 @@ fn a_different_file_is_thrown_away() {
     for (i, file) in bad.into_iter().enumerate() {
         r.put(DMG, file);
         let (got, seen) = download(&r, &o, dir.path());
-        assert!(matches!(got, Err(Problem::Different(_))), "{i}: {got:?}");
+        let Err(Problem::Different(why)) = got else {
+            panic!("{i}: {got:?}")
+        };
+        assert_eq!(why.contains("3바이트"), i == 1, "{i}: 로그에 까닭: {why}");
         assert!(seen.iter().all(|n| *n <= o.size), "{i}: 안내보다 많이 받음");
         assert!(files_in(dir.path()).is_empty(), "{i}: 파일이 남음");
     }

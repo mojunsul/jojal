@@ -370,6 +370,8 @@ fn it_does_not_close_while_the_phone_rings_or_something_is_being_written() {
                 skip(Duration::from_secs(1));
                 assert_eq!(Fake::count(&fake.finishes), 0, "{what}");
                 press(&w, "다시 열기");
+                let waiting = w.get_update_state() == UpdateState::Ready;
+                assert!(waiting, "{what}: 바꾸는 척하지 않는다");
                 skip(Duration::from_secs(1));
                 assert_eq!(
                     Fake::count(&fake.finishes),
@@ -446,6 +448,8 @@ fn it_can_be_checked_by_hand() {
         *fake.check.lock().unwrap() = || Err(offline());
         press(&w, "업데이트 확인");
         assert!(shows(&w, "확인하고 있어요"));
+        let again = find(&w, "업데이트 확인").accessible_enabled();
+        assert_eq!(again, Some(false), "확인하는 동안 또 누를 수 없다");
         becomes(&w, UpdateState::Unknown);
         assert!(shows(&w, "인터넷 연결을 확인해 주세요"));
         *fake.check.lock().unwrap() = || Ok(Some(offer()));
