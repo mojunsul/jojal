@@ -427,7 +427,11 @@ fn new_capturer(kind: CapturerKind, cursor: bool) -> Result<DesktopCapturer> {
     let mut options = DesktopCapturerOptions::new(source_type);
     options.set_include_cursor(cursor);
     #[cfg(target_os = "macos")]
+<<<<<<< HEAD
     if std::env::var_os("JOJAL_OLD").is_none() { jojal_sysaudio::capture_real_pixels(); }
+=======
+    jojal_sysaudio::capture_real_pixels();
+>>>>>>> origin/main
     #[cfg(target_os = "macos")]
     options.set_sck_system_picker(kind == CapturerKind::SystemPicker);
     DesktopCapturer::new(options).ok_or_else(|| match kind {
@@ -858,7 +862,10 @@ pub fn bgra_to_i420_fit(
     if (fw, fh) == (w, h) {
         Some(full)
     } else {
+<<<<<<< HEAD
         if std::env::var_os("JOJAL_OLD").is_some() { return Some(full.scale(fw as i32, fh as i32)); }
+=======
+>>>>>>> origin/main
         Some(shrink(&full, (fw, fh)))
     }
 }

@@ -16,7 +16,7 @@ use libwebrtc::video_source::VideoResolution;
 use libwebrtc::video_track::RtcVideoTrack;
 
 use super::*;
-use crate::camera::plan::{is_tight, sending, Link, Sending, DEFAULT_VIEW};
+use crate::camera::plan::{first_bps, is_tight, sending, Link, Sending, DEFAULT_VIEW};
 use crate::camera::{FPS, MAX_SIZE};
 use crate::quality::{camera_codec, receiver_video_codecs, share_start_bitrate};
 
@@ -276,12 +276,13 @@ impl Engine {
             // 소리만 오가던 연결은 혼잡 제어의 추정이 낮아 얼굴이 한참 흐리다. 화면 공유를 시작할 때처럼
             // 잠깐 바닥을 걸어 바로 또렷하게 시작한다. 공유 중에는 화면이 정한 대로 둔다.
             if max(wanted) > before && !self.sharing {
+                let height = wanted.0.map_or(0, |s| s.height);
                 let start = share_start_bitrate(
                     uplink,
                     viewers,
                     max(wanted),
                     None,
-                    self.share_settings.start_bitrate_bps,
+                    first_bps(height, viewers),
                 )
                 .min(max(wanted));
                 #[cfg(test)]

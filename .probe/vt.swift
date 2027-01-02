@@ -70,8 +70,8 @@ for (i, f) in order.enumerated() {
     decq.async {
       if dec == nil { VTDecompressionSessionCreate(allocator: nil, formatDescription: CMSampleBufferGetFormatDescription(sb)!, decoderSpecification: nil, imageBufferAttributes: [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange] as CFDictionary, outputCallback: nil, decompressionSessionOut: &dec) }
       VTDecompressionSessionDecodeFrame(dec!, sampleBuffer: sb, flags: [], infoFlagsOut: nil) { _, _, img, _, _ in
-        if let img, i % 3 == 0 || i < 30 { db[i] = psnr(img, f)
-          if let save, i >= 120, i % 30 == 0 { CVPixelBufferLockBaseAddress(img, .readOnly); var d = Data(); for (pl, rows) in [(0, h), (1, h / 2)] { let b = CVPixelBufferGetBaseAddressOfPlane(img, pl)!, s = CVPixelBufferGetBytesPerRowOfPlane(img, pl); for y in 0..<rows { d.append(Data(bytes: b + y * s, count: w)) } }; CVPixelBufferUnlockBaseAddress(img, .readOnly); try? d.write(to: URL(fileURLWithPath: "\(save)-\(i)-\(f).nv12")) } } }
+        if let img, i % 3 == 0 || i < 30 || (i >= 120 && i < 180) { db[i] = psnr(img, f)
+          if let save, i >= 120, i < 180 { CVPixelBufferLockBaseAddress(img, .readOnly); var d = Data(); for (pl, rows) in [(0, h), (1, h / 2)] { let b = CVPixelBufferGetBaseAddressOfPlane(img, pl)!, s = CVPixelBufferGetBytesPerRowOfPlane(img, pl); for y in 0..<rows { d.append(Data(bytes: b + y * s, count: w)) } }; CVPixelBufferUnlockBaseAddress(img, .readOnly); try? d.write(to: URL(fileURLWithPath: "\(save)-\(i)-\(f).nv12")) } } }
     } }
   if r != 0 { print("encode \(r)"); break }
 }
