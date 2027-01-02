@@ -12,6 +12,7 @@ on:
       - "crates/camera/**"
       - "crates/core/**"
       - "crates/protocol/**"
+      - "crates/screen/**"
       - "crates/signaling/**"
       - "crates/sysaudio/**"
       - "crates/update/**"

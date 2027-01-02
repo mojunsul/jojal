@@ -427,6 +427,7 @@ fn status(name: &str, key: PublicKey, online: bool) -> FriendStatus {
         key,
         tag: Tag::of(&key),
         online,
+        color: None,
         chat: true,
     }
 }
@@ -1467,6 +1468,7 @@ fn missed_calls_and_news_are_told() {
             key: k,
             handle: Handle::of(&k, "가온").unwrap(),
             introduced_by: None,
+            color: None,
         };
         r.tell(LobbyEvent::Request(person.clone()));
         r.tell(LobbyEvent::Introduced(person.clone()));

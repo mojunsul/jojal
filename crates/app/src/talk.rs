@@ -115,6 +115,15 @@ impl Who {
             me: w.get_my_nickname(),
         }
     }
+
+    /// 이 말을 한 사람의 이름과 새. 내 새는 0번이다.
+    fn says(&self, m: &Message) -> (&SharedString, i32) {
+        if m.mine {
+            (&self.me, 0)
+        } else {
+            (&self.friend, self.bird)
+        }
+    }
 }
 
 /// 안 읽은 말의 수 (친구 목록을 그릴 때 쓴다).
@@ -532,11 +541,12 @@ fn refresh(w: &AppWindow) {
             let Some(mut l) = o.lines.row_data(i) else {
                 break;
             };
-            let name = if m.mine { &who.me } else { &who.friend };
+            let (name, bird) = who.says(m);
             // 바뀐 줄만 다시 그린다.
-            if l.waiting != waiting || l.who != *name {
+            if l.waiting != waiting || l.who != *name || l.bird != bird {
                 l.waiting = waiting;
                 l.who = name.clone();
+                l.bird = bird;
                 o.lines.set_row_data(i, l);
             }
         }
@@ -563,9 +573,10 @@ fn line(before: Option<&Message>, m: &Message, who: &Who, waiting: bool) -> Chat
     let new_day = before.is_none_or(|b| local(b.at_ms).date_naive() != at.date_naive());
     let goes_on = before
         .is_some_and(|b| b.mine == m.mine && b.at_ms.abs_diff(m.at_ms) < NEW_GROUP_MS && !new_day);
+    let (name, bird) = who.says(m);
     ChatLine {
-        who: if m.mine { &who.me } else { &who.friend }.clone(),
-        bird: if m.mine { 0 } else { who.bird },
+        who: name.clone(),
+        bird,
         text: m.text.as_str().into(),
         mine: m.mine,
         first: !goes_on,

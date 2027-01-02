@@ -588,6 +588,7 @@ async fn offer_from_a_stranger_is_used_once_we_are_friends() {
     let friend = |key| Friend {
         name: "가".into(),
         key,
+        color: None,
     };
     let me = b.e.me;
     b.e.add_friend(friend(me)).await;

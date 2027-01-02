@@ -1077,6 +1077,30 @@ pub fn bird_of(w: &AppWindow, name: &str) -> Option<i32> {
     found.map(|f| f.bird)
 }
 
+/// 친구가 색을 바꿨을 수 있다. 줄에 앉은 새와 지난 채팅의 새를 친구 목록과 맞춘다.
+pub fn recolor(w: &AppWindow) {
+    fn each<T: Clone + 'static>(
+        w: &AppWindow,
+        rows: &slint::ModelRc<T>,
+        bird: impl Fn(&mut T) -> (&str, &mut i32),
+    ) {
+        for (i, mut row) in rows.iter().enumerate() {
+            let (name, shown) = bird(&mut row);
+            match bird_of(w, name) {
+                Some(now) if now != *shown => *shown = now,
+                _ => continue,
+            }
+            rows.set_row_data(i, row);
+        }
+    }
+    each(w, &w.get_peers(), |p| (p.name.as_str(), &mut p.bird));
+    each(w, &w.get_ringing(), |p| (p.name.as_str(), &mut p.bird));
+    each(w, &w.get_chat(), |l| {
+        // 내 말은 늘 0번이다. 친구와 닉네임이 같아도 바뀌지 않게 이름을 비운다.
+        (if l.mine { "" } else { l.who.as_str() }, &mut l.bird)
+    });
+}
+
 /// 전화를 걸어 기다리는 친구들을 줄에 흐리게 앉힌다. 연결이 시작된 친구는 이미 앉아 있으니 뺀다.
 pub fn show_ringing(w: &AppWindow, names: &[String]) {
     let here: Vec<_> = w.get_peers().iter().map(|p| p.name).collect();

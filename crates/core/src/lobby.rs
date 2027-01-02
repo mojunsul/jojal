@@ -23,7 +23,7 @@ use jojal_protocol::handle::{clean_nickname, same_nickname};
 use jojal_protocol::lobby::{LobbyBody, LobbyGuard, LobbySignal, RingAnswer};
 use jojal_protocol::wire::{online_signing_bytes, ClientMessage, ServerMessage};
 use jojal_protocol::{
-    is_valid_room_name, Envelope, Handle, Identity, PublicKey, Tag, MAX_ROOM_PEERS,
+    is_valid_room_name, Color, Envelope, Handle, Identity, PublicKey, Tag, MAX_ROOM_PEERS,
     PROTOCOL_VERSION,
 };
 use tokio::sync::mpsc;
@@ -37,6 +37,8 @@ use crate::signaling::{now_ms, open, random_hex, recv, Pacer, SEND_BURST, SEND_R
 
 /// 켜져 있다고 다시 알리는 간격.
 const PRESENCE_EVERY: Duration = Duration::from_secs(20);
+/// 새의 색을 바꾸고 친구들에게 알리기까지 기다리는 시간. 이보다 자주 보내지 않는다.
+const COLOR_WAIT: Duration = Duration::from_millis(500);
 /// 이만큼 소식이 없으면 꺼진 것으로 본다.
 const PRESENCE_TIMEOUT: Duration = Duration::from_secs(50);
 /// 보낸 친구 요청을 다시 시도하는 간격.
@@ -85,6 +87,8 @@ pub struct FriendStatus {
     /// 통화 밖에서 말을 주고받을 수 있는지. 친구가 켜져 있는데 `false`면 친구 앱이 옛 판이거나,
     /// 내 대화 기록을 열지 못했다.
     pub chat: bool,
+    /// 친구가 고른 새의 색. 고르지 않았거나 옛 앱이면 `None`.
+    pub color: Option<Color>,
 }
 
 /// 받은 친구 요청이나, 통화 중인 친구가 소개한 사람.
@@ -94,6 +98,8 @@ pub struct Person {
     pub handle: Handle,
     /// 소개한 친구 이름 (친구 요청이면 `None`)
     pub introduced_by: Option<String>,
+    /// 그 사람이 고른 새의 색
+    pub color: Option<Color>,
 }
 
 /// 보낸 친구 요청.
@@ -110,6 +116,8 @@ pub struct LobbyState {
     pub me: Handle,
     /// 본인이 닉네임을 정했는지 (아니면 임시 이름)
     pub nickname_chosen: bool,
+    /// 내가 고른 내 새의 색
+    pub color: Option<Color>,
     pub friends: Vec<FriendStatus>,
     pub requests: Vec<Person>,
     pub introductions: Vec<Person>,
@@ -194,6 +202,7 @@ pub struct CallPlace {
 #[derive(Debug)]
 enum Command {
     SetNickname(String),
+    SetColor(Color),
     AddFriend(Handle),
     CancelRequest(Handle),
     AnswerRequest(PublicKey, bool),
@@ -223,6 +232,11 @@ impl LobbyHandle {
     pub fn set_nickname(&self, nickname: &str) -> Result<()> {
         self.send(Command::SetNickname(clean_nickname(nickname)?));
         Ok(())
+    }
+
+    /// 내 새의 색을 정한다. 켜져 있는 친구들에게 곧 알린다.
+    pub fn set_color(&self, color: Color) {
+        self.send(Command::SetColor(color));
     }
 
     /// `닉네임#태그`로 친구 요청을 보낸다. 상대 앱이 꺼져 있으면 켜질 때까지 기다렸다가 보낸다.
@@ -538,12 +552,14 @@ impl Lobby {
                 tag: self.my_tag,
             },
             nickname_chosen: clean_nickname(&self.social.nickname).is_ok(),
+            color: self.social.color,
             friends: friends
                 .into_iter()
                 .map(|f| FriendStatus {
                     tag: self.tag(f.key),
                     online: self.is_online(&f.key),
                     chat: self.chat_ready && self.chatters.contains(&f.key),
+                    color: f.color,
                     name: f.name,
                     key: f.key,
                 })
@@ -717,8 +733,23 @@ impl Lobby {
                 online,
                 reply,
                 chat: self.chat_ready,
+                color: self.social.color,
             },
         );
+    }
+
+    /// 친구가 알려 준 색을 적는다. 바뀌었을 때만 저장한다.
+    fn learn_color(&mut self, from: PublicKey, color: Option<Color>) {
+        if self.friends.get(&from).is_none_or(|f| f.color == color) {
+            return;
+        }
+        let saved = self.edit_friends(|f| {
+            f.set_color(&from, color);
+            Ok(())
+        });
+        if let Err(e) = saved {
+            log::warn!("친구의 색을 저장하지 못함: {e:#}");
+        }
     }
 
     fn friend_keys(&self) -> Vec<PublicKey> {
@@ -784,6 +815,7 @@ impl Lobby {
                 key,
                 LobbyBody::FriendRequest {
                     nickname: nickname.clone(),
+                    color: self.social.color,
                 },
             );
         }
@@ -878,14 +910,18 @@ impl Lobby {
         self.send(key, LobbyBody::FriendAccept { nickname });
     }
 
-    fn on_friend_request(&mut self, from: PublicKey, nickname: &str) {
+    fn on_friend_request(&mut self, from: PublicKey, nickname: &str, color: Option<Color>) {
         if self.friends.contains(&from) {
             // 상대가 내 답을 못 받았거나 나를 지웠다가 다시 추가하는 중.
             let nickname = self.nickname();
             self.send(from, LobbyBody::FriendAccept { nickname });
             return;
         }
-        if self.social.declined.contains(&from) || self.requests.iter().any(|r| r.key == from) {
+        if let Some(r) = self.requests.iter_mut().find(|r| r.key == from) {
+            r.color = color;
+            return;
+        }
+        if self.social.declined.contains(&from) {
             return;
         }
         let Ok(handle) = Handle::of(&from, nickname) else {
@@ -911,6 +947,7 @@ impl Lobby {
             key: from,
             handle,
             introduced_by: None,
+            color,
         };
         self.requests.push(person.clone());
         self.emit(LobbyEvent::Request(person));
@@ -945,7 +982,9 @@ impl Lobby {
             return;
         }
         match signal.body {
-            LobbyBody::FriendRequest { nickname } => self.on_friend_request(from, &nickname),
+            LobbyBody::FriendRequest { nickname, color } => {
+                self.on_friend_request(from, &nickname, color)
+            }
             LobbyBody::FriendAccept { nickname } if !is_friend => {
                 // 내가 요청한 키가 보낸 답만 받는다.
                 let sent = self.social.sent.iter().find(|s| s.key == Some(from));
@@ -961,7 +1000,9 @@ impl Lobby {
                 online,
                 reply,
                 chat,
+                color,
             } => {
+                self.learn_color(from, color);
                 if chat {
                     self.chatters.insert(from);
                 } else {
@@ -1009,7 +1050,11 @@ impl Lobby {
                     });
                 }
             }
-            LobbyBody::Introduce { key, nickname } => self.on_introduce(from, key, &nickname),
+            LobbyBody::Introduce {
+                key,
+                nickname,
+                color,
+            } => self.on_introduce(from, key, &nickname, color),
             LobbyBody::Chat { room } => {
                 let _ = self.chats.send(Input::Knock { from, room });
             }
@@ -1202,6 +1247,7 @@ impl Lobby {
                         LobbyBody::Introduce {
                             key: *key,
                             nickname,
+                            color: self.friends.get(key).and_then(|f| f.color),
                         },
                     );
                 }
@@ -1217,7 +1263,13 @@ impl Lobby {
         })
     }
 
-    fn on_introduce(&mut self, by: PublicKey, key: PublicKey, nickname: &str) {
+    fn on_introduce(
+        &mut self,
+        by: PublicKey,
+        key: PublicKey,
+        nickname: &str,
+        color: Option<Color>,
+    ) {
         let skip = self.place.is_none()
             || key == self.me
             || self.friends.contains(&key)
@@ -1235,6 +1287,7 @@ impl Lobby {
             key,
             handle,
             introduced_by: Some(self.friends.display_name(&by)),
+            color,
         };
         self.introductions.push(person.clone());
         self.emit(LobbyEvent::Introduced(person));
@@ -1255,6 +1308,16 @@ impl Lobby {
                 self.drop_conn();
                 self.connect();
             }
+            Command::SetColor(color) => {
+                if self.social.color == Some(color) {
+                    return;
+                }
+                self.social.color = Some(color);
+                self.save_social();
+                // 색을 이것저것 눌러 볼 때 모두 보내지 않게, 정해진 소식을 앞당기기만 한다.
+                let soon = Instant::now() + COLOR_WAIT;
+                self.next_presence = self.next_presence.min(soon);
+            }
             Command::AddFriend(handle) => self.add_friend(handle),
             Command::CancelRequest(handle) => {
                 self.social.sent.retain(|s| s.handle != handle);
@@ -1267,6 +1330,7 @@ impl Lobby {
                 let person = self.requests.remove(pos);
                 if accept {
                     self.accept_request(key, &person.handle);
+                    self.learn_color(key, person.color);
                 } else {
                     self.decline(key);
                 }
@@ -1522,6 +1586,8 @@ mod tests {
         id: Identity,
         name: String,
         seq: u64,
+        /// 이 사람이 고른 새의 색
+        color: Option<Color>,
     }
 
     impl Peer {
@@ -1530,6 +1596,7 @@ mod tests {
                 id: Identity::generate().unwrap(),
                 name: name.into(),
                 seq: 0,
+                color: None,
             }
         }
 
@@ -1568,13 +1635,15 @@ mod tests {
                     online,
                     reply,
                     chat: false,
+                    color: self.color,
                 },
             );
         }
 
         fn request(&mut self, b: &mut Bench, conn: u64) {
             let nickname = self.name.clone();
-            self.say(b, conn, LobbyBody::FriendRequest { nickname });
+            let color = self.color;
+            self.say(b, conn, LobbyBody::FriendRequest { nickname, color });
         }
 
         fn ring(&mut self, b: &mut Bench, conn: u64, call: &str, room: &str) {
@@ -1746,6 +1815,7 @@ mod tests {
     fn request_body() -> LobbyBody {
         LobbyBody::FriendRequest {
             nickname: "나".into(),
+            color: None,
         }
     }
 
@@ -1761,6 +1831,7 @@ mod tests {
             online,
             reply,
             chat: false,
+            color: None,
         }
     }
 
@@ -2070,6 +2141,7 @@ mod tests {
             key: p.key(),
             handle: p.handle(),
             introduced_by: None,
+            color: None,
         };
         assert_eq!(b.events(), [LobbyEvent::Request(person.clone())]);
         assert_eq!(b.state().requests, [person]);
@@ -2152,6 +2224,7 @@ mod tests {
                 key: who.key(),
                 handle: who.handle(),
                 introduced_by: Some("마".into()),
+                color: None,
             });
         }
         q.request(&mut b, 0);
@@ -2255,6 +2328,7 @@ mod tests {
             key: person.key(),
             handle: person.handle(),
             introduced_by: None,
+            color: None,
         });
         b.lobby
             .on_command(Command::AnswerIntroduction(person.key(), true));
@@ -2322,7 +2396,7 @@ mod tests {
         let mut b = Bench::with_friends(&[&by]);
         a.request(&mut b, 0);
         b.in_call("방", &["나"]);
-        b.lobby.on_introduce(by.key(), c.key(), "다");
+        b.lobby.on_introduce(by.key(), c.key(), "다", None);
         b.lobby.social.sent = vec![SentRequest {
             handle: c.handle(),
             key: Some(c.key()),
@@ -2727,6 +2801,7 @@ mod tests {
         let intro = |who: &Peer, nickname: &str| LobbyBody::Introduce {
             key: who.key(),
             nickname: nickname.into(),
+            color: who.color,
         };
         let me = b.lobby.me;
         let got: Vec<_> = b
@@ -2772,6 +2847,7 @@ mod tests {
         let intro = |who: &Peer| LobbyBody::Introduce {
             key: who.key(),
             nickname: who.name.clone(),
+            color: who.color,
         };
         by.say(&mut b, 0, intro(&c));
         assert_eq!(b.events(), [], "통화 중이 아니면 소개를 받지 않는다");
@@ -2786,6 +2862,7 @@ mod tests {
                 LobbyBody::Introduce {
                     key,
                     nickname: "가".into(),
+                    color: None,
                 },
             );
         }
@@ -2793,6 +2870,7 @@ mod tests {
             key: c.key(),
             handle: c.handle(),
             introduced_by: Some("가".into()),
+            color: None,
         };
         assert_eq!(b.events(), [LobbyEvent::Introduced(person)]);
 
@@ -2832,7 +2910,8 @@ mod tests {
         let mut b = Bench::with_friends(&[&by]);
         b.in_call("방", &["가"]);
         for _ in 0..MAX_INTRODUCTIONS + 1 {
-            b.lobby.on_introduce(by.key(), Peer::new("x").key(), "x");
+            b.lobby
+                .on_introduce(by.key(), Peer::new("x").key(), "x", None);
         }
         assert_eq!(b.lobby.introductions.len(), MAX_INTRODUCTIONS);
     }
@@ -2908,6 +2987,158 @@ mod tests {
         );
     }
 
+    // ── 새의 색 ──
+
+    const SKY: Color = Color([0x6F, 0xA6, 0xCC]);
+    const RED: Color = Color([0xC8, 0x55, 0x3D]);
+
+    /// 나간 소식에 실린 내 색.
+    fn told(sent: Vec<LobbyBody>) -> Vec<Option<Color>> {
+        let color = |b| match b {
+            LobbyBody::Presence { color, .. } | LobbyBody::FriendRequest { color, .. } => color,
+            other => panic!("{other:?}"),
+        };
+        sent.into_iter().map(color).collect()
+    }
+
+    #[tokio::test]
+    async fn my_color_is_kept_and_friends_hear_it_soon() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        p.presence(&mut b, 0, true, false);
+        let now = Instant::now();
+        b.lobby.next_presence = now + PRESENCE_EVERY;
+        assert_eq!(b.state().color, None);
+        b.lobby.on_command(Command::SetColor(SKY));
+        assert_eq!(b.state().color, Some(SKY));
+        assert_eq!(b.lobby.profile.load_social().color, Some(SKY));
+        assert_eq!(b.lobby.profile.load_social().nickname, "나");
+        assert_eq!(b.conn_id(), Some(0), "서버에 다시 붙지 않는다");
+        b.lobby.on_tick(now + Duration::from_secs(2));
+        assert_eq!(told(b.sent(0, &p)), [Some(SKY)]);
+        // 그 뒤로는 평소처럼 알린다
+        b.lobby.on_tick(now + Duration::from_secs(4));
+        assert_eq!(told(b.sent(0, &p)), []);
+        p.presence(&mut b, 0, true, true);
+        assert_eq!(told(b.sent(0, &p)), [Some(SKY)], "물으면 색도 답한다");
+    }
+
+    #[tokio::test]
+    async fn many_changes_in_a_row_are_not_all_sent() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[&p]);
+        p.presence(&mut b, 0, true, false);
+        let start = Instant::now();
+        b.lobby.next_presence = start + PRESENCE_EVERY;
+        let mut all = vec![];
+        for i in 0..50u8 {
+            b.lobby.on_command(Command::SetColor(Color([i, 0, 0])));
+            b.lobby.on_tick(Instant::now());
+            all.extend(told(b.sent(0, &p)));
+        }
+        b.lobby.on_tick(Instant::now() + Duration::from_secs(1));
+        all.extend(told(b.sent(0, &p)));
+        let most = start.elapsed().as_millis() as usize / 500 + 2;
+        assert!(all.len() <= most, "{}번 보냄", all.len());
+        assert_eq!(
+            all.last(),
+            Some(&Some(Color([49, 0, 0]))),
+            "마지막 색이 간다"
+        );
+    }
+
+    #[tokio::test]
+    async fn colors_of_friends_are_remembered() {
+        let (mut p, q) = (Peer::new("가"), Peer::new("나나"));
+        let mut b = Bench::with_friends(&[&p, &q]);
+        p.color = Some(SKY);
+        p.presence(&mut b, 0, true, false);
+        let colors =
+            |b: &mut Bench| -> Vec<_> { b.state().friends.iter().map(|f| f.color).collect() };
+        assert_eq!(colors(&mut b), [Some(SKY), None]);
+        // 꺼져 있어도, 앱을 다시 켜도 안다
+        p.presence(&mut b, 0, false, false);
+        assert_eq!(colors(&mut b), [Some(SKY), None]);
+        let kept = b.lobby.profile.load_friends().unwrap();
+        assert_eq!(kept.get(&p.key()).unwrap().color, Some(SKY));
+        // 같은 색을 또 들었을 때는 파일을 건드리지 않는다
+        let file = b.lobby.profile.dir().join("friends.json");
+        std::fs::remove_file(&file).unwrap();
+        p.presence(&mut b, 0, true, false);
+        assert!(!file.exists());
+        // 바꾸면 따라가고, 옛 앱으로 돌아가면 잊는다
+        b.lobby.profile.save_friends(&kept).unwrap();
+        p.color = Some(RED);
+        p.presence(&mut b, 0, true, false);
+        assert_eq!(colors(&mut b), [Some(RED), None]);
+        p.color = None;
+        p.presence(&mut b, 0, true, false);
+        assert_eq!(colors(&mut b), [None, None]);
+    }
+
+    #[tokio::test]
+    async fn friend_requests_carry_the_color_both_ways() {
+        let mut p = Peer::new("가");
+        let mut b = Bench::with_friends(&[]);
+        p.color = Some(SKY);
+        p.request(&mut b, 0);
+        assert_eq!(b.state().requests[0].color, Some(SKY));
+        p.color = Some(RED);
+        p.request(&mut b, 0);
+        assert_eq!(b.state().requests.len(), 1);
+        assert_eq!(b.state().requests[0].color, Some(RED), "기다리는 사이 바꿈");
+        b.lobby.on_command(Command::AnswerRequest(p.key(), true));
+        assert_eq!(
+            b.state().friends[0].color,
+            Some(RED),
+            "친구가 되자마자 안다"
+        );
+
+        let q = Peer::new("나나");
+        b.lobby.on_command(Command::SetColor(SKY));
+        b.lobby.on_command(Command::AddFriend(q.handle()));
+        let (tag, keys) = (q.handle().tag, vec![q.key()]);
+        b.quiet();
+        b.lobby.on_conn_event(0, ConnEvent::Found { tag, keys });
+        assert_eq!(told(b.sent(0, &q)), [Some(SKY)]);
+    }
+
+    #[tokio::test]
+    async fn introduced_people_come_with_their_color() {
+        let (mut p, mut q, mut by) = (Peer::new("가"), Peer::new("나나"), Peer::new("다"));
+        let mut b = Bench::with_friends(&[&p, &q, &by]);
+        q.color = Some(SKY);
+        for who in [&mut p, &mut q] {
+            who.presence(&mut b, 0, true, false);
+        }
+        b.in_call("방", &["가", "나나"]);
+        let got = b.sent(0, &p);
+        assert!(
+            matches!(
+                got[..],
+                [LobbyBody::Introduce {
+                    color: Some(SKY),
+                    ..
+                }]
+            ),
+            "{got:?}"
+        );
+        let mut stranger = Peer::new("라");
+        stranger.color = Some(RED);
+        let (key, nickname) = (stranger.key(), stranger.name.clone());
+        let color = stranger.color;
+        by.say(
+            &mut b,
+            0,
+            LobbyBody::Introduce {
+                key,
+                nickname,
+                color,
+            },
+        );
+        assert_eq!(b.state().introductions[0].color, Some(RED));
+    }
+
     // ── 통화 밖의 대화 ──
 
     fn talkers(b: &mut Bench) -> Vec<Vec<(PublicKey, bool)>> {
@@ -2926,6 +3157,7 @@ mod tests {
             online,
             reply: false,
             chat,
+            color: None,
         }
     }
 

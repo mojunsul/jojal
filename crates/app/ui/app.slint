@@ -21,6 +21,7 @@ import { TalkPanel } from "talk.slint";
 import { CallControls } from "controls.slint";
 import { CallToast } from "toast.slint";
 import { VolumePanel } from "volume.slint";
+import { MyBird } from "my-bird.slint";
 import { FullBar, Said, CallCard } from "full.slint";
 import { Heads, Numbers, SharePicker } from "share.slint";
 import { UpdateState, UpdateRow } from "update.slint";
@@ -127,6 +128,10 @@ export component AppWindow inherits Window {
 
     // ── 설정 ──
     in-out property <bool> show-settings;
+    // 내 새의 색 고르기
+    in-out property <bool> show-bird;
+    // 거기서 직접 고르기를 펼쳤는지. 다시 열어도 그대로다.
+    in-out property <bool> bird-custom;
     in-out property <bool> show-add;
     in-out property <bool> show-sound;
     in-out property <bool> show-about;
@@ -416,6 +421,8 @@ export component AppWindow inherits Window {
     callback open-logs();
     callback open-test-person();
     callback set-nickname(string);
+    // 내 새의 색을 고름 (새 번호)
+    callback pick-bird(int);
     // 닉네임#태그로 친구 요청
     callback add-friend(string);
     callback cancel-request(string);
@@ -510,6 +517,7 @@ export component AppWindow inherits Window {
                 copy-tag(t) => { root.copy-text(t); }
                 open-add => { root.show-add = true; }
                 open-settings => { root.show-settings = true; }
+                open-bird => { root.show-bird = true; }
                 open-sound => { root.show-sound = true; }
                 set-nickname(n) => { root.set-nickname(n); }
                 call-friend(n) => { root.call-friend(n); }
@@ -1023,6 +1031,13 @@ export component AppWindow inherits Window {
                 }
             }
         }
+    }
+
+    // ── 내 새의 색 ──
+    if root.show-bird: MyBird {
+        custom <=> root.bird-custom;
+        dismissed => { root.show-bird = false; }
+        picked(bird) => { root.pick-bird(bird); }
     }
 
     // ── 마이크와 스피커 ──
