@@ -1,7 +1,7 @@
 use jojal_core::capture::*;
 fn main() {
     let list = list_sources(SourceKind::Window).unwrap();
-    println!("창 {:?}", list.iter().map(|s| &s.title).collect::<Vec<_>>());
+    println!("창 {} {:?}", list.len(), list.iter().map(|s| &s.title).collect::<Vec<_>>());
     let Some(w) = list.iter().find(|s| s.title.contains("jojaltest")) else { return println!("시험 창 없음") };
     let c = ScreenCapture::start(
         CaptureConfig { target: CaptureTarget::Window(Some(w.id)), fps: 60, max_size: (1920, 1080), ..Default::default() },

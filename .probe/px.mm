@@ -49,7 +49,7 @@ int main() { setvbuf(stdout, nullptr, _IONBF, 0); @autoreleasepool {
   if (!scr) { puts("가상 화면 없음"); return 1; }
   NSRect fr = scr.frame;
   NSWindow* w = [[NSWindow alloc] initWithContentRect:fr styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO]; Page* page = [Page new]; w.contentView = page; [w setFrame:fr display:YES]; w.level = NSScreenSaverWindowLevel; [w orderFrontRegardless]; spin(2);
-  if (getenv("HOLD")) { w.title = @"jojaltest"; double t = 0; BOOL big = NO; [w setFrame:NSMakeRect(fr.origin.x + 100, fr.origin.y + 100, 972, 656) display:YES];
+  if (getenv("HOLD")) { w.title = @"jojaltest"; w.level = NSNormalWindowLevel; [NSApp activateIgnoringOtherApps:YES]; [w makeKeyAndOrderFront:nil]; double t = 0; BOOL big = NO; [w setFrame:NSMakeRect(fr.origin.x + 100, fr.origin.y + 100, 972, 656) display:YES];
     while (t < 26) { spin(.016); t += .016; page.shift = (page.shift + 1) % 4; page.needsDisplay = YES; if (!big && t > 13) { big = YES; [w setFrame:fr display:YES]; } } return 0; }
   __block SCShareableContent* c = nil; __block BOOL done = NO;
   [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent* x, NSError* e) { c = x; if (e) NSLog(@"%@", e); done = YES; }]; while (!done) spin(.1);
