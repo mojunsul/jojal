@@ -28,6 +28,7 @@ use libwebrtc::desktop_capturer::{
 use libwebrtc::native::yuv_helper;
 use libwebrtc::video_frame::{I420Buffer, VideoBuffer};
 
+use crate::shrink::shrink;
 use crate::video::{MovingWindow, TestPattern};
 
 /// 무엇을 찍을 수 있는 대상의 종류.
@@ -425,6 +426,8 @@ fn new_capturer(kind: CapturerKind, cursor: bool) -> Result<DesktopCapturer> {
     };
     let mut options = DesktopCapturerOptions::new(source_type);
     options.set_include_cursor(cursor);
+    #[cfg(target_os = "macos")]
+    jojal_sysaudio::capture_real_pixels();
     #[cfg(target_os = "macos")]
     options.set_sck_system_picker(kind == CapturerKind::SystemPicker);
     DesktopCapturer::new(options).ok_or_else(|| match kind {
@@ -855,7 +858,7 @@ pub fn bgra_to_i420_fit(
     if (fw, fh) == (w, h) {
         Some(full)
     } else {
-        Some(full.scale(fw as i32, fh as i32))
+        Some(shrink(&full, (fw, fh)))
     }
 }
 
