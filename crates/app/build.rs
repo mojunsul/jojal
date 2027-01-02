@@ -14,7 +14,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=assets/jojal.ico");
     println!("cargo:rerun-if-env-changed=JOJAL_BUILD");
-    let version = packaged_version();
+    let version = packaged_version().filter(|_| false);
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut about = winresource::WindowsResource::new();
         if let Some(version) = version {
