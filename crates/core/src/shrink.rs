@@ -81,6 +81,18 @@ impl Mixes {
         }
     }
 
+    /// GPU에 줄 모양으로.
+    #[cfg(target_os = "macos")]
+    fn for_gpu(&self) -> jojal_screen::Mix {
+        jojal_screen::Mix {
+            firsts: self.firsts.iter().map(|first| *first as u32).collect(),
+            count: self.count as u32,
+            shares: (self.shares.iter())
+                .map(|share| f32::from(*share) / ONE as f32)
+                .collect(),
+        }
+    }
+
     /// 칸마다 시작하는 자리와 섞는 비율.
     fn iter(&self) -> impl Iterator<Item = (usize, &[i16])> {
         let firsts = self.firsts.iter().copied();
@@ -167,6 +179,13 @@ fn shrink_plane(from: &Plane, out: &mut [u8], out_stride: usize, to: (usize, usi
     }
 }
 
+/// GPU로 `from` 크기를 `to` 크기로 줄일 때 세로와 가로를 섞는 비율. [`shrink`]와 같다.
+#[cfg(target_os = "macos")]
+pub(crate) fn mixes_for_gpu(from: (u32, u32), to: (u32, u32)) -> [jojal_screen::Mix; 2] {
+    [(from.1, to.1), (from.0, to.0)]
+        .map(|(from, to)| Mixes::new(from as usize, to as usize, 1).for_gpu())
+}
+
 /// 비율과 상관없이 `to` 크기로 줄인 그림을 만든다.
 pub(crate) fn shrink(from: &I420Buffer, to: (u32, u32)) -> I420Buffer {
     let mut out = I420Buffer::new(to.0, to.1);
@@ -202,7 +221,7 @@ pub(crate) fn shrink(from: &I420Buffer, to: (u32, u32)) -> I420Buffer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::capture::bgra_to_i420_fit;
     use std::f64::consts::PI;
@@ -221,7 +240,7 @@ mod tests {
     }
 
     /// 밝기 판을 줄 간격 없이.
-    fn luma(f: &I420Buffer) -> Vec<f64> {
+    pub(crate) fn luma(f: &I420Buffer) -> Vec<f64> {
         let (w, stride) = (f.width() as usize, f.strides().0 as usize);
         let rows = f.data().0.chunks(stride).take(f.height() as usize);
         rows.flat_map(|r| r[..w].iter().map(|v| f64::from(*v)))
@@ -229,7 +248,7 @@ mod tests {
     }
 
     /// 어두운 바탕에 굵기 3픽셀쯤인 획이 여러 방향으로 놓인 화면 (Retina의 작은 글자 같은 것).
-    fn letters(x: u32, y: u32) -> [u8; 3] {
+    pub(crate) fn letters(x: u32, y: u32) -> [u8; 3] {
         let (cell_x, cell_y) = (x / 15, y / 34);
         let (dx, dy) = ((x % 15) as i32, (y % 34) as i32);
         let kind = (cell_x * 7 + cell_y * 13) % 6;
@@ -250,7 +269,11 @@ mod tests {
     }
 
     /// 소수로 천천히 계산한 기준 (Lanczos, 여섯 픽셀).
-    fn lanczos(from: &[f64], (w, h): (usize, usize), (tw, th): (usize, usize)) -> Vec<f64> {
+    pub(crate) fn lanczos(
+        from: &[f64],
+        (w, h): (usize, usize),
+        (tw, th): (usize, usize),
+    ) -> Vec<f64> {
         let sinc = |x: f64| {
             if x == 0.0 {
                 1.0
@@ -283,7 +306,7 @@ mod tests {
     }
 
     /// 얼마나 같은지 (PSNR, dB).
-    fn likeness(a: &[f64], b: &[f64]) -> f64 {
+    pub(crate) fn likeness(a: &[f64], b: &[f64]) -> f64 {
         assert_eq!(a.len(), b.len());
         let apart: f64 = a.iter().zip(b).map(|(a, b)| (a - b).powi(2)).sum();
         10.0 * (255.0 * 255.0 / (apart / a.len() as f64).max(1e-9)).log10()

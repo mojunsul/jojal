@@ -179,6 +179,12 @@ impl DesktopFrame {
         self.sys_handle.top()
     }
 
+    /// Jojal: whether the capturer marked anything as changed since the previous frame.
+    /// Some capturers never mark anything.
+    pub fn changed(&self) -> bool {
+        self.sys_handle.changed()
+    }
+
     pub fn data(&self) -> &[u8] {
         self.sys_handle.data()
     }
