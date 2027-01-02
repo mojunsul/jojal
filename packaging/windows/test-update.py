@@ -118,7 +118,10 @@ slow_exe = work / "slow/Jojal.exe"
 slow_exe.parent.mkdir()
 shutil.copy(exe, slow_exe)
 slow = subprocess.Popen([slow_exe, "--home", work / "slow/home"], creationflags=subprocess.DETACHED_PROCESS)
-wait_until("천천히 꺼질 앱이 뜸", lambda: windows_of(slow.pid))
+# 이 앱도 자기 대화 열쇠를 자격 증명 관리자에 만든다. 다 만든 다음의 목록과 견준다.
+wait_until("천천히 꺼질 앱이 뜸", lambda: windows_of(slow.pid) and (work / "slow/home/chats/check").exists())
+with_slow = same_person()
+assert with_slow[:2] == me[:2] and set(with_slow[2]) > set(me[2]), "다른 폴더에서 켠 앱이 내 정보를 바꿈"
 open_app(*update)
 wait_until("앱이 스스로 닫힘", lambda: [p for p, _ in running()] == [slow.pid])
 time.sleep(8)
@@ -137,5 +140,5 @@ assert NEXT_BUILD in entry["DisplayVersion"] and BUILD not in entry["DisplayVers
 wait_until("받은 설치 파일이 지워짐", lambda: not (config / "update").exists())
 wait_until("창이 뜸", lambda: windows_of(pid) == ["Jojal"])
 close(pid)
-assert same_person() == me, "업데이트하니 신원이나 대화가 바뀜"
+assert same_person() == with_slow, "업데이트하니 신원이나 대화가 바뀜"
 ok("스스로 새 버전으로 바뀌고 내 정보는 그대로")
