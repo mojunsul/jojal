@@ -89,5 +89,5 @@ else:
             d=vt("v.nv12",mode,m,"move:2,move:1.3","vv"); ys=[]
             for f,x in d: R=Ref(proper[f]); ys.append((psnr(Y(A(rgb(*x))),Y(R.a)),R,x,f))
             print(f"  {mode} {m}Mbps 밝기 평균 {np.mean([y[0] for y in ys]):.1f}dB, 장마다 {[R.eff(y,1) for y,R,_,_ in ys]}")
-            for q in ys:
-                if q[3]==150: png(f"{name}-{chain=='지금' and 'now' or chain=='고친 뒤' and 'new' or 'ref'}-{mode}-{m}",rgb(*q[2]),(450,300,1210,550))
+            q=ys[-1]; c={"지금":"now","고친 뒤":"new","제대로":"ref"}[chain]; bx=(300,120,1260,660); png(f"{name}-{c}-{mode}-{m}",rgb(*q[2]),bx)
+            if mode=="lowh52fps" and m==5.19: print("   그림",q[3]); png(f"{name}-{c}-base",proper[q[3]],bx); png(f"{name}-{c}-720",proper[q[3]].resize((1106,720),L).resize((W,H),L),bx)
