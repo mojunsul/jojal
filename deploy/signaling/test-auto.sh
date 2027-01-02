@@ -12,7 +12,7 @@ unit=jojal-server-update calls=/run/jojal-signaling/calls wanted=/run/jojal-sign
 # shellcheck source=deploy/signaling/test-release.sh
 . "$here/test-release.sh"
 A=20260101-aaaaaaa B=20260102-bbbbbbb C=20260103-ccccccc D=20260104-ddddddd E=20260105-eeeeeee F=20260106-fffffff
-G=20260107-abababa H=20260108-bcbcbcb I=20260109-cdcdcdc
+G=20260107-abababa H=20260108-bcbcbcb I=20260109-cdcdcdc J=20260110-dededed
 
 step() { echo "::group::$*"; }
 ok() { echo "::endgroup::"; echo "통과: $*"; }
@@ -38,7 +38,8 @@ check() {
   sudo systemctl start "$unit.service"
   until_ok 60 checked || fail "확인이 끝나지 않음"
 }
-signal() { PAUSE=1 "$here/notify.sh" "http://127.0.0.1:$sport" "$JOJAL_RELEASE_URL" "$1"; } # 판: Actions가 보내는 그대로
+signal_now() { "$here/notify.sh" "http://127.0.0.1:$sport" "$JOJAL_RELEASE_URL" "$1"; } # 판: Actions가 보내는 그대로
+signal() { PAUSE=1 signal_now "$1"; }
 seen() { grep -c 'GET /latest-signed.txt' "$keys/web.log" || true; } # 릴리스를 몇 번 확인했는지
 quiet() { sudo touch -d '3 minutes ago' "$calls"; } # 통화가 없는 채로 3분이 지난 것처럼 한다
 is() { [ "$(version)" = "$1" ] && has "$2" "$(jojal-server status)"; }
@@ -138,6 +139,10 @@ has "$B 판으로 바꿨어요" "$(log)" || fail "바꾼 것이 로그에 없음
 ok "신호를 받고 스스로 업데이트"
 
 step "신호가 쏟아져도 1분에 한 번만 확인하고, 마지막 신호는 놓치지 않음"
+idle; asked=$(seen); signal "$B" || fail "신호"
+checked_since() { [ "$(seen)" -gt "$1" ]; }
+until_ok 20 checked_since $((asked + 1)) || fail "신호를 받고 확인하지 않음" # 한 번은 notify.sh가 본 것이다
+if sudo test -e "$wanted"; then fail "처리한 신호가 남아 1분마다 다시 확인하게 됨"; fi
 idle; asked=$(seen)
 for _ in $(seq 40); do
   curl -s -o /dev/null --noproxy '*' --max-time 2 --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
@@ -148,7 +153,6 @@ sleep 3
 publish "$bin" "$C"; quiet
 signal "$C" || fail "신호"
 until_ok 75 is "$C" "최신 판" || fail "쉬는 동안 온 신호를 놓침"
-if sudo test -e "$wanted"; then fail "처리한 신호가 남아 1분마다 다시 확인하게 됨"; fi
 ok "쏟아지는 신호"
 
 step "꺼져 있는 동안 놓친 신호는 부팅할 때 확인하고, 꺼 둔 서버는 켜지 않음"
@@ -158,12 +162,14 @@ sudo systemctl stop jojal-signaling
 check; sleep 6
 [ "$(systemctl is-active jojal-signaling)" = inactive ] || fail "꺼 둔 서버를 켬"
 [ "$(version)" = "$C" ] || fail "꺼 둔 서버의 판을 바꿈"
-if PAUSE=0 "$here/notify.sh" "http://127.0.0.1:$sport" "$JOJAL_RELEASE_URL" "$D" > "$keys/out"; then fail "닿지 않은 신호를 성공이라고 함"; fi
+if PAUSE=0 signal_now "$D" > "$keys/out"; then fail "닿지 않은 신호를 성공이라고 함"; fi
 has "::error" "$(cat "$keys/out")" || fail "까닭을 적지 않음"
-if PAUSE=0 "$here/notify.sh" "http://127.0.0.1:$sport" "$JOJAL_RELEASE_URL" "$E" >/dev/null; then fail "릴리스에 없는 판을 알림"; fi
 sudo systemctl start jojal-signaling
 until_ok 5 sudo test -e "$calls"; quiet
 expect "$D" "최신 판"
+idle
+if PAUSE=0 signal_now "$E" >/dev/null; then fail "릴리스에 아직 없는 판을 알림"; fi
+if sudo test -e "$wanted"; then fail "릴리스에 아직 없는데 신호를 보냄"; fi
 ok "놓친 신호"
 
 step "서명이 맞지 않으면 바꾸지 않음"
@@ -248,14 +254,15 @@ idle; kill "$web"; wait "$web" 2>/dev/null || true
 quiet; was=$(pid)
 check
 untouched "인터넷이 없음" "$was"; expect "$I" "받지 못했어요"
-systemctl is-active --quiet "$unit.service" || fail "다시 해 보지 않고 그만둠"
+publish "$bin" "$J"; serve_release; quiet
+until_ok 90 is "$J" "최신 판" || fail "인터넷이 돌아와도 다시 해 보지 않음"
 ok "끊긴 인터넷"
 
 step "끄기"
 server auto off || fail "끄기"
 gone() { for f in path service; do [ ! -e "/etc/systemd/system/$unit.$f" ] || return 1; done; ! systemctl is-active --quiet "$unit.path" "$unit.service"; }
 gone || fail "남은 것이 있음"
-expect "$I" "자동 업데이트: 꺼짐"
+expect "$J" "자동 업데이트: 꺼짐"
 server auto off || fail "두 번 끄기"
 ok "끄기"
 
