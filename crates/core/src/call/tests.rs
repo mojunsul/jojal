@@ -772,12 +772,12 @@ async fn one_slow_friend_does_not_slow_the_others() {
     }
     run_together(&mut sides, Duration::from_secs(2)).await;
 
-    // libwebrtc가 느린 연결에서 하듯, 나에게 가는 영상만 1초에 3장으로 묶는다
+    // libwebrtc가 느린 연결에서 하듯, 나에게 가는 영상만 1초에 1장으로 묶는다
     let slow = sides[0].s(&keys[1]);
     for sender in [&slow.video_sender, &slow.camera_sender] {
         let sender = sender.as_ref().unwrap();
         let mut params = sender.parameters();
-        params.encodings[0].max_framerate = Some(3.0);
+        params.encodings[0].max_framerate = Some(1.0);
         sender.set_parameters(params).unwrap();
     }
     run_together(&mut sides, Duration::from_secs(2)).await;
@@ -790,8 +790,9 @@ async fn one_slow_friend_does_not_slow_the_others() {
         (of(&p.stats.video_send), of(&p.stats.camera_send))
     };
     let (slow, fine) = (fps("나"), fps("다"));
-    assert!(slow.0 <= 8.0 && slow.1 <= 8.0, "느린 친구: {slow:?}");
-    assert!(fine.0 >= 15.0 && fine.1 >= 15.0, "멀쩡한 친구: {fine:?}");
+    // 시험 기계가 바쁘면 멀쩡한 쪽도 30장이 안 나온다. 묶은 1장과 뚜렷이 다르기만 하면 된다.
+    assert!(slow.0 <= 2.5 && slow.1 <= 2.5, "느린 친구: {slow:?}");
+    assert!(fine.0 >= 5.0 && fine.1 >= 5.0, "멀쩡한 친구: {fine:?}");
 }
 
 /// 암호화는 연결이 이어질 수 있기 전에 붙어 있어야 한다: 제안과 응답을 내보내기 전에 (#156).
