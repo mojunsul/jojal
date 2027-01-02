@@ -29,9 +29,13 @@
 @end
 static void spin(double s) { NSDate* e = [NSDate dateWithTimeIntervalSinceNow:s]; do { @autoreleasepool { NSEvent* v = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:e inMode:NSDefaultRunLoopMode dequeue:YES]; if (v) [NSApp sendEvent:v]; } } while (e.timeIntervalSinceNow > 0); }
 static double cpu() { rusage u; getrusage(RUSAGE_SELF, &u); return u.ru_utime.tv_sec + u.ru_stime.tv_sec + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6; }
-@interface Out : NSObject <SCStreamOutput> @property int n; @end
+@interface Out : NSObject <SCStreamOutput> @property int n; @property(strong) NSString* save; @end
 @implementation Out
-- (void)stream:(SCStream*)s didOutputSampleBuffer:(CMSampleBufferRef)b ofType:(SCStreamOutputType)t { if (CMSampleBufferGetImageBuffer(b)) self.n++; }
+- (void)stream:(SCStream*)s didOutputSampleBuffer:(CMSampleBufferRef)b ofType:(SCStreamOutputType)t { CVPixelBufferRef p = CMSampleBufferGetImageBuffer(b); if (!p) return; self.n++; if (!self.save) return;
+  NSDictionary* a = ((__bridge NSArray*)CMSampleBufferGetSampleAttachmentsArray(b, NO))[0]; NSDictionary* r = a[SCStreamFrameInfoBoundingRect]; double k = [a[SCStreamFrameInfoScaleFactor] doubleValue];
+  CVPixelBufferLockBaseAddress(p, 1); size_t W = CVPixelBufferGetWidth(p), H = CVPixelBufferGetHeight(p), S = CVPixelBufferGetBytesPerRow(p); size_t w = MIN(W, (size_t)([r[@"Width"] doubleValue] * k)), h = MIN(H, (size_t)([r[@"Height"] doubleValue] * k));
+  printf("    흐름에서 %zux%zu, 배율 %.1f contentScale %.2f bounding %.0fx%.0f → libwebrtc가 쓰는 크기 %zux%zu\n", W, H, k, [a[SCStreamFrameInfoContentScale] doubleValue], [r[@"Width"] doubleValue], [r[@"Height"] doubleValue], w, h);
+  FILE* o = fopen([NSString stringWithFormat:@"st-%@-%zux%zu.bgra", self.save, w, h].UTF8String, "wb"); for (size_t y = 0; y < h; y++) fwrite((char*)CVPixelBufferGetBaseAddress(p) + y * S, 4, w, o); fclose(o); CVPixelBufferUnlockBaseAddress(p, 1); self.save = nil; }
 @end
 int main() { setvbuf(stdout, nullptr, _IONBF, 0); @autoreleasepool {
   [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular]; [NSApp finishLaunching];
@@ -52,7 +56,7 @@ int main() { setvbuf(stdout, nullptr, _IONBF, 0); @autoreleasepool {
     SCContentFilter* f = kind ? [[SCContentFilter alloc] initWithDesktopIndependentWindow:win] : [[SCContentFilter alloc] initWithDisplay:disp excludingWindows:@[]];
     CGFloat pw = f.contentRect.size.width * f.pointPixelScale, ph = f.contentRect.size.height * f.pointPixelScale;
     printf("%s contentRect %s pointPixelScale %.1f\n", kind ? "창" : "화면", NSStringFromRect(f.contentRect).UTF8String, f.pointPixelScale);
-    struct { const char* n; SCCaptureResolutionType r; double w, h; BOOL fit; } cs[] = {{"nominal", SCCaptureResolutionNominal, pw, ph, NO}, {"best", SCCaptureResolutionBest, pw, ph, NO}, {"best-sck", SCCaptureResolutionBest, 1660, 1080, YES}, {"auto", SCCaptureResolutionAutomatic, pw, ph, NO}};
+    struct { const char* n; SCCaptureResolutionType r; double w, h; BOOL fit; } cs[] = {{"nominal", SCCaptureResolutionNominal, pw, ph, NO}, {"best", SCCaptureResolutionBest, pw, ph, NO}, {"best-sck", SCCaptureResolutionBest, 1660, 1080, YES}, {"nominal-fit", SCCaptureResolutionNominal, 1660, 1080, YES}};
     for (auto& q : cs) {
       SCStreamConfiguration* g = [SCStreamConfiguration new]; g.pixelFormat = kCVPixelFormatType_32BGRA; g.colorSpaceName = kCGColorSpaceSRGB; g.captureResolution = q.r; g.width = q.w; g.height = q.h; if (q.fit) g.scalesToFit = YES;
       __block BOOL ok = NO;
@@ -67,7 +71,7 @@ int main() { setvbuf(stdout, nullptr, _IONBF, 0); @autoreleasepool {
       // 60fps로 움직일 때 CPU
       SCStream* st = [[SCStream alloc] initWithFilter:f configuration:g delegate:nil]; Out* out = [Out new]; g.minimumFrameInterval = CMTimeMake(1, 60); [st updateConfiguration:g completionHandler:nil]; [st addStreamOutput:out type:SCStreamOutputTypeScreen sampleHandlerQueue:nil error:nil];
       __block BOOL on = NO; [st startCaptureWithCompletionHandler:^(NSError* e) { if (e) NSLog(@"%@", e); on = YES; }]; while (!on) spin(.05);
-      double c0 = cpu(); NSDate* t0 = [NSDate date]; out.n = 0; while (-t0.timeIntervalSinceNow < 3) { page.shift = (page.shift + 1) % 200; page.needsDisplay = YES; spin(1 / 60.); }
+      spin(.5); out.save = [NSString stringWithFormat:@"%d-%s", kind, q.n]; page.needsDisplay = YES; spin(.7); double c0 = cpu(); NSDate* t0 = [NSDate date]; out.n = 0; while (-t0.timeIntervalSinceNow < 3) { page.shift = (page.shift + 1) % 200; page.needsDisplay = YES; spin(1 / 60.); }
       printf("    흐름 %.0ffps CPU %.0f%% (그리기 포함)\n", out.n / 3., (cpu() - c0) / 3 * 100); on = NO; [st stopCaptureWithCompletionHandler:^(NSError* e) { on = YES; }]; while (!on) spin(.05); page.shift = 0; page.needsDisplay = YES; spin(.5);
     } }
 } return 0; }
