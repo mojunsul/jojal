@@ -5,7 +5,9 @@
 ; 지금 로그인한 사람에게만 설치해서 관리자 확인 창이 뜨지 않는다.
 ; 신원, 친구 목록, 대화(%APPDATA%\jojal)와 대화 열쇠(자격 증명 관리자)는 만들지도 지우지도 않는다. 새 판을 설치하거나 지웠다 다시 설치해도 이어진다.
 
-#define Source "..\..\target\installer"
+#ifndef Source
+  #define Source "..\..\target\installer"
+#endif
 #define Exe Source + "\Jojal.exe"
 #define Version GetVersionNumbersString(Exe)
 #ifndef Build
@@ -79,6 +81,8 @@ Type: files; Name: "{localappdata}\jojal\icon.png"
 Type: dirifempty; Name: "{localappdata}\jojal"
 
 [Code]
+function GetTickCount: DWORD; external 'GetTickCount@kernel32.dll stdcall';
+
 { 켜져 있는 Jojal이 있는지. 설치한 것뿐 아니라 예전에 받은 .zip에서 꺼내 켠 것도 찾는다.
   다른 사람 계정에서 켠 것은 경로가 보이지 않아 세지 않는다. 그 사람의 Jojal은 따로 설치된 것이다. }
 function JojalIsRunning: Boolean;
@@ -97,10 +101,34 @@ begin
   end;
 end;
 
+{ 앱이 스스로 업데이트하려고 돌렸는지 (crates/update/src/windows.rs). 이때는 아무것도 묻지 않는다. }
+function Updating: Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;
+
 { 앱이 꺼질 때까지 알리고 기다린다. 취소하면 False. 앱을 대신 끄지 않는다. }
 function WaitUntilClosed(What: String): Boolean;
+var
+  Started: DWORD;
 begin
   Result := True;
+  if Updating then
+  begin
+    { 앱이 이것을 돌리고 바로 닫힌다. 친구들에게 꺼진다고 알리는 몇 초를 기다린다. }
+    Started := GetTickCount;
+    while JojalIsRunning do
+    begin
+      if GetTickCount - Started > 60000 then
+      begin
+        Log('앱이 꺼지지 않아 업데이트하지 않음');
+        Result := False;
+        Exit;
+      end;
+      Sleep(200);
+    end;
+    Exit;
+  end;
   while Result and JojalIsRunning do
     Result := SuppressibleMsgBox('Jojal이 켜져 있어요.' + #13#10#13#10 +
       '통화 중이면 통화를 마치고 Jojal 창을 모두 닫은 뒤 다시 시도를 누르면 ' + What,
@@ -117,6 +145,18 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   if not WaitUntilClosed('설치를 이어 갑니다.') then
     Result := 'Jojal이 켜져 있어서 설치하지 않았어요. 바뀐 것은 없습니다.';
+end;
+
+{ 업데이트는 됐든 안 됐든 Jojal을 다시 연다. 안 됐으면 쓰던 버전이 열리고, 앱이 그렇다고 알린다. }
+procedure DeinitializeSetup;
+var
+  Exe: String;
+  Code: Integer;
+begin
+  Exe := ExpandConstant('{autopf}\Jojal\Jojal.exe');
+  if Updating and FileExists(Exe) and not JojalIsRunning then
+    if not Exec(Exe, '', '', SW_SHOWNORMAL, ewNoWait, Code) then
+      Log('Jojal을 다시 열지 못함: ' + SysErrorMessage(Code));
 end;
 
 function InitializeUninstall: Boolean;

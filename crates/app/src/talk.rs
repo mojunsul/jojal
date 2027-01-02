@@ -629,5 +629,11 @@ fn time_label(t: DateTime<Local>) -> String {
     format!("{half} {hour}:{:02}", t.minute())
 }
 
+/// 어느 친구에게든 쓰다 만 말이 있는지. 앱을 닫으면 사라진다.
+pub fn is_writing(w: &AppWindow) -> bool {
+    !w.get_talk_draft().trim().is_empty()
+        || TALKS.with_borrow(|t| t.drafts.values().any(|d| !d.trim().is_empty()))
+}
+
 #[cfg(test)]
 mod view;
