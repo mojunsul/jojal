@@ -413,7 +413,8 @@ fn a_friend_changes_color_during_a_call() {
         upsert_peer(&w, "가온", "", true);
         show_ringing(&w, &["나래".to_owned()]);
         push_chat(&w, "가온", "안녕", false);
-        push_chat(&w, "나", "응", true);
+        // 나와 친구의 닉네임이 같아도 내 말의 새는 내 새다
+        push_chat(&w, "가온", "응", true);
         let red = jojal_core::Color([200, 80, 60]);
         for f in &mut s.friends {
             f.color = Some(red);

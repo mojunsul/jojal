@@ -380,7 +380,7 @@ mod tests {
             );
             // 부리는 동그란 바탕 위에, 눈은 깃털 위에 있다
             let beak = all[3];
-            assert!(apart(beak, back) > 110.0, "{c}: 부리 {beak}");
+            assert!(apart(beak, back) > 240.0, "{c}: 부리 {beak}");
             let ringed = all.len() > 6;
             assert!(ringed || apart(c, INK_COLOR) > 40.0, "{c}: 눈이 안 보임");
             if ringed {
@@ -414,6 +414,12 @@ mod tests {
                 svg.contains(&format!(r##"stroke="{line}" stroke-width="5""##))
             };
             assert!(lined(ground), "{ground} 바탕에 같은 색");
+            if night {
+                // 색이 달라도 둘 다 아주 어두우면 안 보인다
+                for dark in ["00005A", "3A0030", "300000"].map(|c| c.parse().unwrap()) {
+                    assert!(lined(dark), "숯색 바탕의 {dark}");
+                }
+            }
             let (mut with, mut all) = (0, 0);
             for c in many_colors() {
                 let on = lined(c);
@@ -439,6 +445,20 @@ mod tests {
                 assert!(!svg.contains("stroke-width=\"5\""));
             }
         }
+    }
+
+    #[test]
+    fn my_bird_starts_from_the_color_it_has_now() {
+        on_ui(|| {
+            let w = crate::testing::window();
+            let birds = Birds::get(&w);
+            for bird in [0, 3] {
+                let code = birds.invoke_code(birds.invoke_color(bird));
+                assert_eq!(code, FEATHERS[bird as usize][0]);
+            }
+            let sky = picked(Color([0x6F, 0xA6, 0xCC]));
+            assert_eq!(birds.invoke_code(birds.invoke_color(sky)), "#6FA6CC");
+        });
     }
 
     #[test]
