@@ -236,8 +236,9 @@ async fn is_replaced(ws: &mut Ws) {
         matches!(&why, ServerMessage::Error { code: c, .. } if *c == code),
         "{why:?}"
     );
+    // 인사 없이 닫으면, 앱이 방금 보낸 것이 남아 있을 때 Windows에서는 까닭까지 함께 사라진다.
     let end = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
-    assert!(!matches!(end, Ok(Some(Ok(Message::Text(_)))) | Err(_)));
+    assert!(matches!(end, Ok(Some(Ok(Message::Close(_))))), "{end:?}");
 }
 
 /// 통화하던 앱이 접속을 이어 가면 옛 접속을 대신하고, 나머지에게는 나갔다고 하지 않는다 (#236).
