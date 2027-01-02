@@ -3,6 +3,7 @@
 #
 #   sudo bash jojal-server install [--port 8787]   처음 설치
 #   sudo jojal-server update                       새 판으로 업데이트 (안 켜지면 앞 판으로 되돌림)
+#   sudo jojal-server auto on                      새 판이 나올 때마다 스스로 업데이트 (끄기: auto off)
 #   sudo jojal-server rollback                     바로 앞 판으로 되돌리기
 #   sudo jojal-server public <서브도메인>          Cloudflare Tunnel로 인터넷에 열 때 설정 (끄기: public off)
 #   jojal-server status                            잘 켜져 있는지, 인터넷에서 접속되는지
@@ -24,6 +25,30 @@ UNIT=/etc/systemd/system/$SERVICE.service
 SELF=/usr/local/bin/jojal-server
 VERSION_RE='[0-9]{8}-[0-9a-f]{7,40}'
 KEEP=3                               # 남겨 둘 판과 데이터 백업 수
+LOCK=/run/jojal-server.lock
+
+AUTO=jojal-server-update             # 스스로 업데이트하는 systemd 서비스와, 신호를 기다리는 path
+AUTO_ON=$OPT/auto                    # 켜 두었으면 있는 빈 파일. 시그널링 서버도 이것을 본다
+WANTED=/run/jojal-signaling/update-wanted # 시그널링 서버가 새 판 신호를 받으면 만드는 빈 파일
+AUTO_LAST=$OPT/auto-last             # 마지막 확인의 결과 한 줄. 파일 시각이 확인한 시각
+SKIP=$OPT/skip                       # 켜지지 않았거나 손으로 되돌려서 스스로는 설치하지 않을 판
+CALLS=/run/jojal-signaling/calls     # 서버가 적는 busy 또는 idle
+QUIET_SECS=120                       # 통화가 없는 채로 이만큼 지나야 바꾼다
+COOLDOWN=60                          # 신호가 아무리 많이 와도 이만큼에 한 번만 확인한다
+
+# 릴리스의 안내(latest-signed.txt)를 확인하는 공개키. crates/update/release-key.der와 같은 열쇠다.
+# 짝이 되는 열쇠는 GitHub secret MAC_SIGNING_KEY에만 있다.
+RELEASE_KEY='-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEArYu4ylVYevmHW6Jn7qck
+Q3DDE2zlHaCuvsLMuIa7FSoADHlqPrr4Xp1CmWZ5Hmsht4Z9iJQ50C0TLJifM0jw
+OG8pTrWMCL3EZdSlHjooTcX8vAerGl9yF6Lm2hq8YbouGCMgYPcgRW/4Gzt2CMdN
+od9FCrhLnYL1GHZaQVeX07cX0bLcUn+jy0iYmeeduTp2aYGU9QOGSXfodlJiUHkZ
+XsHQ5hPW7T9bZtyRwlkywhVhqNqy+kDXO3WZXvSnn9UYSTS3W+QLc99vS0JddGHO
+MHWDez+yHpxPz9Z396LXY/4AXlxA8dq/HaOlrd/cR8X/9oUQpuOWDiNZIe/cDJV/
+/e7E5EBEAp9PYZXjwVd2YQmOKhgj63+kpFy5OJJwOx4Pq/zxIOlIIa0n4r+p4FB1
+eM2q/FMP3mPPEWRXeJEp+WqGcMWeYDtV27rjuSWI2B06KUoL1gLG7IDHff7qp+mU
+hxBSsrk1lw6sbmgB2i03CIIZfcSfP0yIM+3ETeGNg9yzAgMBAAE=
+-----END PUBLIC KEY-----'
 
 say() { printf '%s\n' "$*"; }
 die() { printf '오류: %s\n' "$*" >&2; exit 1; }
@@ -35,12 +60,25 @@ need_system() {
   [ "$(uname -m)" = x86_64 ] || die "지금은 x86_64용 파일만 있어요 (이 컴퓨터: $(uname -m))."
   [ -d /run/systemd/system ] || die "systemd로 도는 Linux가 필요해요."
   local c
-  for c in curl tar sha256sum runuser ss ip; do
-    command -v "$c" >/dev/null || die "$c 명령이 없어요. 'sudo apt install curl tar iproute2' 후 다시 해 주세요."
+  for c in curl tar sha256sum runuser ss ip openssl flock; do
+    command -v "$c" >/dev/null || die "$c 명령이 없어요. 'sudo apt install curl tar iproute2 openssl util-linux' 후 다시 해 주세요."
   done
 }
 
+# 서버를 바꾸는 명령은 한 번에 하나만 돈다. 끝나면 저절로 풀린다. 짧은 확인과 겹친 것이면 끝나기를 잠깐 기다린다.
+need_lock() {
+  exec 9>"$LOCK"
+  flock -w 10 9 || die "업데이트 같은 다른 작업이 아직 도는 중이에요. 잠시 뒤 다시 해 주세요."
+}
+later() { printf '%s\n' "$*" >&2; exit 75; } # 인터넷 때문에 지금은 못 한 일
+
 version_of() { if [ -r "$OPT/$1/VERSION" ]; then cat "$OPT/$1/VERSION"; fi; }
+built_of() { # 만든 시각(초). 서명이 없던 때의 판은 판 이름의 날짜로 어림한다
+  local v
+  if [ -r "$OPT/$1/BUILT" ]; then cat "$OPT/$1/BUILT"; return; fi
+  v=$(version_of "$1")
+  if [ -n "$v" ]; then date -u -d "${v:0:8}" +%s; else echo 0; fi
+}
 
 # 설정 파일의 듣는 주소를 이 컴퓨터에서 접속할 주소로 바꾼다
 listen_value() { sed -n 's/^JOJAL_SIGNALING_LISTEN=//p' "$CONF" 2>/dev/null | tail -n 1; }
@@ -120,6 +158,8 @@ apply() { # 폴더 포트
   install -d -m 0755 "$OPT" "$OPT/versions" "$OPT/versions/$new" /etc/jojal
   install -m 0755 "$src/jojal-signaling" "$src/jojal-server" "$OPT/versions/$new/"
   install -m 0644 "$src/$SERVICE.service" "$src/VERSION" "$src/THIRD-PARTY-LICENSES.txt" "$OPT/versions/$new/"
+  # 옛 jojal-server가 받아서 넘긴 것이면 없다
+  if [ -e "$src/BUILT" ]; then install -m 0644 "$src/BUILT" "$OPT/versions/$new/"; fi
   if [ ! -e "$CONF" ]; then
     printf '%s\n' \
       '# Jojal 시그널링 서버 설정. 바꾼 뒤에는: sudo systemctl restart jojal-signaling' \
@@ -136,6 +176,7 @@ apply() { # 폴더 포트
   fi
   if activate "$new"; then
     prune_versions
+    if [ -e "$AUTO_ON" ]; then write_auto_units; systemctl daemon-reload; fi
     say "✅ $new 판이 켜졌어요."
     return 0
   fi
@@ -154,30 +195,78 @@ apply() { # 폴더 포트
 
 TMP=
 cleanup() { if [ -n "$TMP" ]; then rm -rf -- "${TMP:?}"; fi; }
+make_tmp() { TMP=$(mktemp -d /tmp/jojal-server.XXXXXXXX); trap cleanup EXIT; }
 
-download_and_apply() { # 포트
-  TMP=$(mktemp -d /tmp/jojal-server.XXXXXXXX)
-  trap cleanup EXIT
-  local version sum file extra
-  fetch latest.txt "$TMP/latest.txt" || die "최신 판 정보를 받지 못했어요. 인터넷 연결을 확인하고 잠시 뒤 다시 해 주세요."
-  read -r version sum file extra < "$TMP/latest.txt" || true
-  if ! [[ $version =~ ^$VERSION_RE$ && $sum =~ ^[0-9a-f]{64}$ && -z $extra &&
-    $file == "jojal-signaling-$version-x86_64-linux.tar.gz" ]]; then
+# 서명이 맞으면 안내 한 줄을 출력한다. 파일의 첫 줄이 안내, 둘째 줄이 그 줄의 서명이다.
+verify_notice() { # 파일
+  local work ok=0
+  work=$(mktemp -d)
+  sed -n 1p "$1" > "$work/notice"
+  sed -n 2p "$1" | openssl base64 -d -A > "$work/signature" 2>/dev/null || true
+  printf '%s\n' "$RELEASE_KEY" > "$work/key.pem"
+  if openssl dgst -sha256 -verify "$work/key.pem" -signature "$work/signature" "$work/notice" >/dev/null 2>&1; then
+    cat "$work/notice"; ok=1
+  fi
+  rm -rf -- "${work:?}"
+  [ "$ok" = 1 ]
+}
+
+# 최신 판의 안내를 받아 확인하고 N_BUILT(만든 시각), N_VERSION, N_SUM, N_FILE에 넣는다
+N_BUILT='' N_VERSION='' N_SUM='' N_FILE=''
+fetch_notice() {
+  local extra
+  fetch latest-signed.txt "$TMP/signed" ||
+    later "최신 판 정보를 받지 못했어요. 인터넷 연결을 확인하고 잠시 뒤 다시 해 주세요."
+  verify_notice "$TMP/signed" > "$TMP/notice" ||
+    die "최신 판 정보의 서명이 맞지 않아 설치하지 않았어요. 쓰던 판은 그대로예요."
+  read -r N_BUILT N_VERSION N_SUM N_FILE extra < "$TMP/notice" || true
+  if ! [[ $N_BUILT =~ ^[0-9]{10}$ && $N_VERSION =~ ^$VERSION_RE$ && $N_SUM =~ ^[0-9a-f]{64}$ && -z $extra &&
+    $N_FILE == "jojal-signaling-$N_VERSION-x86_64-linux.tar.gz" ]]; then
     die "최신 판 정보의 형식이 이상해서 멈췄어요."
   fi
-  if [ "$version" = "$(version_of current)" ] && healthy; then
-    say "이미 최신 판이에요 ($version)."
-    return 0
+  # 서명이 맞는 옛 안내를 다시 올려, 고친 문제가 있는 판으로 낮추지 못하게 한다
+  if [ "$N_VERSION" != "$(version_of current)" ] && [ "$N_BUILT" -lt "$(built_of current)" ]; then
+    die "릴리스에 있는 판($N_VERSION)이 지금 판보다 오래된 것이라 설치하지 않았어요."
   fi
-  say "받는 중: $file"
-  fetch "$file" "$TMP/$file" || die "파일을 받지 못했어요. 잠시 뒤 다시 해 주세요."
-  printf '%s  %s\n' "$sum" "$TMP/$file" | sha256sum --check --quiet --status ||
+}
+
+# 안내에 적힌 묶음을 받아 확인하고 $TMP/pkg에 푼다
+fetch_package() {
+  say "받는 중: $N_FILE"
+  fetch "$N_FILE" "$TMP/$N_FILE" || later "새 판($N_VERSION)을 받지 못했어요. 잠시 뒤 다시 해 주세요."
+  printf '%s  %s\n' "$N_SUM" "$TMP/$N_FILE" | sha256sum --check --quiet --status ||
     die "받은 파일의 체크섬이 달라서 설치하지 않았어요. 잠시 뒤 다시 해 주세요."
   mkdir "$TMP/pkg"
-  tar -xzf "$TMP/$file" -C "$TMP/pkg" --no-same-owner \
+  tar -xzf "$TMP/$N_FILE" -C "$TMP/pkg" --no-same-owner \
     VERSION jojal-signaling jojal-server "$SERVICE.service" THIRD-PARTY-LICENSES.txt
-  [ "$(cat "$TMP/pkg/VERSION")" = "$version" ] || die "받은 파일의 판이 달라서 설치하지 않았어요."
-  bash "$TMP/pkg/jojal-server" __apply "$TMP/pkg" "$1"
+  [ "$(cat "$TMP/pkg/VERSION")" = "$N_VERSION" ] || die "받은 파일의 판이 달라서 설치하지 않았어요."
+  echo "$N_BUILT" > "$TMP/pkg/BUILT"
+}
+
+# 새 판의 스크립트로 설치한다. 그것이 도중에 죽어도 쓰던 판이 다시 켜지게 한다.
+apply_package() { # 포트
+  local old; old=$(version_of current)
+  if bash "$TMP/pkg/jojal-server" __apply "$TMP/pkg" "$1"; then
+    rm -f -- "$SKIP"
+    return 0
+  fi
+  if [ -z "$old" ] || [ "$old" = "$N_VERSION" ]; then exit 1; fi
+  echo "$N_VERSION" > "$SKIP"
+  if [ "$(version_of current)" != "$old" ] || ! healthy; then
+    activate "$old" || die "$N_VERSION 판을 설치하지 못했고 앞 판($old)도 켜지지 않았어요. 로그: sudo journalctl -u $SERVICE -n 50"
+  fi
+  die "$N_VERSION 판이 켜지지 않아 앞 판($old)으로 계속 돌고 있어요."
+}
+
+download_and_apply() { # 포트
+  make_tmp
+  fetch_notice
+  if [ "$N_VERSION" = "$(version_of current)" ] && healthy; then
+    say "이미 최신 판이에요 ($N_VERSION)."
+    return 0
+  fi
+  fetch_package
+  apply_package "$1"
 }
 
 lan_ip() { ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1; }
@@ -216,7 +305,7 @@ cmd_install() {
   done
   [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && [ "$port" -ge 1024 ] && [ "$port" -le 65535 ] ||
     die "포트는 1024부터 65535 사이 숫자로 적어 주세요."
-  need_root; need_system
+  need_root; need_system; need_lock
   if [ -e "$CONF" ] && [ "$port" != 8787 ] && [ "$port" != "$(listen_port)" ]; then
     die "이미 설치되어 있어요. 포트는 $CONF에서 바꾸고 'sudo systemctl restart $SERVICE'를 실행하세요."
   fi
@@ -230,13 +319,13 @@ cmd_install() {
 }
 
 cmd_update() {
-  need_root; need_system
+  need_root; need_system; need_lock
   [ -e "$OPT/current" ] || die "아직 설치되지 않았어요. install을 먼저 실행해 주세요."
   download_and_apply "$(listen_port)"
 }
 
 cmd_rollback() {
-  need_root; need_system
+  need_root; need_system; need_lock
   local cur prev
   cur=$(version_of current); prev=$(version_of previous)
   [ -n "$prev" ] && [ "$prev" != "$cur" ] || die "되돌릴 앞 판이 없어요."
@@ -244,7 +333,136 @@ cmd_rollback() {
   backup_data "$prev"
   ln -sfn "versions/$cur" "$OPT/previous"
   activate "$prev" || die "$prev 판이 켜지지 않았어요. 로그: journalctl -u $SERVICE -n 50"
+  echo "$cur" > "$SKIP"
   say "✅ $prev 판으로 되돌렸어요. 다시 최신 판으로 가려면 update를 실행하세요."
+  say "자동 업데이트를 켜 두었다면 $cur 판은 건너뛰고 그다음 판부터 바꿔요."
+}
+
+write_auto_units() {
+  cat > "/etc/systemd/system/$AUTO.service" <<UNIT
+# 'sudo jojal-server auto on'이 만들고 'auto off'가 지운다
+[Unit]
+Description=Jojal signaling server auto update
+Documentation=https://github.com/mojunsul/jojal/tree/main/deploy/signaling
+Wants=network-online.target
+After=network-online.target $SERVICE.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=$SELF auto run
+ProtectHome=yes
+PrivateTmp=yes
+# 결과가 달라졌을 때 하는 말만 로그에 남긴다
+SyslogLevel=notice
+LogLevelMax=notice
+
+# 꺼져 있는 동안 놓친 신호가 있을 수 있어 부팅할 때 한 번 확인한다
+[Install]
+WantedBy=multi-user.target
+UNIT
+  cat > "/etc/systemd/system/$AUTO.path" <<UNIT
+# 'sudo jojal-server auto on'이 만들고 'auto off'가 지운다
+[Unit]
+Description=Jojal signaling server new version signal
+Documentation=https://github.com/mojunsul/jojal/tree/main/deploy/signaling
+
+[Path]
+PathExists=$WANTED
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+auto_off() {
+  rm -f -- "$AUTO_ON"
+  systemctl disable --quiet --now "$AUTO.path" "$AUTO.service" 2>/dev/null || true
+  rm -f -- "/etc/systemd/system/$AUTO.path" "/etc/systemd/system/$AUTO.service" "$AUTO_LAST" "$WANTED"
+  systemctl daemon-reload
+}
+
+# 통화가 없는 채로 QUIET_SECS가 지났는지. 서버가 꺼져 있거나 옛 판이라 알 수 없으면 아니라고 한다.
+quiet() {
+  local since
+  [ "$(cat "$CALLS" 2>/dev/null)" = idle ] && since=$(stat -c %Y "$CALLS") &&
+    [ $(($(date +%s) - since)) -ge "$QUIET_SECS" ]
+}
+
+# 한 번 확인하고, 새 판이 있고 통화가 없으면 바꾼다. 마지막에 하는 말이 status에 나온다.
+# 끝나는 값은 auto_run과의 약속이다: 0 다 됨, 75 인터넷이 안 됨, 76 통화가 끝나기를 기다려야 함, 그 밖은 실패.
+# 업데이트하는 도중에는 앞 판의 auto_run이 새 판의 이 함수를 부르므로 이 약속을 바꾸지 않는다.
+auto_step() {
+  local cur wait; cur=$(version_of current)
+  make_tmp
+  fetch_notice
+  if [ "$N_VERSION" = "$cur" ]; then say "최신 판이에요 ($cur)."; return 0; fi
+  if [ "$N_VERSION" = "$(cat "$SKIP" 2>/dev/null)" ]; then
+    say "$N_VERSION 판은 켜지지 않았거나 손으로 되돌린 판이라 건너뛰고 다음 판을 기다려요. 그래도 설치하려면: sudo jojal-server update"
+    return 0
+  fi
+  wait="새 판($N_VERSION)이 있어요. 서버가 켜져 있고 통화가 없는 채로 2분이 지나면 바꿔요."
+  if ! quiet; then say "$wait"; exit 76; fi
+  fetch_package
+  # 받는 동안 통화가 시작됐을 수 있다
+  if ! quiet; then say "$wait"; exit 76; fi
+  apply_package "$(listen_port)"
+  say "$cur 판에서 $N_VERSION 판으로 바꿨어요."
+}
+
+# systemd가 신호를 받았을 때와 부팅할 때 부른다. 주기적으로 도는 것은 없다.
+auto_run() {
+  local out code last before tries=0 retry=(60 300 900 1800)
+  while [ -e "$OPT/current" ] && [ -e "$AUTO_ON" ]; do
+    # 손으로 하는 명령이 도는 중이면 끝나기를 기다린다
+    exec 9>"$LOCK"; flock 9
+    # 확인하기 전에 지운다. 이 뒤에 온 신호는 이번 확인이 못 본 새 판일 수 있어 남겨 두고 한 번 더 확인한다
+    rm -f -- "$WANTED"
+    before=$(version_of current) code=0
+    out=$(bash "$SELF" __auto 2>&1) || code=$?
+    last=${out##*$'\n'}
+    if [ "$last" != "$(cat "$AUTO_LAST" 2>/dev/null)" ]; then say "$out"; fi
+    printf '%s\n' "$last" > "$AUTO_LAST"
+    exec 9>&-
+
+    if [ "$code" = 76 ]; then
+      # 기다리는 동안은 이 컴퓨터의 파일만 본다. 끝나면 그사이 더 새 판이 나왔는지부터 다시 확인한다.
+      until quiet; do sleep 5; done
+    elif [ "$code" = 75 ] && [ "$tries" -lt ${#retry[@]} ]; then
+      sleep "${retry[tries]}"; tries=$((tries + 1))
+    elif [ "$code" = 0 ] && [ "$(version_of current)" != "$before" ]; then
+      # 바꾸면서 서버가 꺼진 사이에 온 신호는 파일과 함께 없어진다. 그래서 한 번 더 확인한다.
+      tries=0
+    else
+      break
+    fi
+  done
+  # 신호는 누구나 보낼 수 있다. 쉬는 동안 온 신호는 파일로 남아, 끝나자마자 systemd가 다시 부른다.
+  sleep "$COOLDOWN"
+}
+
+cmd_auto() { # on, off 또는 systemd가 부르는 run
+  [ $# = 1 ] || die "on이나 off를 적어 주세요 (예: sudo jojal-server auto on)."
+  case "$1" in
+    on)
+      need_root; need_system; need_lock
+      [ -e "$OPT/current" ] || die "아직 설치되지 않았어요. install을 먼저 실행해 주세요."
+      write_auto_units
+      : > "$AUTO_ON"
+      systemctl daemon-reload
+      # 서비스도 켜서 지금 한 번 확인한다
+      systemctl enable --quiet --now "$AUTO.path" "$AUTO.service"
+      say "✅ 이제 새 판이 나왔다는 신호를 받으면, 통화가 없을 때 스스로 바꿔요."
+      say "어떻게 됐는지 보기: jojal-server status"
+      say "끄기: sudo jojal-server auto off"
+      ;;
+    off)
+      need_root; need_lock
+      auto_off
+      say "✅ 자동 업데이트를 껐어요. 이제 'sudo jojal-server update'로 직접 업데이트해요."
+      ;;
+    run) need_root; auto_run ;;
+    *) die "on이나 off를 적어 주세요 (예: sudo jojal-server auto on)." ;;
+  esac
 }
 
 # 설정 파일에서 이름이 같은 줄을 지우고, 값이 있으면 맨 끝에 새로 적는다
@@ -258,7 +476,7 @@ DEFAULT_STUN=stun:stun.cloudflare.com:3478
 cmd_public() { # 서브도메인 또는 off
   local host=${1:-} new
   [ $# = 1 ] || die "서브도메인을 하나 적어 주세요 (예: sudo jojal-server public jojal.example.com, 끄려면 public off)."
-  need_root; need_system
+  need_root; need_system; need_lock
   if ! [ -e "$OPT/current" ] || ! [ -e "$CONF" ]; then die "아직 설치되지 않았어요. install을 먼저 실행해 주세요."; fi
   if [ "$host" != off ]; then
     host=${host,,}; host=${host#wss://}; host=${host#https://}; host=${host%/}
@@ -303,6 +521,14 @@ cmd_status() {
   if systemctl is-enabled --quiet "$SERVICE"; then boot=예; fi
   say "판: $(version_of current)"
   say "부팅할 때 자동으로 켜짐: $boot"
+  if [ -e "$AUTO_ON" ]; then
+    say "자동 업데이트: 켜짐"
+    if [ -r "$AUTO_LAST" ]; then
+      say "마지막 확인: $(date -d "@$(stat -c %Y "$AUTO_LAST")" '+%Y-%m-%d %H:%M'), $(cat "$AUTO_LAST")"
+    fi
+  else
+    say "자동 업데이트: 꺼짐 (켜기: sudo jojal-server auto on)"
+  fi
   if healthy; then
     say "✅ 켜져 있고 접속을 받아요."
     print_address
@@ -315,7 +541,8 @@ cmd_status() {
 }
 
 cmd_uninstall() {
-  need_root
+  need_root; need_lock
+  auto_off
   systemctl disable --now "$SERVICE" 2>/dev/null || true
   rm -f -- "$UNIT" "$SELF"
   systemctl daemon-reload
@@ -329,7 +556,7 @@ cmd_uninstall() {
   fi
 }
 
-usage() { sed -n '3,10s/^# \{0,1\}//p' "$0"; }
+usage() { sed -n '3,11s/^# \{0,1\}//p' "$0"; }
 
 main() {
   local cmd=${1:-}
@@ -338,10 +565,13 @@ main() {
     install) cmd_install "$@" ;;
     update) cmd_update ;;
     rollback) cmd_rollback ;;
+    auto) cmd_auto "$@" ;;
     public) cmd_public "$@" ;;
     status) cmd_status ;;
     uninstall) cmd_uninstall "$@" ;;
     __apply) need_root; apply "$@" ;;
+    __auto) need_root; auto_step ;;
+    __verify) verify_notice "$@" ;;
     *) usage; [ -z "$cmd" ] || [ "$cmd" = help ] || [ "$cmd" = --help ] || exit 2 ;;
   esac
 }

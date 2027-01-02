@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
-use jojal_signaling::{serve, IceConfig, ServerConfig};
+use jojal_signaling::{serve, IceConfig, ServerConfig, UpdateSignal};
 use tokio::net::TcpListener;
 
 /// Jojal 시그널링 서버. 같은 방의 피어끼리 연결 정보를 전달한다 (통화 음성은 거치지 않음).
@@ -22,6 +22,18 @@ struct Args {
     /// 폐기된 키 목록 파일. 시작할 때 읽고, 새로 폐기된 키를 덧붙인다 (없으면 만든다)
     #[arg(long, env = "JOJAL_SIGNALING_REVOKED")]
     revoked: Option<PathBuf>,
+
+    /// 지금 통화가 있는지(busy, idle)를 적어 둘 파일. 통화 중에 업데이트하지 않으려고 쓴다
+    #[arg(long, env = "JOJAL_SIGNALING_CALLS")]
+    calls: Option<PathBuf>,
+
+    /// 새 판이 나왔다는 신호를 받으면 만들 파일. 서버 PC의 자동 업데이트가 이것을 보고 시작한다
+    #[arg(long, env = "JOJAL_SIGNALING_UPDATE", requires = "update_enabled")]
+    update: Option<PathBuf>,
+
+    /// 자동 업데이트를 켜 두었으면 있는 파일. 없으면 신호를 받지 않는다
+    #[arg(long, env = "JOJAL_SIGNALING_UPDATE_ENABLED")]
+    update_enabled: Option<PathBuf>,
 
     /// Cloudflare Tunnel로 인터넷에 열었을 때 켠다. 이 컴퓨터의 cloudflared를 거쳐 온 접속을
     /// Cloudflare가 알려 주는 실제 주소로 세어, 한 주소가 자리를 다 차지하지 못하게 한다
@@ -72,6 +84,12 @@ impl Args {
         ServerConfig {
             max_connections: self.max_connections,
             revoked_file: self.revoked.clone(),
+            calls_file: self.calls.clone(),
+            update_signal: self
+                .update
+                .clone()
+                .zip(self.update_enabled.clone())
+                .map(|(wanted, enabled)| UpdateSignal { wanted, enabled }),
             cloudflare_tunnel: self.cloudflare_tunnel,
             ice: IceConfig {
                 stun: filled(&self.stun),
@@ -132,6 +150,16 @@ mod tests {
             .config();
         assert_eq!(config.max_connections, 3);
         assert_eq!(config.revoked_file, Some("a".into()));
+        assert_eq!(config.calls_file, None);
+        let calls = Args::try_parse_from(["x", "--calls", "b"]).unwrap();
+        assert_eq!(calls.config().calls_file, Some("b".into()));
+        assert!(config.update_signal.is_none());
+        let update = ["x", "--update", "c", "--update-enabled", "d"];
+        let signal = Args::try_parse_from(update).unwrap().config().update_signal;
+        let signal = signal.unwrap();
+        assert_eq!(signal.wanted, PathBuf::from("c"));
+        assert_eq!(signal.enabled, PathBuf::from("d"));
+        assert!(Args::try_parse_from(&update[..3]).is_err());
         assert!(config.ice.stun.is_empty() && config.ice.turn.is_empty());
         let ice = Args::try_parse_from(["x", "--stun", "stun:a:1, stun:b:2,", "--turn", ""])
             .unwrap()

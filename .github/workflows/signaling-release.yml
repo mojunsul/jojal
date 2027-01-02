@@ -2,11 +2,14 @@ name: 시그널링 서버 배포 파일
 
 # 서버 PC는 코드를 빌드하지 않고 여기서 만든 파일만 받아 쓴다 (deploy/signaling/README.md).
 # - PR: 만들고, 진짜 systemd에서 설치와 업데이트를 시험하기만 한다. 아무것도 공개하지 않는다.
-# - main에 머지된 뒤: 같은 시험을 통과하면 GitHub 릴리스 signaling-latest에 올린다 (누구나 받을 수 있음).
+# - main에 머지된 뒤: 같은 시험을 통과하고 서버에 들어가는 것이 정말 바뀌었으면 GitHub 릴리스 signaling-latest에
+#   올리고(누구나 받을 수 있음), 서버 PC에 새 판이 나왔다고 알린다.
+# - 손으로 돌리면(workflow_dispatch) 바뀐 것이 없어도 올리고 알린다.
 # 앱과 libwebrtc는 빌드하지 않는다.
 on:
   push:
     branches: [main]
+    # Cargo.toml과 Cargo.lock에는 앱의 것도 있다. 서버에 들어가는 것이 바뀌었는지는 source.sh의 지문으로 다시 가린다.
     paths: &paths
       - "crates/signaling/**"
       - "crates/protocol/**"
@@ -32,7 +35,7 @@ env:
 
 jobs:
   build:
-    name: 서버 파일 만들고 설치 시험
+    name: 서버 파일 만들기
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -60,57 +63,91 @@ jobs:
           export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           version=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y%m%d)-$(git rev-parse --short=7 HEAD)
           deploy/signaling/package.sh "target/$TARGET/release/jojal-signaling" "$version" dist
+          deploy/signaling/source.sh > dist/source.txt
           ls -l dist
           { echo '```text'; cat dist/latest.txt; ls -l dist; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - name: 설치, 재시작, 업데이트, 되돌리기 시험
-        run: deploy/signaling/test-install.sh "target/$TARGET/release/jojal-signaling"
-      - name: 공개 주소(Cloudflare Tunnel) 켜고 끄기 시험
-        run: deploy/signaling/test-public.sh "target/$TARGET/release/jojal-signaling"
+      - name: 서버에 들어가는 것이 바뀌었을 때만 지문이 바뀌는지 시험
+        run: deploy/signaling/test-source.sh
+      - name: 릴리스에 올리는 스크립트 시험
+        run: deploy/signaling/test-publish.sh
       - uses: actions/upload-artifact@v4
         with:
           name: jojal-signaling
           path: dist/
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jojal-signaling-bin
+          path: target/x86_64-unknown-linux-musl/release/jojal-signaling
+          if-no-files-found: error
+
+  # 같은 이름의 서비스를 진짜로 설치하므로 시험마다 다른 컴퓨터에서 돌린다
+  test:
+    name: 시험 (${{ matrix.what }})
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - what: 설치, 재시작, 업데이트, 되돌리기
+            script: test-install.sh
+          - what: 공개 주소(Cloudflare Tunnel) 켜고 끄기
+            script: test-public.sh
+          - what: 신호 받고 스스로 업데이트
+            script: test-auto.sh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: actions/download-artifact@v4
+        with:
+          name: jojal-signaling-bin
+          path: bin
+      - run: chmod +x bin/jojal-signaling
+      - run: deploy/signaling/${{ matrix.script }} bin/jojal-signaling
 
   publish:
     name: 릴리스에 올리기
-    needs: build
+    needs: [build, test]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+      version: ${{ steps.publish.outputs.version }}
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: signaling-latest
+      FORCE: ${{ github.event_name == 'workflow_dispatch' }}
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: jojal-signaling
           path: dist
-      - name: 올리기
+      # 열쇠는 이 단계에만 넘긴다. 서버 PC는 이 열쇠로 서명한 판만 설치한다 (앱 업데이트와 같은 열쇠).
+      - name: 서명해서 올리기
+        id: publish
+        env:
+          MAC_SIGNING_KEY: ${{ secrets.MAC_SIGNING_KEY }}
+        run: deploy/signaling/publish.sh dist "$(git log -1 --format=%ct)"
+
+  # 따로 두어서, 신호가 닿지 않았을 때 이것만 다시 돌릴 수 있다
+  notify:
+    name: 서버 PC에 알리기
+    needs: publish
+    if: needs.publish.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          RELEASE: ${{ github.server_url }}/${{ github.repository }}/releases/download/signaling-latest
+          VERSION: ${{ needs.publish.outputs.version }}
         run: |
-          read -r version sum file < dist/latest.txt
-          cat > notes.md <<EOF
-          서버 PC에서 돌리는 Jojal 시그널링 서버입니다. main이 바뀌면 자동으로 새 판으로 바뀝니다.
-
-          - 판: \`$version\` (커밋 $GITHUB_SHA)
-          - SHA-256: \`$sum\`
-
-          설치와 업데이트: [deploy/signaling/README.md](https://github.com/$GH_REPO/blob/main/deploy/signaling/README.md)
-          EOF
-          # 앱 릴리스를 나중에 "Latest"로 쓸 수 있게 이 릴리스는 prerelease로 둔다
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --latest=false \
-              --title "시그널링 서버 (서버 PC용)" --notes-file notes.md
-          fi
-          # latest.txt를 맨 끝에 바꾼다. 서버 PC는 이 파일을 먼저 보므로 올리는 중에 받아도 어긋나지 않는다
-          gh release upload "$TAG" "dist/$file" dist/jojal-server --clobber
-          gh release upload "$TAG" dist/latest.txt --clobber
-          gh release edit "$TAG" --title "시그널링 서버 (서버 PC용)" --notes-file notes.md
-          gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null ||
-            echo "::warning::태그를 옮기지 못함 (받는 파일에는 영향 없음)"
-          # 지난 묶음은 최근 3개만 남긴다
-          gh release view "$TAG" --json assets \
-            --jq '[.assets[] | select(.name | endswith(".tar.gz"))] | sort_by(.createdAt) | reverse | .[3:][].name' |
-            while IFS= read -r old; do gh release delete-asset "$TAG" "$old" --yes; done
+          # 앱이 접속하는 것과 같은 주소 (crates/core/src/lobby.rs)
+          server=$(sed -n 's|^pub const SERVER: &str = "wss://\([^"]*\)";|https://\1|p' crates/core/src/lobby.rs)
+          deploy/signaling/notify.sh "${server:?서버 주소를 찾지 못함}" "$RELEASE" "$VERSION"
