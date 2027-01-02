@@ -650,8 +650,9 @@ fn print_event(ev: CallEvent) -> Option<Result<()>> {
             }
         }
         CallEvent::ServerLost => {
-            println!("⚠️  서버가 꺼졌어요. 이어진 통화는 계속되지만 새로 들어올 수는 없어요")
+            println!("⚠️  서버와 끊겼어요. 이어진 통화는 계속되고, 저절로 다시 붙어요")
         }
+        CallEvent::ServerBack => println!("✅ 서버와 다시 이어졌어요"),
         CallEvent::Warning(msg) => println!("⚠️  {msg}"),
         CallEvent::Stopped { reason } => {
             return Some(Err(anyhow::anyhow!(

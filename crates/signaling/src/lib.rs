@@ -264,6 +264,18 @@ async fn push(
     }
 }
 
+/// 내보내는 접속을 닫는다. 상대가 마지막 말을 읽고 닫을 때까지 잠깐 기다린다.
+///
+/// 아직 읽지 않은 것이 남은 채로 소켓을 버리면 접속이 오류로 끊겨, 왜 내보냈는지도 전해지지 않는다.
+/// 그러면 밀려난 앱이 다시 들어와 서로 밀어내기를 되풀이한다 (#236).
+async fn say_goodbye(ws: &mut WebSocketStream<TcpStream>, limit: Duration) {
+    let _ = tokio::time::timeout(limit, async {
+        let _ = ws.close(None).await;
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await;
+}
+
 /// 웹소켓 인사를 한다. 터널을 거쳐 왔으면 실제 주소를 알아내 그 주소의 자리로 바꿔 앉는다.
 async fn shake_hands(
     shared: &Shared,
@@ -374,7 +386,7 @@ async fn handle_connection(
     if let Ok(msg @ ClientMessage::Online { .. }) = serde_json::from_str::<ClientMessage>(&first) {
         return run_online(&shared, &mut ws, msg, &nonce, addr, &seat).await;
     }
-    let (room, peer) = match check_join(&first, &nonce) {
+    let (room, peer, resume) = match check_join(&first, &nonce) {
         Ok(v) => v,
         Err((code, message)) => {
             let _ = send(&mut ws, &error(code, message.clone())).await;
@@ -386,7 +398,7 @@ async fn handle_connection(
     // 3. 방에 등록
     let conn_id = shared.next_conn_id.fetch_add(1, Ordering::SeqCst);
     let (tx, mut rx) = mpsc::channel::<ServerMessage>(256);
-    let existing = match register(&shared, &room, peer, conn_id, tx) {
+    let existing = match register(&shared, &room, peer, resume, conn_id, tx) {
         Ok(peers) => peers,
         Err((code, message)) => {
             let _ = send(&mut ws, &error(code, message.clone())).await;
@@ -411,7 +423,7 @@ async fn handle_connection(
     .await;
 
     // 4. 정리
-    unregister(&shared, &room, peer, conn_id);
+    unregister(&shared, &room, peer, conn_id, result.is_err());
     log::info!("{addr}: {} 가 방 '{room}'에서 나감", peer.short());
     result
 }
@@ -513,7 +525,8 @@ fn unregister_online(shared: &Shared, peer: PublicKey, conn_id: u64) {
     }
 }
 
-fn check_join(text: &str, nonce: &str) -> Result<(String, PublicKey), (ErrorCode, String)> {
+/// 입장 메시지를 확인한다. (방, 키, 끊긴 접속을 이어 가는 것인지)
+fn check_join(text: &str, nonce: &str) -> Result<(String, PublicKey, bool), (ErrorCode, String)> {
     let msg: ClientMessage = serde_json::from_str(text)
         .map_err(|e| (ErrorCode::BadRequest, format!("메시지 형식 오류: {e}")))?;
     let ClientMessage::Join {
@@ -521,6 +534,7 @@ fn check_join(text: &str, nonce: &str) -> Result<(String, PublicKey), (ErrorCode
         room,
         peer,
         signature,
+        resume,
     } = msg
     else {
         return Err((ErrorCode::BadRequest, "먼저 입장(join)해야 함".into()));
@@ -539,13 +553,18 @@ fn check_join(text: &str, nonce: &str) -> Result<(String, PublicKey), (ErrorCode
     }
     peer.verify(&join_signing_bytes(nonce, &room, &peer), &signature)
         .map_err(|_| (ErrorCode::BadSignature, "입장 서명이 맞지 않음".into()))?;
-    Ok((room, peer))
+    Ok((room, peer, resume))
 }
 
+/// 방에 넣고, 이미 있던 사람들을 들어온 차례대로 돌려준다.
+///
+/// 같은 키가 이미 있으면 새 접속이 대신한다 (#236). 서명을 확인했으므로 같은 사람이다. 통화를 이어 가는
+/// 접속(`resume`)이면 차례를 물려받고, 처음부터 들어온 것이면 나갔다 들어온 것으로 알린다.
 fn register(
     shared: &Shared,
     room: &str,
     peer: PublicKey,
+    resume: bool,
     conn_id: u64,
     tx: mpsc::Sender<ServerMessage>,
 ) -> Result<Vec<PublicKey>, (ErrorCode, String)> {
@@ -554,8 +573,20 @@ fn register(
         return Err((ErrorCode::Revoked, "폐기된 키라 들어올 수 없음".into()));
     }
     let members = state.rooms.entry(room.to_owned()).or_default();
-    if members.contains_key(&peer) {
-        return Err((ErrorCode::AlreadyJoined, "같은 키가 이미 방에 있음".into()));
+    let old = members.remove(&peer);
+    if let Some(old) = &old {
+        // 통로가 닫히면 옛 접속이 끝난다. 두 기기가 서로 밀어내기를 되풀이하지 않게 까닭을 알려 준다.
+        let _ = old.tx.try_send(error(
+            ErrorCode::AlreadyJoined,
+            "같은 키가 다른 접속으로 들어와 이 접속을 대신함",
+        ));
+        if !resume {
+            for member in members.values() {
+                let _ = member
+                    .tx
+                    .try_send(ServerMessage::PeerLeft { peer, lost: false });
+            }
+        }
     }
     if members.len() >= MAX_ROOM_PEERS {
         return Err((
@@ -569,8 +600,13 @@ fn register(
     for member in members.values() {
         let _ = member.tx.try_send(ServerMessage::PeerJoined { peer });
     }
-    state.next_join += 1;
-    let joined = state.next_join;
+    let joined = match old {
+        Some(old) if resume => old.joined,
+        _ => {
+            state.next_join += 1;
+            state.next_join
+        }
+    };
     let members = state.rooms.get_mut(room).expect("방금 만든 방");
     members.insert(
         peer,
@@ -624,7 +660,10 @@ fn revoke(
                 message: "이 키가 폐기되어 방에서 내보냄".into(),
             });
             for other in members.values() {
-                let _ = other.tx.try_send(ServerMessage::PeerLeft { peer: key });
+                let _ = other.tx.try_send(ServerMessage::PeerLeft {
+                    peer: key,
+                    lost: false,
+                });
             }
         }
         if members.is_empty() {
@@ -675,7 +714,8 @@ fn append_revoked(path: &std::path::Path, revocation: &Revocation) -> std::io::R
     writeln!(f, "{}", revocation.to_text())
 }
 
-fn unregister(shared: &Shared, room: &str, peer: PublicKey, conn_id: u64) {
+/// 방에서 뺀다. `lost`는 앱이 나간다고 하지 않았는데 접속이 끊긴 것인지.
+fn unregister(shared: &Shared, room: &str, peer: PublicKey, conn_id: u64, lost: bool) {
     let mut state = shared.state.lock().expect("상태 잠금");
     let Some(members) = state.rooms.get_mut(room) else {
         return;
@@ -685,7 +725,7 @@ fn unregister(shared: &Shared, room: &str, peer: PublicKey, conn_id: u64) {
     }
     members.remove(&peer);
     for member in members.values() {
-        let _ = member.tx.try_send(ServerMessage::PeerLeft { peer });
+        let _ = member.tx.try_send(ServerMessage::PeerLeft { peer, lost });
     }
     if members.is_empty() {
         state.rooms.remove(room);
@@ -760,7 +800,10 @@ async fn run_member(
     loop {
         tokio::select! {
             out = rx.recv() => {
-                let Some(out) = out else { return Ok(()) };
+                let Some(out) = out else {
+                    say_goodbye(ws, cfg.send_timeout).await;
+                    return Ok(());
+                };
                 push(ws, text(&out), cfg.send_timeout).await?;
             }
             _ = ping.tick() => {
@@ -770,7 +813,7 @@ async fn run_member(
                 push(ws, Message::Ping(Vec::new().into()), cfg.send_timeout).await?;
             }
             incoming = ws.next() => {
-                let Some(incoming) = incoming else { return Ok(()) };
+                let Some(incoming) = incoming else { return Err("인사 없이 끊김".into()) };
                 let incoming = incoming.map_err(|e| e.to_string())?;
                 last_seen = Instant::now();
                 let request = match incoming {
@@ -945,7 +988,7 @@ mod tests {
     /// 방에 넣고 받을 통로를 돌려준다.
     fn enter(s: &Shared, room: &str, peer: PublicKey, conn_id: u64) -> (Vec<PublicKey>, Rx) {
         let (tx, rx) = mpsc::channel(16);
-        (register(s, room, peer, conn_id, tx).unwrap(), rx)
+        (register(s, room, peer, false, conn_id, tx).unwrap(), rx)
     }
 
     fn enter_lobby(s: &Shared, peer: PublicKey, nickname: &str, conn_id: u64) -> Rx {
@@ -1045,21 +1088,26 @@ mod tests {
         assert_eq!(rx_b.try_recv(), Ok(ServerMessage::PeerJoined { peer: c }));
 
         // a가 나갔다 다시 들어오면 맨 뒤로 간다 (방장은 b)
-        unregister(&s, "방", a, 1);
-        assert_eq!(rx_b.try_recv(), Ok(ServerMessage::PeerLeft { peer: a }));
+        unregister(&s, "방", a, 1, false);
+        assert_eq!(
+            rx_b.try_recv(),
+            Ok(ServerMessage::PeerLeft {
+                peer: a,
+                lost: false
+            })
+        );
         assert_eq!(enter(&s, "방", a, 4).0, [b, c]);
     }
 
     #[test]
-    fn room_refuses_the_same_key_and_the_ninth_person() {
+    fn room_refuses_the_ninth_person_and_a_revoked_key() {
         let s = shared();
         let keys: Vec<_> = (0..MAX_ROOM_PEERS).map(|_| key()).collect();
         let _rx: Vec<_> = keys.iter().map(|k| enter(&s, "방", *k, 1)).collect();
         let refused = |k| {
             let (tx, _rx) = mpsc::channel(1);
-            register(&s, "방", k, 2, tx).unwrap_err().0
+            register(&s, "방", k, false, 2, tx).unwrap_err().0
         };
-        assert_eq!(refused(keys[0]), ErrorCode::AlreadyJoined);
         assert_eq!(refused(key()), ErrorCode::RoomFull);
         s.state.lock().unwrap().revoked.insert(keys[1]);
         assert_eq!(refused(keys[1]), ErrorCode::Revoked);
@@ -1070,11 +1118,11 @@ mod tests {
         let s = shared();
         let a = key();
         let _rx = enter(&s, "방", a, 7);
-        unregister(&s, "방", a, 6);
-        unregister(&s, "없는방", a, 7);
+        unregister(&s, "방", a, 6, false);
+        unregister(&s, "없는방", a, 7, false);
         assert!(s.state.lock().unwrap().rooms["방"].contains_key(&a));
         // 마지막 사람이 나가면 방도 없어진다
-        unregister(&s, "방", a, 7);
+        unregister(&s, "방", a, 7, false);
         assert!(s.state.lock().unwrap().rooms.is_empty());
     }
 
@@ -1088,12 +1136,13 @@ mod tests {
                 room: room.into(),
                 peer,
                 signature: id.sign(&join_signing_bytes(nonce, room, &peer)),
+                resume: false,
             };
             check_join(&serde_json::to_string(&msg).unwrap(), "n")
         };
         assert_eq!(
             join(PROTOCOL_VERSION, "방", "n").unwrap(),
-            ("방".into(), peer)
+            ("방".into(), peer, false)
         );
         let code = |r: Result<_, (ErrorCode, String)>| r.unwrap_err().0;
         assert_eq!(
@@ -1226,7 +1275,8 @@ mod tests {
         assert_eq!(
             rx_friend.try_recv(),
             Ok(ServerMessage::PeerLeft {
-                peer: lost.public_key()
+                peer: lost.public_key(),
+                lost: false,
             })
         );
         {
@@ -1372,6 +1422,7 @@ mod tests {
             room: "방".into(),
             peer: me,
             signature: String::new(),
+            resume: false,
         };
         let again = say(&s, Place::Room("방"), me, &join);
         assert_eq!(code(&again), Some(ErrorCode::BadRequest));

@@ -25,6 +25,7 @@ mod fit;
 pub mod lobby;
 pub mod media_key;
 pub mod profile;
+mod pulse;
 pub mod quality;
 pub mod relay;
 pub mod share;

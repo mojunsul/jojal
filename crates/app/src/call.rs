@@ -260,11 +260,9 @@ impl Phone {
         self.room.is_some() && self.view.members.is_empty() && self.view.ringing.is_empty()
     }
 
-    /// 통화하던 서버가 꺼졌다. 서버가 다시 떠도 그 방은 없으므로 더는 부를 수 없게 한다.
-    fn server_lost(&mut self) {
-        self.server_lost = true;
-        self.view.ringing.clear();
-        self.joining.clear();
+    /// 통화하던 서버와 끊겼거나 다시 붙었다. 끊긴 동안은 친구를 더 부를 수 없게 한다.
+    fn server_lost(&mut self, lost: bool) {
+        self.server_lost = lost;
         self.tell_lobby();
     }
 
@@ -674,7 +672,8 @@ async fn run(
                                 }
                             }
                             CallEvent::Chat { .. } => phone.chat_in_call(),
-                            CallEvent::ServerLost => phone.server_lost(),
+                            CallEvent::ServerLost => phone.server_lost(true),
+                            CallEvent::ServerBack => phone.server_lost(false),
                             CallEvent::ConnectionLost { name, .. } => phone.left(name),
                             CallEvent::PeerLeft { name }
                             | CallEvent::PeerKicked { name, .. }
@@ -1014,16 +1013,17 @@ fn show_event(window: &Weak<AppWindow>, ev: CallEvent) {
             }
         }),
         CallEvent::ServerLost => ui(window, |w| {
-            w.set_status_text(
-                "서버가 꺼졌어요. 이어진 통화는 계속되지만 새로 부를 수는 없어요".into(),
-            )
+            w.set_status_text("서버와 끊겨서 다시 붙는 중이에요. 이어진 통화는 계속돼요".into())
+        }),
+        CallEvent::ServerBack => ui(window, |w| {
+            w.set_status_text("서버와 다시 이어졌어요".into())
         }),
         CallEvent::Warning(msg) => ui(window, move |w| w.set_status_text(msg.into())),
         CallEvent::Stopped { reason } => ui(window, move |w| {
             reset_share(w);
             reset_peer(w);
             w.set_call_phase("idle".into());
-            w.set_status_text(format!("서버 연결이 끊겨 통화가 끝났어요: {reason}").into());
+            w.set_status_text(format!("통화가 끝났어요: {reason}").into());
         }),
     }
 }

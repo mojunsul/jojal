@@ -335,3 +335,71 @@ async fn reconnects_when_friend_comes_back() {
     a.handle.hang_up().await;
     b.handle.hang_up().await;
 }
+
+/// 통화 중에 서버를 껐다 켜도 통화가 이어지고, 그 뒤에 나갔다 온 친구와도 다시 만난다 (#236).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_call_outlives_a_server_restart() {
+    let serve = |listener| {
+        tokio::spawn(jojal_signaling::serve(
+            listener,
+            jojal_signaling::ServerConfig::default(),
+        ))
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (url, server) = (format!("ws://{addr}"), serve(listener));
+    let ids = [0; 2].map(|_| Arc::new(Identity::generate().unwrap()));
+    let join = |me: usize, name: &'static str| {
+        let (id, friends) = (ids[me].clone(), friends_with(name, &ids[1 - me]));
+        let config = config(&url, "restart-room");
+        async move {
+            let (handle, events) = start_call(id, friends, config).await.expect("입장");
+            Peer {
+                handle,
+                events,
+                remote_audio: None,
+                log: vec![],
+            }
+        }
+    };
+    let (mut a, mut b) = (join(0, "비").await, join(1, "에이").await);
+    let connected = |e: &CallEvent| matches!(e, CallEvent::Connected { .. });
+    a.wait("연결", 20, connected).await;
+    b.wait("연결", 20, connected).await;
+    if a.remote_audio.is_none() {
+        a.wait("소리", 10, |e| matches!(e, CallEvent::RemoteAudio { .. }))
+            .await;
+    }
+    let _tone = spawn_tone(&b.handle, 660.0);
+
+    server.abort();
+    for p in [&mut a, &mut b] {
+        p.wait("끊긴 것을 앎", 5, |e| {
+            matches!(e, CallEvent::ServerLost)
+        })
+        .await;
+    }
+    let listener = loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(l) => break l,
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    };
+    let _server = serve(listener);
+    for p in [&mut a, &mut b] {
+        p.wait("다시 붙음", 20, |e| matches!(e, CallEvent::ServerBack))
+            .await;
+        let cut = |l: &String| l.starts_with("PeerLeft") || l.starts_with("ConnectionLost");
+        assert!(!p.log.iter().any(cut), "통화가 끊김: {:#?}", p.log);
+    }
+    let (loud, hz) = listen(a.remote_audio.as_mut().unwrap(), 2).await;
+    assert!(loud > 100 && (hz - 660.0).abs() < 15.0, "{loud}, {hz}");
+
+    // 새로 켠 서버에서도 나갔다 들어온 친구를 만난다
+    b.handle.hang_up().await;
+    a.wait("나감", 10, |e| matches!(e, CallEvent::PeerLeft { .. }))
+        .await;
+    let mut b = join(1, "에이").await;
+    a.wait("다시 만남", 20, connected).await;
+    b.wait("다시 만남", 20, connected).await;
+}

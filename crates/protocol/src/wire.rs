@@ -36,6 +36,9 @@ pub enum ClientMessage {
         room: String,
         peer: PublicKey,
         signature: String,
+        /// 통화하다 끊긴 접속을 이어 가려는 것인지. 옛 서버는 이 값을 무시한다 (#236).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume: bool,
     },
     /// 같은 방의 피어 `to`에게 봉투를 전달해 달라고 요청
     Relay { to: PublicKey, envelope: Envelope },
@@ -69,7 +72,13 @@ pub enum ServerMessage {
     /// 새 피어가 들어옴
     PeerJoined { peer: PublicKey },
     /// 피어가 나감
-    PeerLeft { peer: PublicKey },
+    PeerLeft {
+        peer: PublicKey,
+        /// 스스로 나간 것이 아니라 서버와의 접속만 말없이 끊겼는지. 통화는 이어져 있을 수 있다 (#236).
+        /// 옛 앱은 이 값을 무시한다.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lost: bool,
+    },
     /// 다른 피어가 보낸 봉투
     Relay { from: PublicKey, envelope: Envelope },
     /// 로비에 들어옴. `server`는 서버가 켜질 때마다 정하는 임의 값이다.
@@ -174,6 +183,7 @@ mod tests {
             room: "방".into(),
             peer: id.public_key(),
             signature: "sig".into(),
+            resume: false,
         };
         let text = serde_json::to_string(&msg).unwrap();
         assert!(text.starts_with(r#"{"type":"join""#), "{text}");
@@ -215,6 +225,44 @@ mod tests {
         assert_eq!(serde_json::to_string(&welcome(vec![])).unwrap(), text);
         let msg: ServerMessage = serde_json::from_str(text).unwrap();
         assert_eq!(msg, welcome(vec![]));
+    }
+
+    #[test]
+    fn old_and_new_apps_understand_who_left_and_who_came_back() {
+        let key = Identity::generate().unwrap().public_key();
+        let join = |resume| ClientMessage::Join {
+            protocol: 1,
+            room: "방".into(),
+            peer: key,
+            signature: "s".into(),
+            resume,
+        };
+        let left = |lost| ServerMessage::PeerLeft { peer: key, lost };
+        // 새 표시가 없으면 옛 앱, 옛 서버와 똑같은 메시지다
+        let old_join =
+            format!(r#"{{"type":"join","protocol":1,"room":"방","peer":"{key}","signature":"s"}}"#);
+        let old_left = format!(r#"{{"type":"peer_left","peer":"{key}"}}"#);
+        assert_eq!(serde_json::to_string(&join(false)).unwrap(), old_join);
+        assert_eq!(serde_json::to_string(&left(false)).unwrap(), old_left);
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(&old_join).unwrap(),
+            join(false)
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&old_left).unwrap(),
+            left(false)
+        );
+        // 표시가 있으면 그대로 오간다
+        let text = serde_json::to_string(&join(true)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(&text).unwrap(),
+            join(true)
+        );
+        let text = serde_json::to_string(&left(true)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&text).unwrap(),
+            left(true)
+        );
     }
 
     #[test]
@@ -340,7 +388,13 @@ mod tests {
                 "welcome",
             ),
             (ServerMessage::PeerJoined { peer: key }, "peer_joined"),
-            (ServerMessage::PeerLeft { peer: key }, "peer_left"),
+            (
+                ServerMessage::PeerLeft {
+                    peer: key,
+                    lost: true,
+                },
+                "peer_left",
+            ),
             (
                 ServerMessage::Relay {
                     from: key,
