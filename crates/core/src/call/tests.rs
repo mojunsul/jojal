@@ -750,6 +750,7 @@ async fn pictures_wait_for_the_key_even_if_the_engine_is_late() {
     // 가의 엔진은 응답을 libwebrtc에 넣은 데서 멈춰 있고, 그 사이 연결이 이어진다
     let (pa, pb) = (a.s(&kb).pc.clone(), b.s(&ka).pc.clone());
     pa.set_remote_description(answer).await.unwrap();
+    let alive = Alive::default();
     let mut videos = (None, None);
     let mut connected = (false, false);
     let all = async {
@@ -769,7 +770,7 @@ async fn pictures_wait_for_the_key_even_if_the_engine_is_late() {
                     track: MediaStreamTrack::Video(v),
                     camera: false,
                     ..
-                } => *video = Some(RemoteVideo::new(v)),
+                } => *video = Some(RemoteVideo::new(v, alive.life())),
                 _ => {}
             }
         }

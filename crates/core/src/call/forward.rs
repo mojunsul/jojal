@@ -584,10 +584,11 @@ impl Engine {
             s.retired_cryptors.push(old);
         }
         s.receiving_via = Some(sharer);
+        let life = s.alive.life();
         if let Some(MediaStreamTrack::Video(track)) = receiver.track() {
             self.emit(CallEvent::RemoteVideo {
                 name: sharer_name,
-                video: RemoteVideo::new(track),
+                video: RemoteVideo::new(track, life),
             });
         }
         log::info!(

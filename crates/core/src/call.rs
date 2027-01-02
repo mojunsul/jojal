@@ -256,6 +256,7 @@ impl LocalAudio {
 /// 상대 소리를 받는 출구 ([`AudioMode::Synthetic`] 전용).
 pub struct RemoteAudio {
     stream: NativeAudioStream,
+    life: Life,
 }
 
 impl std::fmt::Debug for RemoteAudio {
@@ -265,9 +266,42 @@ impl std::fmt::Debug for RemoteAudio {
 }
 
 impl RemoteAudio {
-    /// 다음 10ms 프레임(48kHz 모노). 트랙이 끝나면 `None`.
+    /// 다음 10ms 프레임(48kHz 모노). 연결이 끝나면 `None`.
     pub async fn next_frame(&mut self) -> Option<Vec<i16>> {
-        self.stream.next().await.map(|f| f.data.to_vec())
+        let frame = self.life.until_end(self.stream.next()).await?;
+        Some(frame.data.to_vec())
+    }
+}
+
+/// 친구와의 연결이 살아 있는 동안 [`Session`]이 쥐고 있는 것.
+///
+/// libwebrtc의 받는 줄은 연결을 닫아도 끝났다고 알려 주지 않는다. 읽는 쪽이 영원히 기다리면 그것이
+/// 트랙과 통화 엔진을 붙잡아 통화마다 스레드와 메모리가 남는다 (#238). 그래서 연결이 사라지면
+/// 읽는 쪽도 끝나게 한다.
+#[derive(Default)]
+struct Alive(tokio::sync::watch::Sender<()>);
+
+impl Alive {
+    fn life(&self) -> Life {
+        Life(self.0.subscribe())
+    }
+}
+
+/// [`Alive`]가 살아 있는지 보는 쪽.
+pub(crate) struct Life(tokio::sync::watch::Receiver<()>);
+
+impl Life {
+    /// `next`를 기다리되, 연결이 끝나면 `None`.
+    pub(crate) async fn until_end<T>(
+        &mut self,
+        next: impl std::future::Future<Output = Option<T>>,
+    ) -> Option<T> {
+        tokio::select! {
+            biased;
+            // 보내는 쪽은 값을 바꾸지 않으므로, 이 줄이 끝나는 것은 Alive가 사라졌을 때뿐이다.
+            _ = self.0.changed() => None,
+            got = next => got,
+        }
     }
 }
 
@@ -791,6 +825,8 @@ struct PendingCandidate {
 
 /// 친구 한 명과의 연결 하나. 그룹 통화에서는 방의 친구마다 하나씩 있다(메시).
 struct Session {
+    /// 이 연결로 받는 소리와 영상을 읽는 쪽이 함께 끝나게 한다
+    alive: Alive,
     generation: u64,
     peer: PublicKey,
     pc: PeerConnection,
@@ -2696,6 +2732,7 @@ impl Engine {
         self.sessions.insert(
             peer,
             Session {
+                alive: Alive::default(),
                 generation,
                 peer,
                 pc: pc.clone(),
@@ -3043,7 +3080,10 @@ impl Engine {
                             AUDIO_CHANNELS as i32,
                         );
                         let name = self.name(&peer);
-                        let audio = RemoteAudio { stream };
+                        let Some(life) = self.sessions.get(&peer).map(|s| s.alive.life()) else {
+                            return;
+                        };
+                        let audio = RemoteAudio { stream, life };
                         self.emit(if share {
                             CallEvent::RemoteShareAudio { name, audio }
                         } else {
@@ -3057,12 +3097,14 @@ impl Engine {
                 }
                 MediaStreamTrack::Video(video) => {
                     if !remote_video_sent {
-                        if let Some(s) = self.sessions.get_mut(&peer) {
-                            s.remote_video_sent = true;
-                        }
+                        let Some(s) = self.sessions.get_mut(&peer) else {
+                            return;
+                        };
+                        s.remote_video_sent = true;
+                        let life = s.alive.life();
                         self.emit(CallEvent::RemoteVideo {
                             name: self.name(&peer),
-                            video: RemoteVideo::new(video),
+                            video: RemoteVideo::new(video, life),
                         });
                     }
                 }
