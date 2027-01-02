@@ -1,0 +1,23 @@
+[package]
+name = "jojal-screen"
+description = "Jojal 화면 찍기에서 운영체제마다 다른 부분 (지금은 Mac만)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Mac: ScreenCaptureKit 설정과 Metal. objc2 0.6 계열은 Slint(winit)가 이미 쓴다.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSObject", "NSString"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLAllocation", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLDevice", "MTLLibrary", "MTLResource", "MTLTypes"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "SCStream"] }
+
+# 운영체제 API를 부르려면 unsafe가 필요해서 워크스페이스의 unsafe 금지(forbid) 대신 deny를 쓰고,
+# 운영체제별 모듈에서만 허용한다.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
