@@ -699,3 +699,46 @@ async fn server_settings_saved_by_old_apps_are_ignored() {
     let knock = timeout(Duration::from_secs(2), old.accept()).await;
     assert!(knock.is_err(), "옛 주소로 접속함");
 }
+
+/// 새의 색은 서버를 고치지 않아도 친구에게 가고, 둘 다 다시 켜도 남는다 (이슈 #233).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_picked_color_reaches_friends_and_stays() {
+    use jojal_core::Color;
+    let sky = Color([0x6F, 0xA6, 0xCC]);
+    let red = Color([0xC8, 0x55, 0x3D]);
+    let (_server, url) = server().await;
+    let (mut a, mut b) = (App::start("가", &url), App::start("나", &url));
+    a.connected().await;
+    b.connected().await;
+    a.lobby.set_color(sky);
+    a.wait_state("고른 색", |s| s.color == Some(sky)).await;
+    a.lobby.add_friend(&b.handle()).unwrap();
+    b.wait_state("요청에 실린 색", |s| {
+        s.requests.iter().any(|r| r.color == Some(sky))
+    })
+    .await;
+    b.lobby.answer_request(a.key(), true);
+    b.wait_state("친구의 색", |s| {
+        s.friends.iter().any(|f| f.online && f.color == Some(sky))
+    })
+    .await;
+    a.sees_online("나").await;
+    assert_eq!(a.state.as_ref().unwrap().friends[0].color, None);
+
+    let asked = std::time::Instant::now();
+    a.lobby.set_color(red);
+    b.wait_state("바꾼 색", |s| s.friends[0].color == Some(red))
+        .await;
+    let took = asked.elapsed();
+    assert!(took < Duration::from_secs(5), "{took:?}");
+
+    // 친구가 꺼진 채로 내 앱을 다시 켜도 안다
+    let App { lobby, _dir, .. } = a;
+    lobby.shutdown().await;
+    let App { lobby, _dir, .. } = b;
+    lobby.shutdown().await;
+    let mut b = App::open("나", &url, _dir);
+    b.connected().await;
+    let friend = &b.state.as_ref().unwrap().friends[0];
+    assert!(!friend.online && friend.color == Some(red), "{friend:?}");
+}

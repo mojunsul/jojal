@@ -2,7 +2,7 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Head } from "birds.slint";
+import { Head, MyHead } from "birds.slint";
 import { Badge, Btn, BtnKind, IconBtn, Icon, Field } from "widgets.slint";
 import { FriendItem, SentItem, NoticeItem } from "data.slint";
 
@@ -128,6 +128,8 @@ export component FriendPanel inherits Rectangle {
     callback open-settings();
     callback open-sound();
     callback set-nickname(string);
+    // 내 새의 색을 고르는 창
+    callback open-bird();
     callback call-friend(string);
     // 줄을 누르면 그 친구와의 대화를 연다
     callback open-talk(string);
@@ -156,9 +158,9 @@ export component FriendPanel inherits Rectangle {
             spacing: 10px;
             VerticalLayout {
                 alignment: center;
-                Head {
-                    bird: 0;
+                MyHead {
                     width: 32px;
+                    clicked => { root.open-bird(); }
                 }
             }
             VerticalLayout {
