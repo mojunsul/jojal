@@ -52,7 +52,8 @@ fn joining_and_waiting() {
         assert_eq!(show(&w, CallEvent::WaitingForFriend), "");
         assert!(show(&w, CallEvent::StrangerIgnored { key: key() }).contains("친구가 아닌 사람"));
         assert_eq!(show(&w, CallEvent::Warning("조심".into())), "조심");
-        assert!(show(&w, CallEvent::ServerLost).contains("이어진 통화는 계속되지만"));
+        assert!(show(&w, CallEvent::ServerLost).contains("이어진 통화는 계속돼요"));
+        assert!(show(&w, CallEvent::ServerBack).contains("다시 이어졌어요"));
     });
 }
 
@@ -386,7 +387,7 @@ fn everything_is_cleared_when_the_call_stops() {
                 reason: "꺼짐".into(),
             },
         );
-        assert_eq!(text, "서버 연결이 끊겨 통화가 끝났어요: 꺼짐");
+        assert_eq!(text, "통화가 끝났어요: 꺼짐");
         assert_eq!(w.get_call_phase(), "idle");
         assert!(peers(&w).is_empty());
         assert!(!w.get_peer_connected() && !w.get_chat_ready() && !w.get_is_host());
@@ -528,18 +529,23 @@ fn someone_who_never_connects_is_given_up() {
 }
 
 #[test]
-fn nobody_can_be_called_after_the_server_is_lost() {
+fn nobody_can_be_called_while_the_server_is_lost() {
     on_ui(|| {
         let mut r = phone();
         r.phone.started("방".into());
         r.phone.connected("나");
         r.phone.expect("가");
-        r.phone.server_lost();
+        let before = (r.phone.view.ringing.clone(), r.phone.joining.clone());
+        r.phone.server_lost(true);
         assert!(r.phone.server_lost);
         assert_eq!(r.phone.room, Some(name("방")));
-        assert!(r.phone.view.ringing.is_empty() && r.phone.joining.is_empty());
+        let now = (r.phone.view.ringing.clone(), r.phone.joining.clone());
+        assert_eq!(now, before, "부르던 친구는 그대로 기다린다");
         assert_eq!(r.phone.view.members, ["나"], "이어진 통화는 남음");
-        assert_eq!(r.actions(), ["invite", "in-call"]);
+        // 다시 붙으면 또 부를 수 있다
+        r.phone.server_lost(false);
+        assert!(!r.phone.server_lost);
+        r.phone.server_lost(true);
         // 새 통화는 새 방이라 다시 부를 수 있다
         r.phone.ended();
         r.phone.started("새방".into());

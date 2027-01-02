@@ -1137,6 +1137,14 @@ async fn failed_connection_is_retried_by_the_offering_side() {
     }
 }
 
+fn joined(peer: PublicKey) -> SignalingEvent {
+    SignalingEvent::PeerJoined(peer)
+}
+
+fn left(peer: PublicKey, lost: bool) -> SignalingEvent {
+    SignalingEvent::PeerLeft { peer, lost }
+}
+
 #[tokio::test]
 async fn call_goes_on_without_the_server() {
     let mut s = Side::new();
@@ -1145,10 +1153,14 @@ async fn call_goes_on_without_the_server() {
     s.e.order = vec![b, a, s.e.me];
     s.e.announced_host = Some(b);
     s.e.retry.insert(b, Instant::now());
-    s.e.on_server_lost("꺼짐".into());
-    assert_eq!(s.log(), [r#"PeerLeft { name: "나나" }"#, "ServerLost"]);
+    s.e.on_signaling(SignalingEvent::Retrying("꺼짐".into()))
+        .await;
+    let log = s.log();
+    assert!(log[0].starts_with(r#"ConnectionLost { name: "나나""#));
+    assert_eq!(log[1..], ["ServerLost"]);
     assert!(s.e.quit.is_none() && s.e.retry.is_empty());
-    // 서버가 알려 주지 못하므로 나간 사람은 직접 뺀다
+    assert!(s.e.sessions.contains_key(&a) && !s.e.sessions.contains_key(&b));
+    // 직접 끊은 사람은 서버가 알려 주지 못하므로 직접 뺀다
     s.hear(a, ControlMessage::Bye).await;
     let log = s.log();
     assert!(
@@ -1157,17 +1169,290 @@ async fn call_goes_on_without_the_server() {
     );
     assert_eq!(s.e.order, [b, s.e.me]);
     assert!(!s.e.present.contains(&a));
+    // 나나는 돌아올 수 있으므로 기다린다
+    assert!(s.e.quit.is_none() && s.e.present.contains(&b));
+}
+
+/// 서버와 끊긴 동안 연결이 끝난 친구는, 서버에 다시 붙었을 때 잇는다 (#236).
+#[tokio::test]
+async fn friends_lost_without_the_server_are_met_again() {
+    let [small, big] = identities();
+    let mut s = Side::with(small, config());
+    let a = s.friend_with("가", big.public_key());
+    s.session(a, true);
+    s.e.on_signaling(SignalingEvent::Retrying("꺼짐".into()))
+        .await;
+    s.e.on_pc_event(a, PcEvent::State(PeerConnectionState::Failed))
+        .await;
+    assert!(s.e.sessions.is_empty() && s.e.retry.is_empty());
+    s.e.connect_to(a).await;
+    assert!(
+        s.signals().is_empty(),
+        "보낼 길이 없는 제안을 만들지 않는다"
+    );
+    s.log();
+
+    // 그사이 모르는 사람도 들어와 있다
+    let stranger = key();
+    s.e.on_signaling(SignalingEvent::Rejoined(vec![stranger, a]))
+        .await;
+    let sent = s.signals();
+    assert!(
+        matches!(&sent[..], [m] if m.to == a && matches!(m.body, SignalBody::Offer { .. })),
+        "{sent:?}"
+    );
+    let log = s.log();
+    assert_eq!(log[0], "ServerBack");
+    assert!(log.contains(&r#"Connecting { name: "가" }"#.into()));
+    assert!(log[1].starts_with("StrangerIgnored"));
+
+    // 다시 끊겼다 붙어도 같은 사람을 또 모르는 사람이라고 하지 않는다
+    s.e.on_signaling(SignalingEvent::Retrying("꺼짐".into()))
+        .await;
+    s.e.on_signaling(SignalingEvent::Rejoined(vec![stranger]))
+        .await;
+    let log = s.log();
+    assert!(!log.iter().any(|l| l.starts_with("Stranger")), "{log:?}");
+    assert!(!s.e.present.contains(&a), "방에 없는 사람은 뺀다");
+    assert_eq!(log.last().unwrap(), "WaitingForFriend");
+}
+
+/// 서버에 다시 붙어도 이어진 통화와 방장은 그대로다.
+#[tokio::test]
+async fn coming_back_keeps_calls_and_the_host() {
+    let mut s = Side::new();
+    let (host, here, slow) = (s.connected("방장"), s.connected("가"), s.connected("나"));
+    let gone = s.friend("간사람");
+    s.e.order = vec![host, gone, s.e.me, here, slow];
+    s.e.announced_host = Some(host);
+    s.e.on_signaling(SignalingEvent::Retrying("꺼짐".into()))
+        .await;
+    let new = key();
+    s.e.friends.add("새사람", new).unwrap();
+    // 서버가 다시 켜져서 차례가 뒤바뀌었고, '나'는 아직 안 돌아왔다
+    s.e.on_signaling(SignalingEvent::Rejoined(vec![here, new, host]))
+        .await;
+    assert_eq!(s.e.order, [host, s.e.me, here, slow, new]);
+    let left: Vec<PublicKey> = vec![host, here, slow];
+    assert!(left.iter().all(|p| s.e.sessions.contains_key(p)));
+    assert!(s.s(&slow).away && !s.s(&here).away);
+    let log = s.log();
+    assert!(!log.iter().any(|l| l.contains("Host")), "{log:?}");
+    s.e.on_signaling(joined(slow)).await;
+    assert!(!s.s(&slow).away);
+    assert_eq!(s.e.order.iter().filter(|p| **p == slow).count(), 1);
+}
+
+/// 서버에도 못 붙고 혼자 남았으면 얼마 동안 기다리다 끝낸다. 모두 스스로 나갔으면 바로 끝낸다.
+#[tokio::test]
+async fn a_call_without_anyone_and_the_server_ends_after_a_while() {
+    let t0 = Instant::now();
+    let mut s = Side::new();
+    let a = s.connected("가");
+    s.e.on_signaling(SignalingEvent::Retrying("꺼짐".into()))
+        .await;
+    // 이어진 친구가 있으면 아무리 오래여도 끝내지 않는다
+    s.e.quit_if_stranded(t0);
+    s.e.quit_if_stranded(t0 + STRANDED_FOR * 2);
+    assert!(s.e.quit.is_none());
+    s.e.on_pc_event(a, PcEvent::State(PeerConnectionState::Failed))
+        .await;
+    // 기다리는 시간은 혼자가 된 때부터 센다
+    let alone = t0 + STRANDED_FOR * 2;
+    s.e.quit_if_stranded(alone);
+    s.e.quit_if_stranded(alone + STRANDED_FOR - Duration::from_secs(1));
+    assert!(s.e.quit.is_none());
+    s.e.quit_if_stranded(alone + STRANDED_FOR);
+    assert!(s.e.quit.is_some());
+
+    // 그 전에 서버에 다시 붙으면 처음부터 다시 센다
+    let mut s = Side::new();
+    s.e.on_signaling(SignalingEvent::Retrying("꺼짐".into()))
+        .await;
+    assert!(
+        s.e.quit.is_none(),
+        "혼자 기다리던 중에도 바로 끝내지 않는다"
+    );
+    s.e.quit_if_stranded(t0);
+    s.e.on_signaling(SignalingEvent::Rejoined(vec![])).await;
+    s.e.quit_if_stranded(t0 + STRANDED_FOR);
+    assert!(s.e.quit.is_none() && s.e.stranded.is_none());
 
     let mut s = Side::new();
     let a = s.connected("가");
-    s.e.server_lost = true;
-    s.e.on_pc_event(a, PcEvent::State(PeerConnectionState::Failed))
+    s.e.on_signaling(SignalingEvent::Retrying("꺼짐".into()))
         .await;
-    assert!(s.e.retry.is_empty() && !s.e.present.contains(&a));
+    s.hear(a, ControlMessage::Bye).await;
+    assert!(s.e.quit.is_some());
+}
 
+/// 폐기된 키이거나 다른 기기가 자리를 대신하면 통화를 끝낸다.
+#[tokio::test]
+async fn being_removed_by_the_server_ends_the_call() {
     let mut s = Side::new();
-    s.e.on_server_lost("꺼짐".into());
-    assert_eq!(s.e.quit.as_deref(), Some("꺼짐"));
+    s.connected("가");
+    s.e.on_signaling(SignalingEvent::Disconnected("다른 기기".into()))
+        .await;
+    assert_eq!(s.e.quit.as_deref(), Some("다른 기기"));
+}
+
+/// 서버가 그냥 "나감"이라고 하면 (스스로 나갔거나 폐기된 키) 연결이 살아 있어도 바로 끊는다.
+#[tokio::test]
+async fn only_a_lost_friend_is_kept() {
+    let mut s = Side::new();
+    let (a, b) = (s.connected("가"), s.connected("나"));
+    let order = s.e.order.clone();
+    s.e.on_signaling(left(a, true)).await;
+    assert!(
+        s.log().is_empty(),
+        "통화가 이어져 있으면 아무 말도 하지 않는다"
+    );
+    assert!(s.s(&a).away && !s.e.present.contains(&a));
+    assert_eq!(s.e.order, order, "방장이 바뀌지 않는다");
+    s.e.on_signaling(left(b, false)).await;
+    assert!(s.log().contains(&r#"PeerLeft { name: "나" }"#.into()));
+    assert!(!s.e.sessions.contains_key(&b));
+    // 그 뒤에 스스로 끊으면 바로 사라진다
+    s.hear(a, ControlMessage::Bye).await;
+    assert!(s.e.sessions.is_empty());
+    assert_eq!(s.e.order, [s.e.me]);
+
+    // 아직 이어지지 않았으면 지킬 통화가 없다
+    let c = s.friend("다");
+    s.session(c, false);
+    s.e.on_signaling(left(c, true)).await;
+    assert!(s.e.sessions.is_empty());
+}
+
+/// 조용해진 연결: 서버도 끊겼다고 한 친구는 나간 것으로 하고, 방에 있는 친구와는 새로 잇는다.
+#[tokio::test]
+async fn a_silent_friend_is_let_go_or_called_again() {
+    let mut ids = identities::<3>();
+    ids.sort_by_key(|i| i.public_key());
+    let [small, me, big] = ids;
+    let mut s = Side::with(me, config());
+    let (small, big) = (small.public_key(), big.public_key());
+    let fourth = key();
+    for (name, k) in [("작은", small), ("큰", big), ("간", fourth)] {
+        s.friend_with(name, k);
+        s.session(k, true);
+    }
+    s.e.on_signaling(left(fourth, true)).await;
+    s.e.on_signaling(joined(small)).await;
+    s.e.on_signaling(joined(big)).await;
+    s.signals();
+    s.log();
+
+    // 마지막으로 패킷이 온 때부터 얼마나 지났는지에 따라
+    let heard_at = Instant::now();
+    for k in [small, big, fourth] {
+        let pulse = &mut s.s(&k).pulse;
+        *pulse = Pulse::new(heard_at - Duration::from_secs(2));
+        pulse.read(heard_at - Duration::from_secs(1), 1);
+        pulse.read(heard_at, 51);
+    }
+    let after = |ms| heard_at + Duration::from_millis(ms);
+    s.e.judge_links(after(1400)).await;
+    assert!(s.log().is_empty());
+    s.e.judge_links(after(1600)).await;
+    assert_eq!(s.log(), [r#"PeerLeft { name: "간" }"#]);
+    assert!(!s.e.order.contains(&fourth));
+    // 방에 있으면 와이파이가 바뀌는 시간만큼 더 기다린다
+    s.e.judge_links(after(6400)).await;
+    assert!(s.log().is_empty() && s.signals().is_empty());
+    s.e.judge_links(after(6600)).await;
+    let sent = s.signals();
+    assert!(
+        matches!(&sent[..], [m] if m.to == big && matches!(m.body, SignalBody::Offer { .. })),
+        "키가 작은 쪽인 나만 제안한다: {sent:?}"
+    );
+    assert!(s.s(&small).connected, "상대가 제안하기를 기다린다");
+}
+
+/// 서버에 다시 붙은 친구에게는, 끊겨 있는 동안 보내서 사라진 제안을 다시 보낸다.
+#[tokio::test]
+async fn an_offer_sent_while_the_friend_was_away_is_sent_again() {
+    for offering in [true, false] {
+        let [small, big] = identities();
+        let (me, other) = if offering { (small, big) } else { (big, small) };
+        let mut s = Side::with(me, config());
+        let a = s.friend_with("가", other.public_key());
+        if offering {
+            s.e.connect_to(a).await;
+        } else {
+            s.session(a, false);
+        }
+        let before = s.s(&a).generation;
+        s.signals();
+        s.e.on_signaling(joined(a)).await;
+        assert_eq!(s.signals().len(), usize::from(offering));
+        assert_eq!(s.s(&a).generation != before, offering);
+    }
+}
+
+/// 소리를 계속 넣는다. 그래야 실제 통화처럼 패킷이 끊이지 않는다.
+fn keep_talking(s: &Side) -> JoinHandle<()> {
+    let EngineAudio::Synthetic(source) = &s.e.audio else {
+        panic!("시험은 코드로 소리를 넣는다");
+    };
+    let input = LocalAudio {
+        source: source.clone(),
+    };
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(10));
+        loop {
+            tick.tick().await;
+            if input.push(&[0; 480]).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// 실제 연결로: 서버와만 끊긴 친구와는 통화가 이어지고, 앱이 꺼진 친구는 3초 안에 사라진다 (#236).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_friend_stays_only_while_packets_come() {
+    let mut sides = identities::<2>().map(|i| Side::with(i, config()));
+    let (ka, kb) = (sides[0].e.me, sides[1].e.me);
+    sides[0].friend_with("나", kb);
+    sides[1].friend_with("가", ka);
+    let talking: Vec<_> = sides.iter().map(keep_talking).collect();
+    for (i, k) in [(0, kb), (1, ka)] {
+        sides[i].e.on_signaling(joined(k)).await;
+    }
+    let all = async {
+        while !(sides[0].s(&kb).connected && sides[1].s(&ka).connected) {
+            run_together(&mut sides, Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), all)
+        .await
+        .expect("연결");
+    sides[0].log();
+    sides[0].e.on_signaling(left(kb, true)).await;
+    // run()이 하듯 0.5초마다 본다
+    let until = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < until {
+        sides[0].e.watch_links().await;
+        run_together(&mut sides, WATCH_INTERVAL).await;
+    }
+    assert!(sides[0].e.sessions.contains_key(&kb), "통화가 끊김");
+    assert!(sides[0].log().is_empty());
+
+    // 상대의 앱이 꺼진다
+    let off = Instant::now();
+    for s in sides[1].e.sessions.values() {
+        s.pc.close();
+    }
+    while sides[0].e.sessions.contains_key(&kb) {
+        sides[0].e.watch_links().await;
+        run_together(&mut sides[..1], WATCH_INTERVAL).await;
+        assert!(
+            off.elapsed() < Duration::from_secs(4),
+            "너무 오래 남아 있음"
+        );
+    }
+    talking.iter().for_each(|t| t.abort());
 }
 
 #[tokio::test]
