@@ -366,8 +366,10 @@ async fn the_call_outlives_a_server_restart() {
     let connected = |e: &CallEvent| matches!(e, CallEvent::Connected { .. });
     a.wait("연결", 20, connected).await;
     b.wait("연결", 20, connected).await;
-    a.wait("소리", 10, |e| matches!(e, CallEvent::RemoteAudio { .. }))
-        .await;
+    if a.remote_audio.is_none() {
+        a.wait("소리", 10, |e| matches!(e, CallEvent::RemoteAudio { .. }))
+            .await;
+    }
     let _tone = spawn_tone(&b.handle, 660.0);
 
     server.abort();
