@@ -27,19 +27,20 @@
   for (int i = 0; i < 60; i++) [(i % 3 ? @"화면을 공유하면 친구가 내 화면의 글자를 그대로 읽을 수 있어야 합니다. 1080" : @"Screen sharing should keep small text readable while the page scrolls") drawAtPoint:NSMakePoint(930, 10 + i * 22) withAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:13], NSForegroundColorAttributeName : i % 4 == 1 ? [NSColor systemRedColor] : [NSColor blackColor]}];
 }
 @end
-static void spin(double s) { [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:s]]; }
+static void spin(double s) { NSDate* e = [NSDate dateWithTimeIntervalSinceNow:s]; do { @autoreleasepool { NSEvent* v = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:e inMode:NSDefaultRunLoopMode dequeue:YES]; if (v) [NSApp sendEvent:v]; } } while (e.timeIntervalSinceNow > 0); }
 static double cpu() { rusage u; getrusage(RUSAGE_SELF, &u); return u.ru_utime.tv_sec + u.ru_stime.tv_sec + (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6; }
 @interface Out : NSObject <SCStreamOutput> @property int n; @end
 @implementation Out
 - (void)stream:(SCStream*)s didOutputSampleBuffer:(CMSampleBufferRef)b ofType:(SCStreamOutputType)t { if (CMSampleBufferGetImageBuffer(b)) self.n++; }
 @end
 int main() { @autoreleasepool {
-  [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+  [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular]; [NSApp finishLaunching];
   printf("화면 %lu개, 권한 %d\n", NSScreen.screens.count, CGPreflightScreenCaptureAccess());
   CGVirtualDisplayDescriptor* d = [CGVirtualDisplayDescriptor new]; d.queue = dispatch_get_main_queue(); d.name = @"Retina"; d.maxPixelsWide = 3420; d.maxPixelsHigh = 2224; d.sizeInMillimeters = CGSizeMake(290, 188); d.productID = 0x1234; d.vendorID = 0x3456; d.serialNum = 1;
   CGVirtualDisplay* v = [[CGVirtualDisplay alloc] initWithDescriptor:d];
   CGVirtualDisplaySettings* s = [CGVirtualDisplaySettings new]; s.hiDPI = 1; s.modes = @[ [[CGVirtualDisplayMode alloc] initWithWidth:1710 height:1112 refreshRate:60] ];
   printf("가상 화면 %d id %u\n", [v applySettings:s], v.displayID); spin(3);
+  CGDirectDisplayID ids[8]; uint32_t n = 0; CGGetOnlineDisplayList(8, ids, &n); for (uint32_t i = 0; i < n; i++) { CGRect b = CGDisplayBounds(ids[i]); CGDisplayModeRef m = CGDisplayCopyDisplayMode(ids[i]); printf("  CG %u 켜짐 %d %.0f,%.0f %.0fx%.0f 픽셀 %zu\n", ids[i], CGDisplayIsActive(ids[i]), b.origin.x, b.origin.y, b.size.width, b.size.height, m ? CGDisplayModeGetPixelWidth(m) : 0); }
   NSScreen* scr = nil; for (NSScreen* x in NSScreen.screens) { printf("  %s 배율 %.1f\n", NSStringFromRect(x.frame).UTF8String, x.backingScaleFactor); if ([x.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == v.displayID) scr = x; }
   if (!scr) { puts("가상 화면 없음"); return 1; }
   NSRect fr = scr.frame;
