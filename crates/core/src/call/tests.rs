@@ -1848,6 +1848,60 @@ async fn sharer(my_mbps: Option<u64>) -> (Side, PublicKey, PublicKey) {
     (s, a, b)
 }
 
+/// `k`에게서 소리가 오다가 `heard_at` 뒤로 아무것도 오지 않는 것처럼 만든다.
+fn goes_quiet(s: &mut Side, k: &PublicKey, heard_at: Instant) {
+    let pulse = &mut s.s(k).pulse;
+    *pulse = Pulse::new(heard_at - Duration::from_secs(2));
+    pulse.read(heard_at - Duration::from_secs(1), 1);
+    pulse.read(heard_at, 51);
+}
+
+fn forwarder(s: &Side) -> Option<PublicKey> {
+    s.e.planner.current()?.1.forwarder().copied()
+}
+
+/// 내 화면을 대신 보내던 친구의 인터넷이 끊기면 연결이 실패하기를 기다리지 않고 바꾼다 (#240).
+#[tokio::test]
+async fn a_silent_forwarder_is_replaced_before_the_connection_fails() {
+    let (mut s, a, b) = sharer(Some(4)).await;
+    s.hear(b, uplink(8, UplinkBasis::Measured)).await;
+    s.hear(a, uplink(20, UplinkBasis::Measured)).await;
+    s.e.planner.reset();
+    s.e.replan();
+    assert_eq!(forwarder(&s), Some(a));
+
+    let heard_at = Instant::now();
+    goes_quiet(&mut s, &a, heard_at);
+    goes_quiet(&mut s, &b, heard_at + Duration::from_secs(60));
+    // 1~2초 끊긴 것으로는 바꾸지 않는다
+    s.e.replace_silent_forwarder(heard_at + Duration::from_millis(2400));
+    assert_eq!(forwarder(&s), Some(a));
+    s.e.replace_silent_forwarder(heard_at + Duration::from_millis(2600));
+    assert_eq!(forwarder(&s), Some(b));
+    assert!(s.s(&a).connected, "연결은 돌아올 수 있으므로 그대로 둔다");
+
+    // 막 돌아온 사람에게 바로 다시 맡기지 않는다. 한참 괜찮으면 맡길 수 있다.
+    s.e.planner.reset();
+    s.e.replan();
+    assert_eq!(forwarder(&s), Some(b));
+    s.s(&a).unsteady_until = Some(Instant::now());
+    s.e.planner.reset();
+    s.e.replan();
+    assert_eq!(forwarder(&s), Some(a));
+}
+
+/// 서버가 전달자와 끊겼다고 하면, 앱이 꺼진 것일 수 있으므로 기다리지 않고 바꾼다.
+#[tokio::test]
+async fn a_forwarder_the_server_lost_is_replaced_at_once() {
+    let (mut s, a, b) = sharer(Some(4)).await;
+    s.hear(a, uplink(20, UplinkBasis::Measured)).await;
+    s.hear(b, uplink(8, UplinkBasis::Measured)).await;
+    assert_eq!(forwarder(&s), Some(a));
+    s.e.on_signaling(left(a, true)).await;
+    assert_eq!(forwarder(&s), Some(b));
+    assert!(s.e.sessions.contains_key(&a));
+}
+
 #[tokio::test]
 async fn plan_is_told_to_everyone() {
     let (mut s, a, b) = sharer(Some(4)).await;
