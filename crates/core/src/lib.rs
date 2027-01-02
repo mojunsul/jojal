@@ -27,6 +27,7 @@ pub mod quality;
 pub mod relay;
 pub mod share;
 pub mod share_audio;
+mod shrink;
 pub mod signaling;
 mod tls;
 mod turn;
