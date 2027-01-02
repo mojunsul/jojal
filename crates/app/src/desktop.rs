@@ -97,6 +97,14 @@ fn lock(dir: &Path) -> Result<Option<File>> {
     }
 }
 
+/// 시험용 사람으로 연 창이 있는지. 확인하려고 폴더를 새로 만들지는 않는다.
+pub fn test_people_open(base: &Path) -> bool {
+    (2..=MAX_PERSON).any(|n| {
+        let dir = person_dir(base, n);
+        dir.join("app.lock").exists() && matches!(lock(&dir), Ok(None))
+    })
+}
+
 /// 로그를 터미널에만 낸다 (`--bench`).
 pub fn log_to_terminal() {
     env_logger::Builder::from_env(
@@ -201,6 +209,13 @@ pub fn show_startup_error(home: &Home) {
     }
 }
 
+/// 다른 폴더를 쓰라고 켠 앱이면 다시 열 때도 그 폴더를 쓰게 하는 옵션.
+#[cfg(target_os = "macos")]
+pub fn home_args() -> Vec<std::ffi::OsString> {
+    let mut args = std::env::args_os().skip_while(|a| a != "--home");
+    args.by_ref().take(2).collect()
+}
+
 /// 같은 컴퓨터에서 시험용 사람으로 앱을 하나 더 연다.
 pub fn open_test_person(base: &Path) -> io::Result<()> {
     spawn(&mut test_person_command(&std::env::current_exe()?, base))
@@ -283,6 +298,26 @@ mod tests {
         drop(second);
         assert_eq!(Home::open(base.clone(), true).unwrap().person, 2);
         drop((me, third));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn knows_whether_test_people_are_open() {
+        let base = temp("others");
+        let me = Home::open(base.clone(), false).unwrap();
+        assert!(!test_people_open(&base), "나는 세지 않는다");
+        assert_eq!(
+            fs::read_dir(&base).unwrap().count(),
+            1,
+            "폴더를 만들지 않는다"
+        );
+        let second = Home::open(base.clone(), true).unwrap();
+        let third = Home::open(base.clone(), true).unwrap();
+        drop(second);
+        assert!(test_people_open(&base));
+        drop(third);
+        assert!(!test_people_open(&base), "닫은 창은 세지 않는다");
+        drop(me);
         let _ = fs::remove_dir_all(&base);
     }
 

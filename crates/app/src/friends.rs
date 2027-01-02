@@ -6,13 +6,13 @@ use std::rc::Rc;
 
 use jojal_core::lobby::{IncomingCall, LobbyHandle, LobbyState, Person};
 use jojal_core::PublicKey;
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Global, ModelRc, SharedString, VecModel};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::birds;
-use crate::call::UiCommand;
+use crate::call::{self, UiCommand};
 use crate::talk;
-use crate::{AppWindow, FriendItem, NoticeItem, SentItem};
+use crate::{AppWindow, Birds, FriendItem, NoticeItem, SentItem};
 
 /// 화면에 보여 줄 통화 상황 (친구 옆 단추를 정할 때 쓴다).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -68,10 +68,19 @@ pub fn render(w: &AppWindow, state: &LobbyState, call: &CallView, incoming: &[In
 
     // 새 색은 친구로 추가한 순서로 정하고, 아직 친구가 아닌 사람은 그다음에 정한다.
     // 그래야 요청이 왔다고 친구의 색이 바뀌지 않는다.
-    let others = state.introductions.iter().chain(&state.requests);
+    let others = || state.introductions.iter().chain(&state.requests);
     let mut tags: Vec<String> = state.friends.iter().map(|f| f.tag.to_string()).collect();
-    tags.extend(others.map(|p| p.handle.tag.to_string()));
-    let birds = birds::assign(&tags);
+    tags.extend(others().map(|p| p.handle.tag.to_string()));
+    let mut birds = birds::assign(&tags);
+    // 스스로 고른 사람은 그 색으로 보인다. 정해 준 번호는 그대로 세어야 다른 친구의 색이 바뀌지 않는다.
+    let colors = state.friends.iter().map(|f| f.color);
+    for (bird, color) in birds
+        .iter_mut()
+        .zip(colors.chain(others().map(|p| p.color)))
+    {
+        *bird = color.map_or(*bird, birds::picked);
+    }
+    Birds::get(w).set_me(state.color.map_or(0, birds::picked));
     let (friend_birds, other_birds) = birds.split_at(state.friends.len());
 
     // 켜져 있는 친구를 위로. 이름 순서는 그대로 둔다.
@@ -96,6 +105,7 @@ pub fn render(w: &AppWindow, state: &LobbyState, call: &CallView, incoming: &[In
     let online = friends.iter().filter(|f| f.action != "offline").count();
     w.set_online_count(online as i32);
     w.set_friends(model(friends));
+    call::recolor(w);
 
     w.set_sent(model(
         state
@@ -192,6 +202,13 @@ pub fn wire(window: &AppWindow, lobby: &LobbyHandle, commands: &UnboundedSender<
         }
     });
 
+    let l = lobby.clone();
+    window.on_pick_bird(move |bird| {
+        if let Some(color) = birds::color_of(bird) {
+            l.set_color(color);
+        }
+    });
+
     let weak = window.as_weak();
     let l = lobby.clone();
     window.on_add_friend(move |handle| {
@@ -243,7 +260,9 @@ mod idle;
 #[cfg(test)]
 mod list;
 #[cfg(test)]
-mod tests {
+mod my_bird;
+#[cfg(test)]
+pub mod tests {
     use std::sync::Arc;
 
     use jojal_core::lobby::{FriendStatus, SentStatus};
@@ -288,6 +307,7 @@ mod tests {
             tag: Tag::of(&key),
             online,
             chat: true,
+            color: None,
         }
     }
 
@@ -297,6 +317,7 @@ mod tests {
             key,
             handle: Handle::of(&key, name).unwrap(),
             introduced_by: by.map(Into::into),
+            color: None,
         }
     }
 

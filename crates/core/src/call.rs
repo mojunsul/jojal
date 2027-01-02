@@ -372,6 +372,7 @@ impl CallHandle {
             .send(Command::AddFriend(Friend {
                 name: name.to_owned(),
                 key,
+                color: None,
             }))
             .map_err(|_| anyhow!("통화가 이미 끝남"))
     }

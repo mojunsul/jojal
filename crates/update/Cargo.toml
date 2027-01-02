@@ -1,0 +1,34 @@
+[package]
+name = "jojal-update"
+description = "Jojal 업데이트: 새 버전을 확인하고, 받아서, 쓰던 앱과 바꾼다"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23"
+log = "0.4"
+# 서명 확인과 SHA-256. rustls가 이미 쓰는 것과 같은 판이다.
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 릴리스에서 파일을 받는다. TLS는 앱이 이미 쓰는 rustls와 webpki-roots로 한다.
+# ureq의 "rustls" 기능은 aws-lc-rs를 끌어와서(C 빌드, 앱 크기) 쓰지 않고, 암호 계산을 직접 ring으로 정한다.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+# 쓰던 앱과 새 앱의 자리를 한 번에 맞바꾸는 macOS 함수를 부르려면 unsafe가 필요하다.
+# 워크스페이스의 금지(forbid) 대신 deny를 쓰고, 그 함수를 부르는 곳에서만 허용한다.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

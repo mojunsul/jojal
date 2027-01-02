@@ -372,6 +372,7 @@ fn lobby_envelope(from: &Identity, to: &Identity) -> Envelope {
         sent_at_ms: 0,
         body: LobbyBody::FriendRequest {
             nickname: "가".into(),
+            color: None,
         },
     }
     .seal(from)

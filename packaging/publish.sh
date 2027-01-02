@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # CI: 앱 묶기가 만든 설치 파일을 릴리스에 올린다. 받는 사람이 늘 다 갖춰진 릴리스를 보게, 새 파일이 다 올라간 다음에 옛 파일을 지운다.
-#   GH_REPO=… GITHUB_SHA=… TAG=… MAC_SIGNATURE=… packaging/publish.sh <설치 파일이 든 폴더>
+#   GH_REPO=… GITHUB_SHA=… TAG=… MAC_SIGNATURE=… MAC_SIGNING_KEY=… JOJAL_BUILT=… JOJAL_BUILD=… packaging/publish.sh <설치 파일이 든 폴더>
 # 시험은 test-publish.sh가 한다.
 set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
 cd "$1"
 files=(Jojal-mac.dmg Jojal-windows-setup.exe)
 title="Jojal 앱 (시험판)"
@@ -10,6 +11,9 @@ title="Jojal 앱 (시험판)"
 # 하나라도 없으면 여기서 멈춘다.
 sha256sum "${files[@]}" | tee SHA256SUMS.txt
 files+=(SHA256SUMS.txt)
+# 앱이 새 버전을 알아보는 안내. 서명할 수 없거나 앱에 든 공개키와 맞지 않으면 여기서 멈춘다.
+python3 "$here/update-notice.py" . "$JOJAL_BUILT" "$JOJAL_BUILD" > update.json
+unset MAC_SIGNING_KEY
 
 notes=$(mktemp)
 trap 'rm -f "$notes"' EXIT
@@ -23,6 +27,8 @@ Mac 서명: ${MAC_SIGNATURE:-알 수 없음}
 
 처음 여는 방법: [README의 "앱 받아서 열기"](https://github.com/$GH_REPO#앱-받아서-열기-mac-windows)
 
+\`update.json\`은 앱이 새 버전을 확인할 때 읽는 파일이라 받지 않아도 됩니다.
+
 SHA-256 (받은 파일이 여기 올린 그대로인지 확인할 때)
 \`\`\`
 $(cat SHA256SUMS.txt)
@@ -33,6 +39,9 @@ if ! gh release view "$TAG" >/dev/null 2>&1; then
   gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --latest=false --title "$title" --notes-file "$notes"
 fi
 gh release upload "$TAG" "${files[@]}" --clobber
+# 안내는 맨 마지막에 올린다. 그전까지 앱은 옛 안내와 새 파일이 다른 것을 알아보고 바꾸지 않는다.
+gh release upload "$TAG" update.json --clobber
+files+=(update.json)
 gh release edit "$TAG" --title "$title" --notes-file "$notes"
 
 # 이번에 올리지 않은 파일(예전에 올리던 .zip)은 뺀다.

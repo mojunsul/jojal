@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::color::{self, Color};
 use crate::envelope::{Envelope, EnvelopeError, MAX_CLOCK_SKEW_MS};
 use crate::identity::{Identity, PublicKey};
 
@@ -44,9 +45,25 @@ pub enum LobbyBody {
         /// 받아도 무시한다.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         chat: bool,
+        /// 내 새의 색. 고르지 않았으면 보내지 않는다. 이 기능이 없는 옛 앱도 보내지 않고, 받아도 무시한다.
+        #[serde(
+            default,
+            deserialize_with = "color::or_none",
+            skip_serializing_if = "Option::is_none"
+        )]
+        color: Option<Color>,
     },
     /// 친구가 되고 싶음
-    FriendRequest { nickname: String },
+    FriendRequest {
+        nickname: String,
+        /// [`Self::Presence`]의 것과 같다
+        #[serde(
+            default,
+            deserialize_with = "color::or_none",
+            skip_serializing_if = "Option::is_none"
+        )]
+        color: Option<Color>,
+    },
     /// 친구 요청을 받아들임
     FriendAccept { nickname: String },
     /// 이 방으로 와 달라는 전화. 받을 때까지 몇 초마다 다시 보낸다.
@@ -64,7 +81,17 @@ pub enum LobbyBody {
     /// 전화에 대한 답
     RingReply { call: String, answer: RingAnswer },
     /// 같은 통화에 있는 내 친구를 소개함. 받은 쪽이 원할 때만 친구 요청으로 이어진다.
-    Introduce { key: PublicKey, nickname: String },
+    Introduce {
+        key: PublicKey,
+        nickname: String,
+        /// 소개하는 친구의 새의 색
+        #[serde(
+            default,
+            deserialize_with = "color::or_none",
+            skip_serializing_if = "Option::is_none"
+        )]
+        color: Option<Color>,
+    },
     /// 보낼 말이 있으니 이 방에서 직접 이어 달라. 말의 내용은 여기 넣지 않는다.
     /// `Presence`에서 `chat`이라고 알린 친구에게만 보낸다 (옛 앱은 이 메시지를 읽지 못한다).
     Chat { room: String },
@@ -185,6 +212,7 @@ mod tests {
             sent_at_ms: at,
             body: LobbyBody::FriendRequest {
                 nickname: "가".into(),
+                color: None,
             },
         }
     }
@@ -318,6 +346,7 @@ mod tests {
             online: true,
             reply: true,
             chat: true,
+            color: Some(Color([0x6F, 0xA6, 0xCC])),
         };
         let read: Old = serde_json::from_str(&serde_json::to_string(&ours).unwrap()).unwrap();
         let (nickname, online, reply) = ("가".to_owned(), true, true);
@@ -332,9 +361,23 @@ mod tests {
     }
 
     #[test]
+    fn a_strange_color_does_not_lose_the_message() {
+        let text = r#"{"kind":"presence","nickname":"가","online":true,"reply":true,"chat":true,"color":"red; }"}"#;
+        let want = LobbyBody::Presence {
+            nickname: "가".into(),
+            online: true,
+            reply: true,
+            chat: true,
+            color: None,
+        };
+        assert_eq!(serde_json::from_str::<LobbyBody>(text).unwrap(), want);
+    }
+
+    #[test]
     fn lobby_messages_keep_their_json_names() {
         let key = Identity::generate().unwrap().public_key();
         let n = || "가".to_owned();
+        let sky = Some(Color([0x6F, 0xA6, 0xCC]));
         for (body, want) in [
             (
                 LobbyBody::Presence {
@@ -342,6 +385,7 @@ mod tests {
                     online: true,
                     reply: false,
                     chat: false,
+                    color: None,
                 },
                 serde_json::json!({"kind": "presence", "nickname": "가", "online": true, "reply": false}),
             ),
@@ -351,16 +395,27 @@ mod tests {
                     online: true,
                     reply: false,
                     chat: true,
+                    color: sky,
                 },
-                serde_json::json!({"kind": "presence", "nickname": "가", "online": true, "reply": false, "chat": true}),
+                serde_json::json!({"kind": "presence", "nickname": "가", "online": true, "reply": false, "chat": true, "color": "#6FA6CC"}),
             ),
             (
                 LobbyBody::Chat { room: "r".into() },
                 serde_json::json!({"kind": "chat", "room": "r"}),
             ),
             (
-                LobbyBody::FriendRequest { nickname: n() },
+                LobbyBody::FriendRequest {
+                    nickname: n(),
+                    color: None,
+                },
                 serde_json::json!({"kind": "friend_request", "nickname": "가"}),
+            ),
+            (
+                LobbyBody::FriendRequest {
+                    nickname: n(),
+                    color: sky,
+                },
+                serde_json::json!({"kind": "friend_request", "nickname": "가", "color": "#6FA6CC"}),
             ),
             (
                 LobbyBody::FriendAccept { nickname: n() },
@@ -387,8 +442,20 @@ mod tests {
                 serde_json::json!({"kind": "ring_reply", "call": "c", "answer": "busy"}),
             ),
             (
-                LobbyBody::Introduce { key, nickname: n() },
+                LobbyBody::Introduce {
+                    key,
+                    nickname: n(),
+                    color: None,
+                },
                 serde_json::json!({"kind": "introduce", "key": key.to_string(), "nickname": "가"}),
+            ),
+            (
+                LobbyBody::Introduce {
+                    key,
+                    nickname: n(),
+                    color: sky,
+                },
+                serde_json::json!({"kind": "introduce", "key": key.to_string(), "nickname": "가", "color": "#6FA6CC"}),
             ),
         ] {
             assert_eq!(serde_json::to_value(&body).unwrap(), want);

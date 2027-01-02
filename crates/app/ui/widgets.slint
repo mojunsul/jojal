@@ -166,6 +166,8 @@ export component Field inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> read-only;
     callback accepted(string);
+    // 사람이 글을 고쳤을 때
+    callback edited(string);
 
     height: 26px;
     horizontal-stretch: 1;
@@ -218,6 +220,7 @@ export component Field inherits Rectangle {
             accessible-value <=> self.text;
             cursor-position-changed(p) => { self.cursor-x = p.x; }
             accepted => { root.accepted(self.text); }
+            edited => { root.edited(self.text); }
         }
     }
 

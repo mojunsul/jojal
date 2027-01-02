@@ -38,6 +38,7 @@ mod talk;
 mod testing;
 mod theme;
 mod toast;
+mod update;
 mod video;
 
 use std::cell::RefCell;
@@ -119,6 +120,10 @@ struct Args {
     /// 영상을 어디에 그리며 잴지. 고르지 않으면 정보 창의 "재기"와 같은 자리다
     #[arg(long, value_enum, requires = "bench")]
     view: Option<View>,
+
+    /// CI가 업데이트를 시험할 때 릴리스 대신 볼 이 컴퓨터의 주소
+    #[arg(long, hide = true, value_parser = jojal_update::loopback)]
+    update_from: Option<String>,
 
     /// 측정 결과를 JSON 파일로도 저장한다
     #[arg(long)]
@@ -432,6 +437,8 @@ fn run(args: Args, home: &Home) -> Result<i32> {
             },
         );
     }
+
+    update::prepare(&window, home, args.update_from.clone());
 
     if args.bench {
         return run_bench(&window, &args, renderer_label, stats, runner);

@@ -39,6 +39,7 @@ fn friend(name: &str, key: PublicKey, online: bool) -> FriendStatus {
         tag: Tag::of(&key),
         online,
         chat: online,
+        color: None,
     }
 }
 
@@ -523,10 +524,15 @@ fn half_written_words_stay_with_the_friend_they_are_for() {
         find(&b.w, "나래 대화").invoke_accessible_default_action();
         assert_eq!(field(&b), "");
         b.wait("열림", |w| !w.get_talk_more());
+        assert!(
+            is_writing(&b.w),
+            "다른 친구에게 쓰던 글도 앱을 닫으면 사라진다"
+        );
         b.open("가온");
         assert_eq!(field(&b), "가온에게 쓰던 글");
         find(&b.w, "친구들 보기").invoke_accessible_default_action();
         pump();
+        assert!(is_writing(&b.w));
         b.open("가온");
         assert_eq!(field(&b), "가온에게 쓰던 글");
         press(&b.w, Key::Return);
@@ -535,6 +541,7 @@ fn half_written_words_stay_with_the_friend_they_are_for() {
         b.open("나래");
         b.open("가온");
         assert_eq!(field(&b), "", "보낸 글은 돌아오지 않는다");
+        assert!(!is_writing(&b.w));
     });
 }
 
@@ -850,5 +857,20 @@ fn older_words_join_the_ones_already_shown() {
         let first = b.lines().iter().filter(|l| l.first).count();
         let days = b.lines().iter().filter(|l| !l.day.is_empty()).count();
         assert_eq!((first, days), (1, 1));
+    });
+}
+
+/// 친구가 색을 바꾸면 열어 둔 대화의 새도 바뀐다 (이슈 #233).
+#[test]
+fn a_friend_changes_color_while_i_read() {
+    on_ui(|| {
+        let mut b = Bench::with_past(3, 0);
+        b.open("가온");
+        assert!(b.lines().iter().all(|l| (1..=10).contains(&l.bird)));
+        let red = jojal_core::Color([200, 80, 60]);
+        b.state.friends[0].color = Some(red);
+        b.show_state();
+        let birds: Vec<i32> = b.lines().iter().map(|l| l.bird).collect();
+        assert_eq!(birds, [crate::birds::picked(red); 3]);
     });
 }

@@ -334,3 +334,99 @@ fn the_title_says_who_is_here() {
     assert_eq!(of(false, &["민재"], &["지우"]), "2명과 연결 중");
     assert_eq!(of(false, &[], &[]), "통화를 시작하고 있어요");
 }
+
+/// 바탕과 같은 색을 고른 새도 몸의 테두리가 보인다 (이슈 #233).
+#[test]
+fn a_bird_like_its_background_still_has_an_edge() {
+    use crate::testing::color_at;
+    use crate::{Birds, Theme, ThemeMode};
+    use slint::Global;
+    on_ui(|| {
+        for (mode, id) in [ThemeMode::Light, ThemeMode::Dark].iter().flat_map(|mode| {
+            ["Perch::bird", "Idle::waiting", "Bird::sitting"].map(|id| (*mode, id))
+        }) {
+            let busy = id == "Perch::bird";
+            let w = window();
+            let theme = Theme::get(&w);
+            theme.set_mode(mode);
+            let ground = if busy {
+                theme.get_sky()
+            } else {
+                theme.get_win()
+            };
+            let line = if busy {
+                theme.get_wire()
+            } else {
+                slint::Color::default()
+            };
+            let same = crate::birds::picked(jojal_core::Color([
+                ground.red(),
+                ground.green(),
+                ground.blue(),
+            ]));
+            if busy {
+                w.set_call_phase("in-call".into());
+                with_peers(&w, |m| m.push(person("가온", same)));
+                refresh_connected(&w);
+            } else if id == "Bird::sitting" {
+                let mut s = crate::testing::state(&crate::testing::key());
+                s.friends = vec![crate::friends::tests::friend("가온", true)];
+                s.friends[0].color = crate::birds::color_of(same);
+                crate::friends::render(&w, &s, &Default::default(), &[]);
+            } else {
+                // 아무도 없으면 내 새가 기다린다
+                Birds::get(&w).set_me(same);
+            }
+            w.show().unwrap();
+            pump();
+            let bird = ElementHandle::find_by_element_id(&w, id).next().unwrap();
+            let (x, y, width, height) = area(&bird);
+            // 정수리 위에서 아래로 내려오며 바탕과 다른 색을 찾는다
+            let edge = (0..(height * 0.25) as i32)
+                .map(|d| color_at(&w, x + width * 0.55, y + d as f32))
+                .map(|(r, g, b)| slint::Color::from_rgb_u8(r, g, b))
+                .max_by_key(|c| (i32::from(c.red()) - i32::from(ground.red())).abs())
+                .unwrap();
+            let far = (i32::from(edge.red()) - i32::from(ground.red())).abs();
+            assert!(far > 30, "{mode:?} {id}: {edge:?}");
+            if busy {
+                let near = (i32::from(edge.red()) - i32::from(line.red())).abs();
+                assert!(near < 30, "{mode:?}: 전깃줄과 같은 색 {edge:?}");
+            }
+            w.hide().unwrap();
+        }
+    });
+}
+
+/// 통화 중에 친구가 색을 바꾸면 줄에 앉은 새와 지난 채팅의 새도 바뀐다 (이슈 #233).
+#[test]
+fn a_friend_changes_color_during_a_call() {
+    use crate::friends::{self, CallView};
+    use crate::testing::{key, state};
+    on_ui(|| {
+        let w = window();
+        let mut s = state(&key());
+        s.friends = vec![
+            crate::friends::tests::friend("가온", true),
+            crate::friends::tests::friend("나래", true),
+        ];
+        friends::render(&w, &s, &CallView::default(), &[]);
+        w.set_call_phase("in-call".into());
+        upsert_peer(&w, "가온", "", true);
+        show_ringing(&w, &["나래".to_owned()]);
+        push_chat(&w, "가온", "안녕", false);
+        // 나와 친구의 닉네임이 같아도 내 말의 새는 내 새다
+        push_chat(&w, "가온", "응", true);
+        let red = jojal_core::Color([200, 80, 60]);
+        for f in &mut s.friends {
+            f.color = Some(red);
+        }
+        friends::render(&w, &s, &CallView::default(), &[]);
+        let want = crate::birds::picked(red);
+        assert_eq!(w.get_peers().row_data(0).unwrap().bird, want);
+        assert_eq!(w.get_ringing().row_data(0).unwrap().bird, want);
+        let chat: Vec<i32> = w.get_chat().iter().map(|l| l.bird).collect();
+        assert_eq!(chat, [want, 0]);
+        assert!(w.get_peers().row_data(0).unwrap().connected);
+    });
+}
