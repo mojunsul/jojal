@@ -291,24 +291,24 @@ async fn a_face_goes_only_to_those_who_ask_and_as_large_as_they_ask() {
     me.hear(a, want(360)).await;
     assert_eq!(me.face_to(&a), None, "켜기 전에는 보내지 않는다");
     me.turn_camera_on(1280, 720);
-    assert_eq!(me.face_to(&a), Some((2.0, 500_000)));
+    assert_eq!(me.face_to(&a), Some((2.0, 800_000)));
     assert_eq!(me.face_to(&b), None, "부탁하지 않은 친구에게는 가지 않는다");
     me.hear(b, want(720)).await;
-    assert_eq!(me.face_to(&b), Some((1.0, 1_500_000)));
+    assert_eq!(me.face_to(&b), Some((1.0, 2_500_000)));
     me.hear(a, want(180)).await;
     assert_eq!(me.face_to(&a), Some((4.0, 150_000)));
     me.hear(a, want(u32::MAX)).await;
-    assert_eq!(me.face_to(&a), Some((1.0, 1_500_000)));
+    assert_eq!(me.face_to(&a), Some((1.0, 2_500_000)));
     me.hear(a, want(0)).await;
     assert_eq!(me.face_to(&a), None, "보지 않으면 멈춘다");
     assert_eq!(me.e.camera_bps(&a), 0);
-    assert_eq!(me.e.camera_bps(&b), 1_500_000);
+    assert_eq!(me.e.camera_bps(&b), 2_500_000);
 
     // 작은 카메라는 키우지 않는다
     me.turn_camera_on(640, 480);
     me.hear(b, want(180)).await;
     me.hear(b, want(720)).await;
-    assert_eq!(me.face_to(&b), Some((1.0, 1_500_000)));
+    assert_eq!(me.face_to(&b), Some((1.0, 2_500_000)));
     me.hear(b, want(360)).await;
     let (scale, _) = me.face_to(&b).unwrap();
     assert!((scale - 480.0 / 360.0).abs() < 1e-9, "{scale}");
@@ -350,17 +350,17 @@ async fn more_viewers_share_the_same_total() {
     for k in friends {
         assert_eq!(
             me.face_to(&k),
-            Some((1.0, 1_200_000)),
+            Some((1.0, 2_000_000)),
             "먼저 부탁한 사람도 줄인다"
         );
     }
     // 한 명이 보지 않거나 나가면 다시 커진다
     me.hear(friends[4], want(0)).await;
-    assert_eq!(me.face_to(&friends[0]), Some((1.0, 1_500_000)));
+    assert_eq!(me.face_to(&friends[0]), Some((1.0, 2_500_000)));
     me.hear(friends[4], want(720)).await;
     me.e.teardown(&friends[4]);
     for k in &friends[..4] {
-        assert_eq!(me.face_to(k), Some((1.0, 1_500_000)));
+        assert_eq!(me.face_to(k), Some((1.0, 2_500_000)));
     }
 }
 
@@ -379,7 +379,7 @@ async fn sharing_a_screen_comes_before_the_face() {
     assert_eq!(me.face_to(&a), Some((2.0, 500_000)));
     me.e.on_camera_room(a, 2e6);
     me.e.on_share_changed(false, None);
-    assert_eq!(me.face_to(&a), Some((1.0, 1_500_000)));
+    assert_eq!(me.face_to(&a), Some((1.0, 2_500_000)));
     me.e.on_share_changed(true, None);
     assert_eq!(
         me.face_to(&a),
@@ -448,7 +448,7 @@ async fn the_home_server_gets_a_small_face() {
     me.e.on_route_changed(a, true);
     assert_eq!(me.face_to(&a), Some((2.0, 500_000)));
     me.e.on_route_changed(a, false);
-    assert_eq!(me.face_to(&a), Some((1.0, 1_500_000)));
+    assert_eq!(me.face_to(&a), Some((1.0, 2_500_000)));
 }
 
 #[tokio::test]
@@ -536,8 +536,31 @@ async fn a_new_face_starts_at_a_good_bitrate() {
     assert!(starts(&mut me).is_empty(), "줄일 때는 그대로");
     me.hear(b, want(180)).await;
     assert_eq!(starts(&mut me), [(b, 150_000)]);
+    me.hear(b, want(540)).await;
+    assert_eq!(starts(&mut me), [(b, 900_000)]);
+    me.hear(b, want(180)).await;
+    // 업로드를 알면 보는 사람과 나눈 몫만큼 바로 올린다
+    me.e.uplink = UplinkMeter::new(Some(4_000_000));
+    me.hear(a, want(720)).await;
+    assert_eq!(starts(&mut me), [(a, 2_000_000)]);
+    me.hear(a, want(360)).await;
+    me.e.uplink = UplinkMeter::new(Some(20_000_000));
+    me.hear(a, want(720)).await;
+    assert_eq!(starts(&mut me), [(a, 2_500_000)]);
     // 화면을 공유하는 동안에는 화면이 정한 대로
     me.e.on_share_changed(true, None);
     me.hear(b, want(360)).await;
     assert!(starts(&mut me).is_empty());
+}
+
+#[tokio::test]
+async fn a_full_call_starts_gently() {
+    let (mut me, friends) = meet::<7>().await;
+    me.turn_camera_on(1280, 720);
+    for k in friends {
+        me.hear(k, want(720)).await;
+    }
+    let starts = me.e.camera_starts.lock().unwrap().clone();
+    // 처음에는 모두 합쳐 6Mbps까지만 건다
+    assert_eq!(starts.last(), Some(&(friends[6], 857_142)));
 }
