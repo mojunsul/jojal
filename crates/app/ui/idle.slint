@@ -9,6 +9,8 @@ import { FriendItem } from "data.slint";
 
 component Bird inherits Rectangle {
     in property <int> bird;
+    // 전깃줄의 색
+    in property <color> ink;
     in property <string> name;
     in property <length> size;
     // 발이 닿을 높이
@@ -23,7 +25,7 @@ component Bird inherits Rectangle {
         mouse-cursor: pointer;
         clicked => { root.talk(); }
         Image {
-            source: Birds.perch(root.bird, Theme.dark);
+            source: Birds.perch(root.bird, Theme.dark, Theme.win, root.ink);
             width: root.size;
             height: root.size * 1.02;
             x: (parent.width - self.width) / 2 - root.size * 0.02;
@@ -86,6 +88,7 @@ export component Idle inherits Wire {
         accessible-role: list-item;
         accessible-label: self.friend.name;
         bird: self.friend.bird;
+        ink: root.ink;
         name: self.friend.name;
         size: root.size;
         wire-y: root.wire-at(i);
@@ -96,8 +99,8 @@ export component Idle inherits Wire {
         talk => { root.talk(self.friend.name); }
     }
     // 아무도 없으면 내 새가 기다린다.
-    if root.online == 0: Image {
-        source: Birds.perch(0, Theme.dark);
+    if root.online == 0: waiting := Image {
+        source: Birds.perch(Birds.me, Theme.dark, Theme.win, root.ink);
         width: root.size;
         height: root.size * 1.02;
         x: (parent.width - self.width) / 2 - root.size * 0.02;

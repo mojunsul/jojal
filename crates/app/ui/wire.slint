@@ -71,7 +71,7 @@ component Perch inherits Rectangle {
 
     over := TouchArea {
         bird := Image {
-            source: Birds.perch(root.person.bird, false);
+            source: Birds.perch(root.person.bird, false, Theme.sky, Theme.wire);
             width: root.size;
             height: root.size * 1.02;
             x: (parent.width - self.width) / 2 - root.size * 0.02;

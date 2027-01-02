@@ -1,0 +1,389 @@
+// 내 새의 색 고르기: 준비된 색 열두 가지와, 팔레트와 색상 코드로 직접 고르기 (이슈 #233).
+
+import { Theme } from "theme.slint";
+import { Birds, Head } from "birds.slint";
+import { Field, FocusRing, Icon, Sheet } from "widgets.slint";
+
+// 팔레트와 색 막대에서 지금 자리를 보여 주는 동그라미
+component Knob inherits Rectangle {
+    in property <color> tint;
+    width: 17px;
+    height: 17px;
+    border-radius: 8.5px;
+    background: #00000055;
+    Rectangle {
+        width: 15px;
+        height: 15px;
+        border-radius: 7.5px;
+        background: #ffffff;
+    }
+    Rectangle {
+        width: 10px;
+        height: 10px;
+        border-radius: 5px;
+        background: root.tint;
+    }
+}
+
+// 누르거나 끌어서, 또는 방향키로 한 자리를 고르는 칸. 자리는 0부터 1까지다.
+component Dragged inherits Rectangle {
+    in property <float> x-at;
+    in property <float> y-at;
+    // 방향키 한 번에 옮길 만큼
+    in property <float> step: 0.05;
+    // 끄는 동안 자꾸 불린다
+    callback moved(float, float);
+    // 손을 뗐거나 방향키를 눌렀다
+    callback settled();
+    private property <bool> by-keyboard;
+
+    public function nudge(x: float, y: float) {
+        root.moved(clamp(root.x-at + x * root.step, 0, 1), clamp(root.y-at + y * root.step, 0, 1));
+        root.settled();
+    }
+    forward-focus: keys;
+    @children
+    if root.by-keyboard && keys.has-focus: FocusRing { radius: root.border-radius; }
+    keys := FocusScope {
+        focus-on-click: false;
+        focus-gained(why) => { root.by-keyboard = why == FocusReason.tab-navigation; }
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow {
+                root.nudge(-1, 0);
+            } else if e.text == Key.RightArrow {
+                root.nudge(1, 0);
+            } else if e.text == Key.UpArrow {
+                root.nudge(0, -1);
+            } else if e.text == Key.DownArrow {
+                root.nudge(0, 1);
+            } else {
+                return reject;
+            }
+            accept
+        }
+        area := TouchArea {
+            function follow() {
+                root.moved(clamp(self.mouse-x / self.width, 0, 1), clamp(self.mouse-y / self.height, 0, 1));
+            }
+            pointer-event(e) => {
+                if e.button == PointerEventButton.left {
+                    if e.kind == PointerEventKind.down {
+                        self.follow();
+                    } else if e.kind == PointerEventKind.up {
+                        root.settled();
+                    }
+                }
+            }
+            moved => { self.follow(); }
+        }
+    }
+}
+
+// 준비된 색들. 키보드로는 방향키로 옮겨 다닌다.
+component Swatches inherits Rectangle {
+    in property <int> chosen;
+    callback picked(int);
+    private property <[{name: string, tint: color}]> ready: [
+        { name: "숯색", tint: #33383A },
+        { name: "갈색", tint: #7A4528 },
+        { name: "벽돌색", tint: #A24F31 },
+        { name: "황토색", tint: #A06E22 },
+        { name: "노랑", tint: #E2B93B },
+        { name: "올리브색", tint: #6A7034 },
+        { name: "청록", tint: #2E6B67 },
+        { name: "하늘색", tint: #6FA6CC },
+        { name: "남색", tint: #46617A },
+        { name: "보라", tint: #7C5A86 },
+        { name: "분홍", tint: #D98C9F },
+        { name: "자주", tint: #8A4A5C },
+    ];
+    private property <length> cell: 30px;
+    private property <length> gap: (root.width - 6px - 6 * root.cell) / 5;
+    // 키보드로 마지막에 고른 자리
+    private property <int> at: -1;
+
+    function go(by: int) {
+        // 직접 고른 색에서 오면 첫 색부터 시작한다.
+        let now = root.at >= 0 && Birds.of(root.ready[root.at].tint) == root.chosen ? root.at : -1;
+        let to = now < 0 ? 0 : now + by;
+        if to >= 0 && to < root.ready.length && to != now {
+            root.choose(to);
+        }
+    }
+    function choose(i: int) {
+        root.at = i;
+        root.picked(Birds.of(root.ready[i].tint));
+    }
+
+    height: 2 * root.cell + 12px;
+    accessible-role: radio-group;
+    accessible-label: "준비된 색";
+    if focus.has-focus: FocusRing { }
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == Key.LeftArrow { root.go(-1); return accept; }
+            if e.text == Key.RightArrow { root.go(1); return accept; }
+            if e.text == Key.UpArrow { root.go(-6); return accept; }
+            if e.text == Key.DownArrow { root.go(6); return accept; }
+            reject
+        }
+        for color[i] in root.ready: Rectangle {
+            property <bool> on: Birds.of(color.tint) == root.chosen;
+            // 열 때 이미 고른 색이면 방향키가 거기서 시작한다.
+            init => { if self.on { root.at = i; } }
+            x: 3px + mod(i, 6) * (root.cell + root.gap);
+            y: floor(i / 6) * (root.cell + 12px);
+            width: root.cell;
+            height: root.cell;
+            accessible-role: radio-button;
+            accessible-label: color.name;
+            accessible-checkable: true;
+            accessible-checked: self.on;
+            accessible-action-default => { root.choose(i); }
+            Rectangle {
+                width: root.cell + 8px;
+                height: self.width;
+                border-radius: self.width / 2;
+                border-width: 2px;
+                border-color: parent.on ? Theme.ink : area.has-hover ? Theme.ctl-line : transparent;
+            }
+            Head {
+                bird: Birds.of(color.tint);
+                width: root.cell;
+            }
+            area := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.choose(i); }
+            }
+        }
+    }
+}
+
+export component MyBird inherits Sheet {
+    // 고른 새 번호
+    callback picked(int);
+
+    // 이 창이 지금 보여 주는 새. 끄는 동안에는 아직 고르지 않은 색이다.
+    private property <int> shown;
+    // 직접 고르기를 펼쳤는지
+    in-out property <bool> custom;
+    private property <bool> unread;
+    // 팔레트의 자리. 회색이나 검정에서는 색 방향을 알 수 없으므로 번호와 따로 기억한다.
+    private property <float> hue;
+    private property <float> depth;
+    private property <float> light;
+    private property <string> typed;
+
+    function show(bird: int) {
+        root.shown = bird;
+        root.unread = false;
+        // 치던 글이 같은 색이면 그대로 둔다.
+        if root.typed == "" || Birds.read(root.typed) != bird {
+            root.typed = Birds.code(Birds.color(bird));
+        }
+    }
+    // 번호의 색에 팔레트의 자리를 맞춘다.
+    function aim(bird: int) {
+        let to = Birds.color(bird).to-hsv();
+        root.light = to.value;
+        if to.value > 0 { root.depth = to.saturation; }
+        if to.value > 0 && to.saturation > 0 { root.hue = to.hue / 360; }
+        root.show(bird);
+    }
+    function choose(bird: int) {
+        root.aim(bird);
+        root.picked(bird);
+    }
+    function mix(hue: float, depth: float, light: float) {
+        root.hue = hue;
+        root.depth = depth;
+        root.light = light;
+        root.show(Birds.of(Colors.hsv(hue * 360, depth, light)));
+    }
+    // 여섯 자리를 다 쳤으면 바로 바꾼다. 세 자리는 여섯 자리를 치는 중일 수 있어 기다린다.
+    function read(whole: bool) {
+        let bird = Birds.read(root.typed);
+        root.unread = whole && bird == 0;
+        if bird != 0 && (whole || root.typed.character-count >= 6) {
+            if bird != root.shown { root.choose(bird); }
+            if whole { root.typed = Birds.code(Birds.color(bird)); }
+        }
+    }
+
+    at-x: 14px;
+    // 창이 작으면 위로 올린다.
+    at-y: max(12px, min(84px, self.height - self.panel-height - 12px));
+    init => { root.aim(Birds.me); }
+
+    HorizontalLayout {
+        Text {
+            text: "내 새";
+            color: Theme.ink;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            text: Birds.me == 0 ? "고르면 친구에게도 그 색으로 보여요." : "친구에게도 이 색으로 보여요.";
+            color: Theme.sub;
+            font-size: Theme.small;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+    }
+    // 통화 화면에서 보이는 모습. 창이 작아서 다 안 들어가면 뺀다.
+    if !root.custom || root.height >= 510px: VerticalLayout {
+        padding-top: 8px;
+        Rectangle {
+            height: 104px;
+            border-radius: 8px;
+            background: Theme.sky;
+            clip: true;
+            Path {
+                x: -10px;
+                width: parent.width + 20px;
+                height: 100%;
+                viewbox-width: self.width / 1px;
+                viewbox-height: self.height / 1px;
+                stroke: Theme.wire;
+                stroke-width: 3px;
+                MoveTo { x: 0; y: 83; }
+                QuadraticTo {
+                    control-x: parent.width / 2px;
+                    control-y: 91;
+                    x: parent.width / 1px;
+                    y: 83;
+                }
+            }
+            preview := Image {
+                source: Birds.perch(root.shown, false, Theme.sky, Theme.wire);
+                width: 80px;
+                height: 80px * 1.02;
+                x: (parent.width - self.width) / 2 - 2px;
+                y: 88px - self.height;
+            }
+        }
+    }
+    Rectangle { height: 14px; }
+    Swatches {
+        chosen: root.shown;
+        picked(bird) => { root.choose(bird); }
+    }
+    Rectangle { height: 14px; }
+    opener := Rectangle {
+        height: 28px;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.ctl-line;
+        background: Theme.ctl;
+        accessible-role: button;
+        accessible-label: "직접 고르기";
+        accessible-expandable: true;
+        accessible-expanded: root.custom;
+        accessible-action-default => { root.custom = !root.custom; }
+        Rectangle {
+            border-radius: 6px;
+            background: Theme.dark ? #ffffff : #000000;
+            opacity: press.has-hover ? 0.07 : 0;
+        }
+        Text {
+            text: "직접 고르기";
+            color: Theme.ink;
+            font-size: Theme.button;
+            font-weight: 500;
+        }
+        Icon {
+            x: parent.width - 24px;
+            source: @image-url("icons/chevron.svg");
+            tint: Theme.sub;
+            width: 12px;
+            transform-rotation: root.custom ? 180deg : 0deg;
+        }
+        if open-keys.has-focus: FocusRing { }
+        open-keys := FocusScope {
+            focus-on-click: false;
+            key-pressed(e) => {
+                if e.text == " " || e.text == Key.Return {
+                    root.custom = !root.custom;
+                    return accept;
+                }
+                reject
+            }
+            press := TouchArea { clicked => { root.custom = !root.custom; } }
+        }
+    }
+    if root.custom: VerticalLayout {
+        padding-top: 12px;
+        spacing: 12px;
+        pad := Dragged {
+            height: 124px;
+            border-radius: 6px;
+            background: Colors.hsv(root.hue * 360, 1, 1);
+            x-at: root.depth;
+            y-at: 1 - root.light;
+            moved(x, y) => { root.mix(root.hue, x, 1 - y); }
+            settled => { root.picked(root.shown); }
+            accessible-role: slider;
+            accessible-label: "짙기와 밝기";
+            accessible-value: "짙기 " + round(root.depth * 100) + "%, 밝기 " + round(root.light * 100) + "%";
+            Rectangle {
+                border-radius: 6px;
+                background: @linear-gradient(90deg, #ffffff 0%, #ffffff00 100%);
+            }
+            Rectangle {
+                border-radius: 6px;
+                background: @linear-gradient(180deg, #00000000 0%, #000000 100%);
+            }
+            Knob {
+                x: pad.x-at * pad.width - self.width / 2;
+                y: pad.y-at * pad.height - self.height / 2;
+                tint: Birds.color(root.shown);
+            }
+        }
+        bar := Dragged {
+            height: 12px;
+            border-radius: 6px;
+            background: @linear-gradient(90deg, #ff0000 0%, #ffff00 16.667%, #00ff00 33.333%, #00ffff 50%, #0000ff 66.667%, #ff00ff 83.333%, #ff0000 100%);
+            x-at: root.hue;
+            step: 1 / 72;
+            moved(x, _) => { root.mix(x, root.depth, root.light); }
+            settled => { root.picked(root.shown); }
+            accessible-role: slider;
+            accessible-label: "색";
+            accessible-value: round(root.hue * 360);
+            accessible-value-minimum: 0;
+            accessible-value-maximum: 360;
+            accessible-value-step: 5;
+            accessible-action-increment => { self.nudge(1, 0); }
+            accessible-action-decrement => { self.nudge(-1, 0); }
+            Knob {
+                x: bar.x-at * bar.width - self.width / 2;
+                tint: Colors.hsv(root.hue * 360, 1, 1);
+            }
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            Rectangle {
+                width: 26px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.ctl-line;
+                background: Birds.color(root.shown);
+            }
+            Field {
+                label: "색상 코드";
+                placeholder-text: "#6FA6CC";
+                text <=> root.typed;
+                edited => { root.read(false); }
+                accepted => { root.read(true); }
+            }
+        }
+        if root.unread: Text {
+            text: "색상 코드는 #6FA6CC처럼 적어 주세요";
+            color: Theme.stop-ink;
+            font-size: Theme.small;
+            wrap: word-wrap;
+        }
+    }
+}

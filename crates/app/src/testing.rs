@@ -279,6 +279,7 @@ pub fn state(me: &PublicKey) -> LobbyState {
     LobbyState {
         me: Handle::of(me, "나").unwrap(),
         nickname_chosen: true,
+        color: None,
         friends: vec![],
         requests: vec![],
         introductions: vec![],

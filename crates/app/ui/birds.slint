@@ -1,19 +1,57 @@
 // 새 그림. 그림은 Rust(src/birds.rs)가 만들고, 한 번 만든 것은 다시 쓴다.
 
 import { Theme } from "theme.slint";
+import { FocusRing } from "widgets.slint";
 
 export global Birds {
-    // 새 머리 (번호, 꺼져 있는지, 어두운 화면인지). 0번은 나.
+    // 내 새의 번호. 색을 고르지 않았으면 0이다.
+    in-out property <int> me;
+    // 새 머리 (번호, 꺼져 있는지, 어두운 화면인지)
     pure callback head(int, bool, bool) -> image;
-    // 줄에 앉은 새 (번호, 숯색 바탕인지)
-    pure callback perch(int, bool) -> image;
+    // 줄에 앉은 새 (번호, 숯색 바탕인지, 바탕색, 전깃줄 색)
+    pure callback perch(int, bool, color, color) -> image;
+    // 사람이 고른 색의 번호와, 번호의 색
+    pure callback of(color) -> int;
+    pure callback color(int) -> color;
+    // 색상 코드 "#6FA6CC"와, 그것을 읽은 번호. 읽을 수 없으면 0이다.
+    pure callback code(color) -> string;
+    pure callback read(string) -> int;
 }
 
 export component Head inherits Image {
+    // 0번은 나
     in property <int> bird;
     // 앱이 꺼진 친구: 눈 감은 회색 새
     in property <bool> off;
     width: 26px;
     height: self.width;
-    source: Birds.head(root.bird, root.off, Theme.dark);
+    source: Birds.head(root.bird == 0 ? Birds.me : root.bird, root.off, Theme.dark);
+}
+
+// 목록 맨 위의 내 새. 누르면 색을 고른다.
+export component MyHead inherits Rectangle {
+    callback clicked();
+    height: self.width;
+    accessible-role: button;
+    accessible-label: "내 새의 색 바꾸기";
+    accessible-action-default => { root.clicked(); }
+    Head {
+        width: root.width;
+        opacity: area.has-hover ? 0.8 : 1;
+    }
+    if focus.has-focus: FocusRing { radius: root.width / 2; }
+    focus := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if e.text == " " || e.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+        area := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.clicked(); }
+        }
+    }
 }
