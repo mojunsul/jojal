@@ -1848,6 +1848,22 @@ async fn sharer(my_mbps: Option<u64>) -> (Side, PublicKey, PublicKey) {
     (s, a, b)
 }
 
+fn forwarder(s: &Side) -> Option<PublicKey> {
+    s.e.planner.current()?.1.forwarder().copied()
+}
+
+/// 서버가 전달자와 끊겼다고 하면, 앱이 꺼진 것일 수 있으므로 기다리지 않고 바꾼다.
+#[tokio::test]
+async fn a_forwarder_the_server_lost_is_replaced_at_once() {
+    let (mut s, a, b) = sharer(Some(4)).await;
+    s.hear(a, uplink(20, UplinkBasis::Measured)).await;
+    s.hear(b, uplink(8, UplinkBasis::Measured)).await;
+    assert_eq!(forwarder(&s), Some(a));
+    s.e.on_signaling(left(a, true)).await;
+    assert_eq!(forwarder(&s), Some(b));
+    assert!(s.e.sessions.contains_key(&a));
+}
+
 #[tokio::test]
 async fn plan_is_told_to_everyone() {
     let (mut s, a, b) = sharer(Some(4)).await;

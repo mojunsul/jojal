@@ -1897,6 +1897,8 @@ impl Engine {
                     s.away = true;
                 }
                 self.watch(Instant::now());
+                // 앱이 꺼진 것이면 이 친구를 거쳐 보던 사람들의 화면이 멈춰 있다.
+                self.replan();
             }
             SignalingEvent::PeerLeft { peer, .. } => {
                 self.order.retain(|p| *p != peer);
@@ -3553,7 +3555,7 @@ impl Engine {
             .map(|s| Viewer {
                 key: s.peer,
                 uplink: self.peer_uplinks.get(&s.peer).copied(),
-                can_forward: !self.turn.has(&s.peer),
+                can_forward: !self.turn.has(&s.peer) && !s.away,
                 turn_to_sharer: s.relayed,
                 turn_peers: self.peer_turn.get(&s.peer).cloned().unwrap_or_default(),
             })
