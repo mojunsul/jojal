@@ -719,22 +719,14 @@ fn run_bench(
     /// 잰 숫자, GPU에서 색을 바꿨는지, 색 차이
     type Measured = (stats::Summary, bool, Option<u8>);
     let result: Rc<RefCell<Option<Measured>>> = Rc::default();
-    let warmup_timer = slint::Timer::default();
+    // 창이 느리게 뜨면 기다린 시간이 한꺼번에 지나간다. 재는 시간은 준비가 끝난 때부터 센다.
     {
-        let stats = stats.clone();
-        warmup_timer.start(slint::TimerMode::SingleShot, warmup, move || stats.reset());
-    }
-    let done_timer = slint::Timer::default();
-    {
-        let stats = stats.clone();
-        let result = result.clone();
+        let (stats, result, runner) = (stats.clone(), result.clone(), runner.clone());
         let weak = window.as_weak();
-        let runner = runner.clone();
-        let fps = args.fps;
-        done_timer.start(
-            slint::TimerMode::SingleShot,
-            warmup + Duration::from_secs(args.seconds),
-            move || {
+        let (fps, measure) = (args.fps, Duration::from_secs(args.seconds));
+        slint::Timer::single_shot(warmup, move || {
+            stats.reset();
+            slint::Timer::single_shot(measure, move || {
                 let summary = stats.summary(fps);
                 // 다 잰 뒤에 영상을 멈추고, GPU가 바꾼 색이 CPU와 같은지 이 기기에서 본다.
                 runner.borrow_mut().take();
@@ -746,8 +738,8 @@ fn run_bench(
                 });
                 *result.borrow_mut() = Some((summary, gpu_frames, color_diff));
                 let _ = slint::quit_event_loop();
-            },
-        );
+            });
+        });
     }
     slint::run_event_loop_until_quit().context("화면 실행 실패")?;
     runner.borrow_mut().take();
