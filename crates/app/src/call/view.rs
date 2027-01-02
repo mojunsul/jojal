@@ -342,12 +342,10 @@ fn a_bird_like_its_background_still_has_an_edge() {
     use crate::{Birds, Theme, ThemeMode};
     use slint::Global;
     on_ui(|| {
-        for (mode, busy) in [
-            (ThemeMode::Light, true),
-            (ThemeMode::Dark, true),
-            (ThemeMode::Light, false),
-            (ThemeMode::Dark, false),
-        ] {
+        for (mode, id) in [ThemeMode::Light, ThemeMode::Dark].iter().flat_map(|mode| {
+            ["Perch::bird", "Idle::waiting", "Bird::sitting"].map(|id| (*mode, id))
+        }) {
+            let busy = id == "Perch::bird";
             let w = window();
             let theme = Theme::get(&w);
             theme.set_mode(mode);
@@ -370,13 +368,17 @@ fn a_bird_like_its_background_still_has_an_edge() {
                 w.set_call_phase("in-call".into());
                 with_peers(&w, |m| m.push(person("가온", same)));
                 refresh_connected(&w);
+            } else if id == "Bird::sitting" {
+                let mut s = crate::testing::state(&crate::testing::key());
+                s.friends = vec![crate::friends::tests::friend("가온", true)];
+                s.friends[0].color = crate::birds::color_of(same);
+                crate::friends::render(&w, &s, &Default::default(), &[]);
             } else {
                 // 아무도 없으면 내 새가 기다린다
                 Birds::get(&w).set_me(same);
             }
             w.show().unwrap();
             pump();
-            let id = if busy { "Perch::bird" } else { "Idle::waiting" };
             let bird = ElementHandle::find_by_element_id(&w, id).next().unwrap();
             let (x, y, width, height) = area(&bird);
             // 정수리 위에서 아래로 내려오며 바탕과 다른 색을 찾는다
@@ -386,7 +388,7 @@ fn a_bird_like_its_background_still_has_an_edge() {
                 .max_by_key(|c| (i32::from(c.red()) - i32::from(ground.red())).abs())
                 .unwrap();
             let far = (i32::from(edge.red()) - i32::from(ground.red())).abs();
-            assert!(far > 30, "{mode:?} {busy}: {edge:?}");
+            assert!(far > 30, "{mode:?} {id}: {edge:?}");
             if busy {
                 let near = (i32::from(edge.red()) - i32::from(line.red())).abs();
                 assert!(near < 30, "{mode:?}: 전깃줄과 같은 색 {edge:?}");

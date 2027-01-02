@@ -106,7 +106,7 @@ component Swatches inherits Rectangle {
         // 직접 고른 색에서 오면 첫 색부터 시작한다.
         let now = root.at >= 0 && Birds.of(root.ready[root.at].tint) == root.chosen ? root.at : -1;
         let to = now < 0 ? 0 : now + by;
-        if to >= 0 && to < root.ready.length && to != now {
+        if to >= 0 && to < root.ready.length {
             root.choose(to);
         }
     }

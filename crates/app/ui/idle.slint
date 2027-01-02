@@ -24,7 +24,7 @@ component Bird inherits Rectangle {
     over := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.talk(); }
-        Image {
+        sitting := Image {
             source: Birds.perch(root.bird, Theme.dark, Theme.win, root.ink);
             width: root.size;
             height: root.size * 1.02;

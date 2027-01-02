@@ -155,6 +155,7 @@ fn any_color_can_be_dragged_and_counts_when_let_go() {
         click(&w, CUSTOM);
         let pad = find(&w, PAD);
         let before = code(&w);
+        assert_eq!(before, "#33383A", "고르지 않았으면 지금 색에서 시작한다");
         mouse(&w, &pad, 0.99, 0.01, "down");
         let held = code(&w);
         assert_ne!(held, before, "누르자마자 코드와 새가 따라 바뀐다");
@@ -171,6 +172,8 @@ fn any_color_can_be_dragged_and_counts_when_let_go() {
             top.0.contains(&255) && top.0.contains(&0),
             "{top}: 가장 짙고 밝은 색"
         );
+        let value = || find(&w, PAD).accessible_value().unwrap();
+        assert_eq!(value(), "짙기 100%, 밝기 100%");
 
         // 색 막대는 짙기와 밝기를 그대로 둔다
         let bar = find(&w, HUE);
@@ -188,6 +191,15 @@ fn any_color_can_be_dragged_and_counts_when_let_go() {
         let gray: Color = code(&w).parse().unwrap();
         assert!(gray.0[0] == gray.0[1] && gray.0[1] == gray.0[2], "{gray}");
         assert_eq!(find(&w, HUE).accessible_value(), hue);
+        type_code(&w, "888888");
+        assert_eq!(find(&w, HUE).accessible_value(), hue, "코드로 쳐도");
+
+        // 손잡이의 흰 테는 누른 자리에 있다
+        let (at, size) = (pad.absolute_position(), pad.size());
+        mouse(&w, &pad, 0.5, 0.25, "down");
+        mouse(&w, &pad, 0.5, 0.25, "up");
+        let (x, y) = (at.x + size.width * 0.5, at.y + size.height * 0.25);
+        assert_eq!(color_at(&w, x + 6.0, y), (255, 255, 255));
 
         click(&w, CUSTOM);
         assert!(find_all(&w, PAD).is_empty(), "다시 누르면 접힌다");
@@ -262,7 +274,10 @@ fn it_works_with_the_keyboard_and_a_reader() {
         press(&w, Key::UpArrow);
         assert_eq!(picks.borrow().len(), n + 1);
         let bright = picks.borrow().last().unwrap().unwrap();
-        assert!(bright.0[0] > 0x33, "{bright}: 위로 가면 밝다");
+        assert!(
+            (0x34..0x50).contains(&bright.0[0]),
+            "{bright}: 위로 가면 조금 밝다"
+        );
         press(&w, Key::RightArrow);
         let value = pad.accessible_value().unwrap();
         assert!(value.contains("짙기") && value.contains("밝기"), "{value}");
@@ -321,6 +336,40 @@ fn the_preview_follows_the_color() {
         mouse(&w, &find(&w, PAD), 0.99, 0.01, "down");
         assert_ne!(cap(), SKY, "끄는 동안에도 따라온다");
         mouse(&w, &find(&w, PAD), 0.99, 0.01, "up");
+        w.hide().unwrap();
+    });
+}
+
+/// 몸 한가운데의 색. 목록의 머리는 정수리, 줄에 앉은 새는 등이다.
+fn body(w: &AppWindow, e: &ElementHandle, x: f32, y: f32) -> Color {
+    let (at, size) = (e.absolute_position(), e.size());
+    let (r, g, b) = color_at(w, at.x + size.width * x, at.y + size.height * y);
+    Color([r, g, b])
+}
+
+#[test]
+fn birds_wear_the_color_outside_the_sheet_too() {
+    on_ui(|| {
+        let w = window();
+        Theme::get(&w).set_mode(ThemeMode::Light);
+        let mut s = state(&key());
+        s.color = Some(SKY);
+        render(&w, &s, &CallView::default(), &[]);
+        w.show().unwrap();
+        pump();
+        assert_eq!(body(&w, &find(&w, OPEN), 0.37, 0.3), SKY, "목록의 내 새");
+        let seat = |id: &str| {
+            let bird = ElementHandle::find_by_element_id(&w, id).next();
+            body(&w, &bird.expect(id), 0.5, 0.25)
+        };
+        assert_eq!(seat("Idle::waiting"), SKY, "혼자 기다리는 내 새");
+
+        let red = Color([0xC8, 0x50, 0x3C]);
+        s.friends = vec![friend("가온", true)];
+        s.friends[0].color = Some(red);
+        render(&w, &s, &CallView::default(), &[]);
+        pump();
+        assert_eq!(seat("Bird::sitting"), red, "줄에 앉은 친구");
         w.hide().unwrap();
     });
 }
