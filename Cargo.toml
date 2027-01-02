@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/protocol", "crates/core", "crates/camera", "crates/sysaudio", "crates/screen", "crates/cli", "crates/signaling", "crates/app"]
+members = ["crates/protocol", "crates/core", "crates/camera", "crates/sysaudio", "crates/screen", "crates/cli", "crates/signaling", "crates/update", "crates/app"]
 # 옵션 없이 cargo build, cargo run을 하면 앱만 다룬다. 서버는 서버 PC가 다 만들어진 파일을 받아 쓴다.
 # 전부 다루려면 --workspace, 하나만 고르려면 -p jojal-cli처럼 쓴다 (CI는 늘 --workspace).
 default-members = ["crates/app"]

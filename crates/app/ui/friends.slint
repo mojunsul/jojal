@@ -2,9 +2,10 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-import { Head } from "birds.slint";
+import { Head, MyHead } from "birds.slint";
 import { Badge, Btn, BtnKind, IconBtn, Icon, Field } from "widgets.slint";
 import { FriendItem, SentItem, NoticeItem } from "data.slint";
+import { UpdateState, UpdateRow } from "update.slint";
 
 component GroupTitle inherits HorizontalLayout {
     in property <string> text;
@@ -117,6 +118,13 @@ export component FriendPanel inherits Rectangle {
     in property <string> microphone;
     // 아래에 잠깐 보여 줄 말
     in property <string> note;
+    // 새 버전이 있다고 알릴지, 어떤 상태인지
+    in property <bool> update-shown;
+    in property <UpdateState> update-state;
+    in property <string> update-detail;
+    in property <float> update-progress;
+    callback start-update();
+    callback stop-update();
 
     // 한 번 더 묻는 중인 친구와 할 일 ("remove" "block")
     in-out property <string> asking-name;
@@ -128,6 +136,8 @@ export component FriendPanel inherits Rectangle {
     callback open-settings();
     callback open-sound();
     callback set-nickname(string);
+    // 내 새의 색을 고르는 창
+    callback open-bird();
     callback call-friend(string);
     // 줄을 누르면 그 친구와의 대화를 연다
     callback open-talk(string);
@@ -156,9 +166,9 @@ export component FriendPanel inherits Rectangle {
             spacing: 10px;
             VerticalLayout {
                 alignment: center;
-                Head {
-                    bird: 0;
+                MyHead {
                     width: 32px;
+                    clicked => { root.open-bird(); }
                 }
             }
             VerticalLayout {
@@ -445,6 +455,22 @@ export component FriendPanel inherits Rectangle {
                 wrap: word-wrap;
                 accessible-role: text;
                 accessible-label: self.text;
+            }
+        }
+        if root.update-shown: Rectangle {
+            height: 1px;
+            background: Theme.hair;
+        }
+        if root.update-shown: HorizontalLayout {
+            padding: 10px;
+            padding-left: 14px;
+            padding-right: 14px;
+            UpdateRow {
+                state: root.update-state;
+                detail: root.update-detail;
+                progress: root.update-progress;
+                start => { root.start-update(); }
+                stop => { root.stop-update(); }
             }
         }
         Rectangle {

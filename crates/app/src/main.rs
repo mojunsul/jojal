@@ -38,6 +38,7 @@ mod talk;
 mod testing;
 mod theme;
 mod toast;
+mod update;
 mod video;
 
 use std::cell::RefCell;
@@ -119,6 +120,10 @@ struct Args {
     /// 영상을 어디에 그리며 잴지. 고르지 않으면 정보 창의 "재기"와 같은 자리다
     #[arg(long, value_enum, requires = "bench")]
     view: Option<View>,
+
+    /// CI가 업데이트를 시험할 때 릴리스 대신 볼 이 컴퓨터의 주소
+    #[arg(long, hide = true, value_parser = jojal_update::loopback)]
+    update_from: Option<String>,
 
     /// 측정 결과를 JSON 파일로도 저장한다
     #[arg(long)]
@@ -433,6 +438,8 @@ fn run(args: Args, home: &Home) -> Result<i32> {
         );
     }
 
+    update::prepare(&window, home, args.update_from.clone());
+
     if args.bench {
         return run_bench(&window, &args, renderer_label, stats, runner);
     }
@@ -712,22 +719,14 @@ fn run_bench(
     /// 잰 숫자, GPU에서 색을 바꿨는지, 색 차이
     type Measured = (stats::Summary, bool, Option<u8>);
     let result: Rc<RefCell<Option<Measured>>> = Rc::default();
-    let warmup_timer = slint::Timer::default();
+    // 창이 느리게 뜨면 기다린 시간이 한꺼번에 지나간다. 재는 시간은 준비가 끝난 때부터 센다.
     {
-        let stats = stats.clone();
-        warmup_timer.start(slint::TimerMode::SingleShot, warmup, move || stats.reset());
-    }
-    let done_timer = slint::Timer::default();
-    {
-        let stats = stats.clone();
-        let result = result.clone();
+        let (stats, result, runner) = (stats.clone(), result.clone(), runner.clone());
         let weak = window.as_weak();
-        let runner = runner.clone();
-        let fps = args.fps;
-        done_timer.start(
-            slint::TimerMode::SingleShot,
-            warmup + Duration::from_secs(args.seconds),
-            move || {
+        let (fps, measure) = (args.fps, Duration::from_secs(args.seconds));
+        slint::Timer::single_shot(warmup, move || {
+            stats.reset();
+            slint::Timer::single_shot(measure, move || {
                 let summary = stats.summary(fps);
                 // 다 잰 뒤에 영상을 멈추고, GPU가 바꾼 색이 CPU와 같은지 이 기기에서 본다.
                 runner.borrow_mut().take();
@@ -739,8 +738,8 @@ fn run_bench(
                 });
                 *result.borrow_mut() = Some((summary, gpu_frames, color_diff));
                 let _ = slint::quit_event_loop();
-            },
-        );
+            });
+        });
     }
     slint::run_event_loop_until_quit().context("화면 실행 실패")?;
     runner.borrow_mut().take();

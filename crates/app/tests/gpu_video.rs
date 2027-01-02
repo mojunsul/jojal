@@ -53,8 +53,9 @@ fn gpu_colors_match(source: &str) {
     if has_opengl(&r) {
         assert_eq!(r["frames"], "gpu");
         let diff = r["color_diff"].as_u64().expect("그림을 견주지 못함");
-        // 그래픽 카드마다 반올림이 조금 다르다. 식이 틀리면 11부터 벌어졌다.
-        assert!(diff <= 6, "그림이 다름: 255 중 {diff}");
+        // 그래픽 카드마다 반올림이 조금 다르다. 색 있는 글자에서는 밝기 평균의 반올림이 색까지 번져
+        // 5까지 벌어졌다 (#248). 식이 틀리면 11부터 벌어졌다.
+        assert!(diff <= 8, "그림이 다름: 255 중 {diff}");
         // 다 잰 뒤 견줄 그림(2560x1440)을 그리기 전까지는 영상 크기가 그대로다
         let made = "영상 텍스처를 만듦";
         let (playing, _) = text.split_once(&format!("{made} (2560x1440)")).unwrap();

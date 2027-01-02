@@ -588,6 +588,7 @@ async fn offer_from_a_stranger_is_used_once_we_are_friends() {
     let friend = |key| Friend {
         name: "가".into(),
         key,
+        color: None,
     };
     let me = b.e.me;
     b.e.add_friend(friend(me)).await;
@@ -848,6 +849,7 @@ async fn pictures_wait_for_the_key_even_if_the_engine_is_late() {
     // 가의 엔진은 응답을 libwebrtc에 넣은 데서 멈춰 있고, 그 사이 연결이 이어진다
     let (pa, pb) = (a.s(&kb).pc.clone(), b.s(&ka).pc.clone());
     pa.set_remote_description(answer).await.unwrap();
+    let alive = Alive::default();
     let mut videos = (None, None);
     let mut connected = (false, false);
     let all = async {
@@ -867,7 +869,7 @@ async fn pictures_wait_for_the_key_even_if_the_engine_is_late() {
                     track: MediaStreamTrack::Video(v),
                     camera: false,
                     ..
-                } => *video = Some(RemoteVideo::new(v)),
+                } => *video = Some(RemoteVideo::new(v, alive.life())),
                 _ => {}
             }
         }
@@ -1166,6 +1168,48 @@ async fn bye_removes_the_friend_only_from_the_call() {
     assert!(
         s.e.present.contains(&a),
         "방에서 나갔는지는 서버가 알려 준다"
+    );
+}
+
+/// 소리와 영상 자리는 모두 한 길로 묶여 가므로 첫 자리의 후보만 쓰인다 (#239). 나머지까지 보내면
+/// 8명 방에서 서버로 나가는 줄이 밀려, 새로 들어온 사람에게 줄 제안이 몇 초씩 늦는다.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_candidates_of_the_first_line_go_to_the_server() {
+    let [ia, ib] = identities();
+    let (mut a, b) = (Side::with(ia, config()), ib.public_key());
+    a.friend_with("나", b);
+    a.e.on_signaling(SignalingEvent::PeerJoined(b)).await;
+    a.signals();
+    // 자리마다 후보가 나올 때까지 모아 그대로 엔진에 넘긴다
+    let (mut first, mut rest) = (0, 0);
+    let gather = async {
+        while first == 0 || rest < 2 {
+            let (_, ev) = a.pc.recv().await.unwrap();
+            if let PcEvent::Candidate { mline_index, .. } = &ev {
+                *(if *mline_index == 0 {
+                    &mut first
+                } else {
+                    &mut rest
+                }) += 1;
+                a.e.on_pc_event(b, ev).await;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), gather)
+        .await
+        .expect("후보");
+    let lines: Vec<i32> = a
+        .signals()
+        .into_iter()
+        .filter_map(|s| match s.body {
+            SignalBody::Candidate { mline_index, .. } => Some(mline_index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lines,
+        vec![0; first],
+        "첫 자리 {first}개, 나머지 {rest}개가 나옴"
     );
 }
 
@@ -2305,6 +2349,168 @@ async fn a_weak_link_lowers_the_picture_and_says_so_on_both_sides() {
     assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.0));
     assert_eq!(a.control(), [(kb, lowered(None))]);
     assert_eq!(a.log(), [r#"ShareLowered { name: "나", height: None }"#]);
+}
+
+/// 업로드 여유가 `mbps`인 연결 숫자. 화면은 제대로 나가고 있다.
+fn link_with(mbps: f64) -> CallStats {
+    let mut s = roomy_link();
+    s.available_outgoing_bps = Some(mbps * 1e6);
+    s
+}
+
+#[tokio::test]
+async fn a_few_viewers_get_a_sharper_video() {
+    let (mut a, _b, kb) = sharing_pair().await;
+    let t0 = Instant::now();
+    let mbps = |a: &mut Side| a.encoding(&kb).max_bitrate.unwrap() as f64 / 1e6;
+    assert_eq!(mbps(&mut a), 6.0, "여유를 아직 모름");
+    feed(&mut a, kb, t0, 0, 1, &link_with(50.0));
+    assert_eq!(mbps(&mut a), 10.0);
+    // 여유가 줄면 바로 따라 내려가지만 6Mbps 아래로는 내려가지 않는다 (그 아래는 혼잡 제어가 맡는다)
+    feed(&mut a, kb, t0, 1, 1, &link_with(9.5));
+    assert_eq!(mbps(&mut a), 7.5);
+    feed(&mut a, kb, t0, 2, 1, &link_with(3.0));
+    assert_eq!(mbps(&mut a), 6.0);
+    // 화면 크기나 낮추기 같은 다른 것은 그대로다
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.0));
+    assert!(a.control().is_empty() && a.resets().is_empty());
+    // 보는 사람이 늘면 나눈다
+    let mut at = 0;
+    for (name, want) in [("둘", 10.0), ("셋", 8.0), ("넷", 6.0), ("다섯", 6.0)] {
+        a.connected(name);
+        at += 70;
+        feed(&mut a, kb, t0, at, 1, &link_with(50.0));
+        assert_eq!(mbps(&mut a), want, "{name}");
+    }
+    // 아직 이어지지 않은 사람은 세지 않는다
+    for s in a.e.sessions.values_mut().filter(|s| s.peer != kb) {
+        s.connected = false;
+    }
+    feed(&mut a, kb, t0, at + 1, 1, &link_with(50.0));
+    assert_eq!(mbps(&mut a), 10.0);
+}
+
+#[tokio::test]
+async fn the_camera_keeps_its_part_of_the_upload() {
+    let (mut a, _b, kb) = sharing_pair().await;
+    a.s(&kb).camera_sending = Some((
+        Some(crate::camera::plan::Sending {
+            height: 360,
+            max_bps: 500_000,
+        }),
+        (640, 360),
+    ));
+    feed(&mut a, kb, Instant::now(), 0, 1, &link_with(10.0));
+    // 카메라 몫을 빼지 않으면 8Mbps가 된다
+    assert_eq!(a.encoding(&kb).max_bitrate, Some(7_500_000));
+}
+
+#[tokio::test]
+async fn the_extra_waits_a_minute_after_it_was_too_much() {
+    let (mut a, _b, kb) = sharing_pair().await;
+    let t0 = Instant::now();
+    let roomy = link_with(50.0);
+    feed(&mut a, kb, t0, 0, 1, &roomy);
+    // 여유가 모자라면 들어가는 만큼으로, 압축할 CPU가 모자라면 늘 쓰던 만큼으로
+    let mut busy = link_with(50.0);
+    busy.video_send.as_mut().unwrap().limited_by = "CPU".into();
+    for (from, short, cap) in [(1, link_with(9.5), 7_500_000), (101, busy, 6_000_000)] {
+        feed(&mut a, kb, t0, from, 1, &short);
+        assert_eq!(a.encoding(&kb).max_bitrate, Some(cap));
+        // 풀리자마자 다시 올리면 또 모자라서 오르내리기만 한다
+        feed(&mut a, kb, t0, from + 1, 59, &roomy);
+        assert_eq!(a.encoding(&kb).max_bitrate, Some(cap));
+        feed(&mut a, kb, t0, from + 60, 1, &roomy);
+        assert_eq!(a.encoding(&kb).max_bitrate, Some(10_000_000));
+    }
+}
+
+#[tokio::test]
+async fn a_short_cpu_holds_the_extra_back_until_the_next_share() {
+    let (mut a, _b, kb) = sharing_pair().await;
+    let t0 = Instant::now();
+    // 아직 올리지 않았을 때 모자라도 올리지 않는다
+    let mut busy = link_with(50.0);
+    busy.video_send.as_mut().unwrap().limited_by = "CPU".into();
+    feed(&mut a, kb, t0, 0, 1, &busy);
+    feed(&mut a, kb, t0, 1, 5, &link_with(50.0));
+    assert_eq!(a.encoding(&kb).max_bitrate, Some(6_000_000));
+    let share_again = |a: &mut Side| {
+        a.e.on_share_changed(false, None);
+        a.e.on_share_changed(true, None);
+        a.e.on_capture_event(started());
+    };
+    // 공유를 새로 켜면 지난 일은 잊는다: 기다리지 않고, 지난 상한으로 시작하지도 않는다
+    share_again(&mut a);
+    feed(&mut a, kb, t0, 6, 1, &link_with(50.0));
+    assert_eq!(a.encoding(&kb).max_bitrate, Some(10_000_000));
+    share_again(&mut a);
+    assert_eq!(a.encoding(&kb).max_bitrate, Some(6_000_000));
+}
+
+#[tokio::test]
+async fn nothing_extra_is_sent_where_it_would_hurt() {
+    let t0 = Instant::now();
+    // 앞에서 내린 것이 남지 않게 2분씩 띄워서 본다
+    let mut at = 0;
+    let mut most = |a: &mut Side, kb| {
+        at += 120;
+        feed(a, kb, t0, at, 1, &link_with(50.0));
+        a.encoding(&kb).max_bitrate
+    };
+    let (mut a, _b, kb) = sharing_pair().await;
+    // 여유를 모름
+    let mut unknown = link_with(50.0);
+    unknown.available_outgoing_bps = None;
+    feed(&mut a, kb, t0, 121, 1, &unknown);
+    assert_eq!(a.encoding(&kb).max_bitrate, Some(6_000_000));
+    // 서버 PC를 거침
+    a.s(&kb).relayed = true;
+    assert_eq!(most(&mut a, kb), Some(1_500_000));
+    // 친구가 대신 넘겨 주는 중
+    a.s(&kb).relayed = false;
+    let (c, _) = (a.connected("다"), ());
+    assert_eq!(most(&mut a, kb), Some(10_000_000));
+    let viewers = [kb, c].map(|key| Viewer {
+        key,
+        uplink: Some(crate::relay::Uplink {
+            bps: 50_000_000,
+            basis: UplinkBasis::Measured,
+            relayed: false,
+        }),
+        can_forward: true,
+        turn_to_sharer: false,
+        turn_peers: vec![],
+    });
+    a.e.planner.update(t0, 9_000_000, 6_000_000, &viewers);
+    assert!(a.e.planner.current().unwrap().1.forwarder().is_some());
+    assert_eq!(most(&mut a, kb), Some(6_000_000));
+    // 상한을 직접 정함
+    let mut c = config();
+    c.share.max_bitrate_bps = 2_000_000;
+    c.share.max_bitrate_auto = false;
+    let (mut a, b) = pair_with(c, config()).await;
+    let kb = b.e.me;
+    a.e.on_share_changed(true, None);
+    a.e.on_capture_event(started());
+    assert_eq!(most(&mut a, kb), Some(2_000_000));
+}
+
+#[tokio::test]
+async fn extra_bitrate_does_not_change_when_the_picture_shrinks_or_someone_forwards() {
+    let (mut a, _b, kb) = sharing_pair().await;
+    let t0 = Instant::now();
+    feed(&mut a, kb, t0, 0, 1, &link_with(50.0));
+    assert_eq!(a.encoding(&kb).max_bitrate, Some(10_000_000));
+    // 여유 7Mbps면 1080p(6Mbps)를 감당한다. 10Mbps를 못 보낸다고 작게 하지 않는다.
+    let mut slow = link_with(7.0);
+    slow.video_send.as_mut().unwrap().fps = 30.0;
+    feed(&mut a, kb, t0, 1, 6, &slow);
+    assert_eq!(a.encoding(&kb).scale_resolution_down_by, Some(1.0));
+    assert!(a.control().is_empty());
+    // 포워딩과 업로드 모자람을 따지는 값은 그대로다
+    assert_eq!(a.e.share_max_bitrate(), 6_000_000);
+    assert_eq!(a.e.link_cap(&kb), 6_000_000);
 }
 
 #[tokio::test]

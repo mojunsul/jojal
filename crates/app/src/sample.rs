@@ -18,7 +18,7 @@ use crate::call;
 use crate::camera;
 use crate::friends::{self, CallView};
 use crate::talk;
-use crate::{AppWindow, ChatLine, NoticeItem, ShareSource, Theme, ThemeMode};
+use crate::{AppWindow, ChatLine, NoticeItem, ShareSource, Theme, ThemeMode, UpdateState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Sample {
@@ -32,6 +32,12 @@ pub enum Sample {
     Add,
     /// 설정
     Settings,
+    /// 내 새의 색 고르기. 친구들도 저마다 고른 색이다.
+    Bird,
+    /// 내 새의 색을 팔레트와 색상 코드로 고르기
+    BirdCustom,
+    /// 바탕과 비슷한 색을 고른 친구들과 통화 중
+    CallColors,
     /// 마이크와 스피커
     Sound,
     /// 정보
@@ -94,6 +100,14 @@ pub enum Sample {
     CameraReady,
     /// 카메라가 허용되지 않음
     CameraDenied,
+    /// 새 버전이 있음
+    Update,
+    /// 새 버전을 받는 중
+    UpdateLoading,
+    /// 업데이트하지 못함
+    UpdateFailed,
+    /// 정보에서 본 새 버전
+    AboutUpdate,
 }
 
 impl Sample {
@@ -121,6 +135,7 @@ impl Sample {
             | Self::CameraReady
             | Self::CameraDenied => &["지우", "harin", "민재", "도윤"],
             Self::CallOne => &["지우"],
+            Self::CallColors => &["지우", "harin", "민재", "도윤", "yuna"],
             Self::TalkInCall => &["harin", "민재"],
             Self::FacesAll => &["지우", "harin", "민재", "도윤", "yuna", "서준", "박감자"],
             Self::CallSeven => &["지우", "harin", "민재", "도윤", "yuna", "서준"],
@@ -140,6 +155,11 @@ impl Sample {
                 | Self::FullVolume
                 | Self::FullFaces
         )
+    }
+
+    /// 모두 새의 색을 직접 고른 견본인지
+    fn picked_colors(self) -> bool {
+        matches!(self, Self::Bird | Self::BirdCustom | Self::CallColors)
     }
 
     /// 카메라를 켠 친구의 수. 있으면 나도 켰다.
@@ -177,6 +197,7 @@ fn lobby(requests: &[&str]) -> Result<LobbyState> {
             tag: Tag::of(&key),
             online: *online,
             chat: true,
+            color: None,
         })
     });
     let requests = requests.iter().map(|name| {
@@ -185,11 +206,13 @@ fn lobby(requests: &[&str]) -> Result<LobbyState> {
             key,
             handle: Handle::of(&key, name)?,
             introduced_by: None,
+            color: None,
         })
     });
     Ok(LobbyState {
         me: Handle::of(&key()?, "동균")?,
         nickname_chosen: true,
+        color: None,
         friends: friends.collect::<Result<_>>()?,
         requests: requests.collect::<Result<_>>()?,
         introductions: vec![],
@@ -197,6 +220,16 @@ fn lobby(requests: &[&str]) -> Result<LobbyState> {
         blocked: vec![],
         connected: true,
     })
+}
+
+/// 나와 친구들이 새의 색을 고른다: 흰색, 전깃줄 뒤의 초록과 비슷한 색, 검정, 연노랑.
+fn pick_colors(state: &mut LobbyState) -> Result<()> {
+    state.color = Some("#6FA6CC".parse()?);
+    let colors = ["#FFFFFF", "#7FAE9C", "#2F4C42", "#000000", "#FFF0A6"];
+    for (friend, color) in state.friends.iter_mut().zip(colors) {
+        friend.color = Some(color.parse()?);
+    }
+    Ok(())
 }
 
 /// 시안과 견주기 쉽게 새 색을 시안과 똑같이 맞춘다 (진짜 앱은 태그로 정한다).
@@ -333,12 +366,20 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
             delivered: true,
         }];
     }
+    if sample.picked_colors() {
+        pick_colors(&mut state)?;
+    }
     friends::render(w, &state, &view, &[]);
     w.set_show_add(sample == Sample::Add);
     w.set_show_settings(sample == Sample::Settings);
+    w.set_show_bird(matches!(sample, Sample::Bird | Sample::BirdCustom));
+    w.set_bird_custom(sample == Sample::BirdCustom);
     w.set_show_sound(sample == Sample::Sound);
-    w.set_show_about(sample == Sample::About);
-    same_birds_as_the_design(w);
+    w.set_show_about(matches!(sample, Sample::About | Sample::AboutUpdate));
+    show_update(w, sample);
+    if !sample.picked_colors() {
+        same_birds_as_the_design(w);
+    }
     if sample == Sample::Ring {
         w.set_notices(model(vec![ringing_friend("지우", 1)]));
         w.set_call_notices(1);
@@ -479,6 +520,21 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
     }
     show_talk(w, sample, &state);
     Ok(())
+}
+
+fn show_update(w: &AppWindow, sample: Sample) {
+    let (state, detail) = match sample {
+        Sample::About => (UpdateState::Latest, ""),
+        Sample::Update | Sample::AboutUpdate => (UpdateState::Available, "1월 2일 버전"),
+        Sample::UpdateLoading => (UpdateState::Downloading, "1월 2일 버전"),
+        Sample::UpdateFailed => (UpdateState::Failed, "인터넷 연결을 확인해 주세요"),
+        _ => return,
+    };
+    w.set_build_label("0.1.0 (2026-12-30 523de0b)".into());
+    w.set_update_works(true);
+    w.set_update_state(state);
+    w.set_update_detail(detail.into());
+    w.set_update_progress(0.4);
 }
 
 fn show_camera_sheet(w: &AppWindow, denied: bool) -> Result<()> {

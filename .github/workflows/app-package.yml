@@ -9,9 +9,13 @@ on:
     branches: [main]
     paths:
       - "crates/app/**"
+      - "crates/camera/**"
       - "crates/core/**"
       - "crates/protocol/**"
+      - "crates/screen/**"
       - "crates/signaling/**"
+      - "crates/sysaudio/**"
+      - "crates/update/**"
       - "vendor/**"
       - "packaging/**"
       - "Cargo.*"
@@ -26,6 +30,8 @@ on:
       - "crates/app/src/desktop.rs"
       - "crates/app/src/notify.rs"
       - "crates/app/src/notify/**"
+      - "crates/app/src/update.rs"
+      - "crates/update/**"
       - ".github/workflows/app-package.yml"
   workflow_dispatch:
 
@@ -67,7 +73,7 @@ jobs:
       - name: 앱에 적을 판 정하기
         env:
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: echo "JOJAL_BUILD=$(git log -1 --format=%cd --date=format:%Y-%m-%d) ${SHA:0:7}" >> "$GITHUB_ENV"
+        run: packaging/build-name.sh "$SHA" >> "$GITHUB_ENV"
       - name: 빌드
         run: cargo build --release --locked -p jojal-app
       - name: 오픈소스 라이선스 모으기
@@ -120,6 +126,21 @@ jobs:
       - name: 설치한 앱을 여러 방법으로 열어 보기 (Windows)
         if: runner.os == 'Windows'
         run: python3 packaging/windows/test-app.py "$LOCALAPPDATA/Programs/Jojal/Jojal.exe"
+      # 위에서 설치해 둔 그 앱을 켜서, 이 컴퓨터의 서버에 올린 다음 버전으로 스스로 바뀌는지 본다.
+      # 안내의 서명은 진짜 열쇠로만 되므로 secret이 오지 않는 포크의 PR에서는 건너뛴다.
+      - name: 앱 안에서 업데이트해 보기
+        env:
+          MAC_SIGNING_KEY: ${{ secrets.MAC_SIGNING_KEY }}
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            python3 packaging/mac/test-update.py target/Jojal.app
+          else
+            python3 packaging/windows/test-update.py target/installer
+          fi
+      - name: 진짜 릴리스에서 안내 읽어 보기
+        env:
+          JOJAL_RELEASE_TEST: "1"
+        run: cargo test --locked -p jojal-update the_real_release -- --nocapture
       - name: 크기와 SHA-256
         run: |
           file=${{ matrix.installer }}
@@ -160,5 +181,10 @@ jobs:
           path: dist
           merge-multiple: true
           skip-decompress: true
+      - name: 앱에 적은 판 읽기
+        run: packaging/build-name.sh "$GITHUB_SHA" >> "$GITHUB_ENV"
+      # 키는 이 단계에만 넘긴다. 앱이 새 버전을 알아보는 안내(update.json)에 서명한다.
       - name: 올리기
+        env:
+          MAC_SIGNING_KEY: ${{ secrets.MAC_SIGNING_KEY }}
         run: packaging/publish.sh dist

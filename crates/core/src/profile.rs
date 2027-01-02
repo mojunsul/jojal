@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use jojal_protocol::{Handle, Identity, PublicKey, Revocation};
+use jojal_protocol::{color, Color, Handle, Identity, PublicKey, Revocation};
 use serde::{Deserialize, Serialize};
 
 const IDENTITY_FILE: &str = "identity.key";
@@ -25,6 +25,13 @@ pub struct Friend {
     pub name: String,
     /// 친구 기기의 공개키
     pub key: PublicKey,
+    /// 친구가 마지막으로 알려 준 새의 색. 꺼져 있을 때도 그 색으로 보이게 적어 둔다.
+    #[serde(
+        default,
+        deserialize_with = "color::or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub color: Option<Color>,
 }
 
 /// 친구 목록. 여기 있는 공개키하고만 통화를 연결한다.
@@ -70,6 +77,7 @@ impl Friends {
             self.blocked.push(Friend {
                 name: name.to_owned(),
                 key,
+                color: None,
             });
         }
     }
@@ -121,6 +129,7 @@ impl Friends {
         self.friends.push(Friend {
             name: name.to_owned(),
             key,
+            color: None,
         });
         Ok(())
     }
@@ -138,6 +147,13 @@ impl Friends {
         Ok(name)
     }
 
+    /// 친구가 알려 준 새의 색을 적는다.
+    pub fn set_color(&mut self, key: &PublicKey, color: Option<Color>) {
+        if let Some(f) = self.friends.iter_mut().find(|f| f.key == *key) {
+            f.color = color;
+        }
+    }
+
     /// 이름으로 친구를 지운다. 지웠으면 true.
     pub fn remove(&mut self, name: &str) -> bool {
         let before = self.friends.len();
@@ -152,6 +168,13 @@ impl Friends {
 pub struct Social {
     /// 내 닉네임 (비어 있으면 아직 정하지 않음)
     pub nickname: String,
+    /// 내가 고른 내 새의 색 (고르지 않았으면 비워 두고 파일에도 적지 않는다)
+    #[serde(
+        default,
+        deserialize_with = "color::or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub color: Option<Color>,
     /// 보냈지만 아직 받아들여지지 않은 친구 요청
     pub sent: Vec<SentRequest>,
     /// 내가 거절한 친구 요청 (다시 와도 묻지 않는다)
@@ -495,8 +518,38 @@ mod tests {
         f.friends.push(Friend {
             name: "가".into(),
             key: a,
+            color: None,
         });
         assert!(f.get(&a).is_some() && !f.contains(&a));
+    }
+
+    #[test]
+    fn colors_of_friends_are_kept_and_old_files_still_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Profile::at(dir.path());
+        let (a, b) = (key(), key());
+        let sky = Some(Color([0x6F, 0xA6, 0xCC]));
+        let mut f = Friends::default();
+        f.add("가", a).unwrap();
+        f.add("나", b).unwrap();
+        p.save_friends(&f).unwrap();
+        let file = || fs::read_to_string(dir.path().join(FRIENDS_FILE)).unwrap();
+        assert!(
+            !file().contains("color"),
+            "고르지 않은 친구는 옛 파일과 같다"
+        );
+        f.set_color(&b, sky);
+        p.save_friends(&f).unwrap();
+        let read = p.load_friends().unwrap();
+        assert_eq!((read.friends[0].color, read.friends[1].color), (None, sky));
+        // 색이 깨져도 친구는 그대로다
+        fs::write(
+            dir.path().join(FRIENDS_FILE),
+            file().replace("#6FA6CC", "x"),
+        )
+        .unwrap();
+        let read = p.load_friends().unwrap();
+        assert_eq!((read.friends.len(), read.friends[1].color), (2, None));
     }
 
     #[test]
@@ -518,6 +571,7 @@ mod tests {
         let k = key();
         let social = Social {
             nickname: "가".into(),
+            color: Some(Color([0x6F, 0xA6, 0xCC])),
             sent: vec![SentRequest {
                 handle: Handle::of(&k, "나").unwrap(),
                 key: Some(k),
@@ -529,6 +583,10 @@ mod tests {
         let file = p.dir().join(SOCIAL_FILE);
         // 옛 버전이 쓴 파일에 없는 칸은 기본값
         fs::write(&file, r#"{"nickname":"가"}"#).unwrap();
+        assert_eq!(p.load_social().nickname, "가");
+        assert_eq!(p.load_social().color, None);
+        // 색이 깨져도 닉네임까지 잃지 않는다
+        fs::write(&file, r#"{"nickname":"가","color":"파랑"}"#).unwrap();
         assert_eq!(p.load_social().nickname, "가");
         fs::write(&file, "{").unwrap();
         assert_eq!(p.load_social(), Social::default());

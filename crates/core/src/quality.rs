@@ -11,7 +11,7 @@
 use libwebrtc::peer_connection_factory::PeerConnectionFactory;
 use libwebrtc::rtp_parameters::{DegradationPreference, RtpCodecCapability, RtpCodecParameters};
 use libwebrtc::rtp_sender::VideoEncoderBackend;
-use libwebrtc::stats::{OutboundRtpStats, QualityLimitationReason, RtcStats};
+use libwebrtc::stats::{CandidatePairStats, OutboundRtpStats, QualityLimitationReason, RtcStats};
 use libwebrtc::video_codec::VideoCodec;
 use libwebrtc::MediaType;
 
@@ -102,6 +102,36 @@ impl Default for ShareSettings {
 /// 자동 상한의 범위 (bps).
 const AUTO_MAX_BITRATE_RANGE: (u64, u64) = (1_000_000, 6_000_000);
 
+/// 이만큼 볼 때까지는 상한을 그대로 쓴다. 더 적으면 남는 몫을 나눠 가진다 (#247).
+/// 공유 업로드를 모두 합친 것이 5명 통화(보는 사람 4명)에서 쓰는 양을 넘지 않는다.
+const BUSY_VIEWERS: u64 = 4;
+/// 잰 업로드 여유 가운데 화면이 이 비율까지만 쓴다. 나머지는 소리가 밀리지 않게 비워 둔다.
+const ROOM_SHARE: f64 = 0.8;
+
+/// 보는 사람이 `viewers`명일 때 한 명에게 쓸 수 있는 가장 큰 비트레이트 (bps).
+/// `base`는 늘 쓰는 상한([`ShareSettings::max_bitrate_for`])이고, 많아야 그 5/3배다.
+pub(crate) fn most_bitrate(base: u64, viewers: usize) -> u64 {
+    (base * BUSY_VIEWERS / viewers.max(1) as u64).clamp(base, base * 5 / 3)
+}
+
+/// 여유(`room_bps`)를 보고 `base`와 `most` 사이에서 정한 상한 (bps). `was`는 지금 상한이다.
+///
+/// 잰 여유는 가만히 있어도 1초마다 10~20%씩 흔들린다. 그때마다 바꾸지 않으려고 `base`의
+/// 1/12(1080p 60fps에서 0.5Mbps)씩 끊어 올리고, `was`가 여유에 들어가는 동안은 내리지 않는다.
+///
+/// 여유는 연결마다 따로 재서, 같은 업로드의 남는 몫이 보는 사람 모두에게 보인다.
+/// 그래서 `base`를 넘는 몫은 `viewers`명이 함께 더 써도 들어갈 만큼만 준다.
+pub(crate) fn roomy_bitrate(base: u64, most: u64, room_bps: f64, was: u64, viewers: usize) -> u64 {
+    let viewers = viewers.max(1) as u64;
+    let step = (base / 12).max(1);
+    let room = room_bps.max(0.0) as u64;
+    let spare = ((room as f64 * ROOM_SHARE) as u64).saturating_sub(base) / viewers;
+    let fits = (base + spare) / step * step;
+    let together = base + was.saturating_sub(base) * viewers;
+    let keep = if together <= room { was } else { 0 };
+    fits.max(keep).clamp(base, most)
+}
+
 /// 공유를 시작할 때 거는 비트레이트 바닥을 이만큼 뒤에 푼다.
 ///
 /// 시작 비트레이트만 다시 정해서는 libwebrtc의 낮아진 추정이 그대로라서, 잠깐 바닥(최소 비트레이트)을
@@ -169,6 +199,9 @@ impl ShareSettings {
     /// 자동이면 1080p 30fps의 `max_bitrate_bps`를 기준으로 화소 수 × fps에 비례해 정하고 1~6Mbps 안으로
     /// 맞춘다. 화면 공유는 libwebrtc가 해상도를 지키고 fps를 낮추므로, 1080p 60fps에 30fps 기준 상한을
     /// 쓰면 fps가 떨어진다 (#104, #130).
+    ///
+    /// 업로드가 모자란지, 친구가 대신 보낼지는 이 값으로 정한다. 보는 사람이 적고 여유가 있을 때
+    /// 더 보내는 몫은 [`most_bitrate`]가 정한다.
     pub fn max_bitrate_for(&self, size: Option<(u32, u32)>, fps: u32) -> u64 {
         if !self.max_bitrate_auto {
             return self.max_bitrate_bps;
@@ -804,6 +837,33 @@ fn rate(prev: &mut Option<(i64, u64)>, ts_us: i64, bytes: u64) -> f64 {
     r
 }
 
+/// 지금 쓰는 길 (고른 후보 쌍). 아직 정해지지 않았으면 `None`.
+///
+/// 길이 바뀌면 옛 길도 `nominated`로 남아서 그것만으로는 모른다 (#245).
+fn path_in_use(stats: &[RtcStats]) -> Option<&CandidatePairStats> {
+    let pairs = || {
+        stats.iter().filter_map(|s| match s {
+            RtcStats::CandidatePair(c) => Some(c),
+            _ => None,
+        })
+    };
+    let chosen = stats.iter().find_map(|s| match s {
+        RtcStats::Transport(t) => {
+            pairs().find(|p| p.rtc.id == t.transport.selected_candidate_pair_id)
+        }
+        _ => None,
+    });
+    chosen.or_else(|| pairs().find(|p| p.candidate_pair.nominated))
+}
+
+/// [`link_sample`]이 보낸 양을 재려고 지난번에 읽은 것.
+#[derive(Debug, Default)]
+pub(crate) struct PathHistory {
+    /// 어느 길의 숫자인지. 길마다 따로 세므로 바뀌면 처음부터 다시 잰다.
+    path: String,
+    sent: Option<(i64, u64)>,
+}
+
 /// libwebrtc 통계에서 화면 공유에 필요한 숫자만 뽑는다.
 ///
 /// `camera`는 카메라 영상 자리의 이름(mid)이다. 나머지 영상은 화면이다.
@@ -872,8 +932,15 @@ pub(crate) fn summarize(
     out.video_send = screen.map(&mut sent);
     out.camera_send = face.map(&mut sent);
     let face_id = face.map(|o| o.rtc.id.as_str());
-    let mut local_candidate_id = None;
-    let mut remote_candidate_id = None;
+    let path = path_in_use(stats).map(|c| &c.candidate_pair);
+    if let Some(p) = path {
+        if p.available_outgoing_bitrate > 0.0 {
+            out.available_outgoing_bps = Some(p.available_outgoing_bitrate);
+        }
+        if p.current_round_trip_time > 0.0 {
+            out.rtt_ms = Some(p.current_round_trip_time * 1000.0);
+        }
+    }
     for s in stats {
         match s {
             RtcStats::InboundRtp(i) if i.stream.kind == "video" => {
@@ -894,17 +961,6 @@ pub(crate) fn summarize(
                     codec: codec_of(&i.stream.codec_id),
                 });
             }
-            RtcStats::CandidatePair(c) if c.candidate_pair.nominated => {
-                let p = &c.candidate_pair;
-                if p.available_outgoing_bitrate > 0.0 {
-                    out.available_outgoing_bps = Some(p.available_outgoing_bitrate);
-                }
-                if p.current_round_trip_time > 0.0 {
-                    out.rtt_ms = Some(p.current_round_trip_time * 1000.0);
-                }
-                local_candidate_id = Some(p.local_candidate_id.clone());
-                remote_candidate_id = Some(p.remote_candidate_id.clone());
-            }
             // 받는 쪽이 알려 준 내 화면의 손실 (소리와 카메라는 보지 않는다)
             RtcStats::RemoteInboundRtp(r)
                 if r.stream.kind == "video"
@@ -916,18 +972,18 @@ pub(crate) fn summarize(
         }
     }
     // 후보의 종류와 망 종류만 본다 (주소와 포트는 로그에 남기지 않는다).
-    if let Some(id) = local_candidate_id {
+    if let Some(id) = path.map(|p| &p.local_candidate_id) {
         if let Some(c) = stats.iter().find_map(|s| match s {
-            RtcStats::LocalCandidate(c) if c.rtc.id == id => Some(&c.local_candidate),
+            RtcStats::LocalCandidate(c) if c.rtc.id == *id => Some(&c.local_candidate),
             _ => None,
         }) {
             out.route = c.candidate_type.map(|t| format!("{t:?}").to_lowercase());
             out.network = c.network_type.clone().filter(|n| !n.is_empty());
         }
     }
-    if let Some(id) = remote_candidate_id {
+    if let Some(id) = path.map(|p| &p.remote_candidate_id) {
         out.remote_route = stats.iter().find_map(|s| match s {
-            RtcStats::RemoteCandidate(c) if c.rtc.id == id => c
+            RtcStats::RemoteCandidate(c) if c.rtc.id == *id => c
                 .remote_candidate
                 .candidate_type
                 .map(|t| format!("{t:?}").to_lowercase()),
@@ -946,13 +1002,16 @@ pub(crate) fn summarize(
 pub(crate) fn link_sample(
     stats: &[RtcStats],
     camera: Option<&str>,
-    history: &mut Option<(i64, u64)>,
+    history: &mut PathHistory,
     cap_bps: f64,
 ) -> Option<crate::relay::LinkSample> {
-    let pair = stats.iter().find_map(|s| match s {
-        RtcStats::CandidatePair(c) if c.candidate_pair.nominated => Some(c),
-        _ => None,
-    })?;
+    let pair = path_in_use(stats)?;
+    if history.path != pair.rtc.id {
+        *history = PathHistory {
+            path: pair.rtc.id.clone(),
+            sent: None,
+        };
+    }
     let p = &pair.candidate_pair;
     let relayed = stats.iter().any(|s| match s {
         RtcStats::LocalCandidate(c) if c.rtc.id == p.local_candidate_id => c
@@ -990,7 +1049,7 @@ pub(crate) fn link_sample(
     });
     Some(crate::relay::LinkSample {
         available_bps: p.available_outgoing_bitrate.max(0.0),
-        sent_bps: rate(history, pair.rtc.timestamp, p.bytes_sent),
+        sent_bps: rate(&mut history.sent, pair.rtc.timestamp, p.bytes_sent),
         relayed,
         video_limited,
     })
@@ -1372,6 +1431,73 @@ mod tests {
         assert_eq!(m(Some((640, 360)), 15), 1_000_000);
         // 아직 크기를 모르면 1080p로 본다
         assert_eq!(m(None, 30), 3_000_000);
+    }
+
+    #[test]
+    fn a_few_viewers_share_what_four_would_use() {
+        const M: u64 = 1_000_000;
+        // 1080p 60fps
+        let sixty: Vec<u64> = (0..9).map(|n| most_bitrate(6 * M, n)).collect();
+        let want = [10, 10, 10, 8, 6, 6, 6, 6, 6].map(|m| m * M);
+        assert_eq!(sixty, want);
+        // 1080p 30fps
+        assert_eq!(
+            [1, 2, 3, 4].map(|n| most_bitrate(3 * M, n)),
+            [5, 5, 4, 3].map(|m| m * M)
+        );
+        // 보는 사람을 모두 합쳐도 네 명이 볼 때보다 많이 쓰지 않는다
+        for base in [M, 2_666_667, 3 * M, 6 * M] {
+            for n in 1..=4 {
+                assert!(most_bitrate(base, n) * n as u64 <= base * 4, "{base} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn more_is_used_only_when_there_is_room() {
+        const M: u64 = 1_000_000;
+        let got = |room: f64| roomy_bitrate(6 * M, 10 * M, room * 1e6, 6 * M, 1);
+        // 여유가 7.5Mbps는 넘어야 6Mbps보다 더 쓴다
+        assert_eq!([0.0, 3.0, 6.0, 7.5].map(got), [6 * M; 4]);
+        assert_eq!(got(10.0), 8 * M);
+        assert_eq!([12.5, 13.0, 100.0].map(got), [10 * M; 3]);
+        // 한 번 올린 뒤에는 그만큼 들어가는 동안 그대로 둬서, 여유가 흔들려도 압축기를 자꾸 건드리지 않는다
+        let after = |was: u64, room: f64| roomy_bitrate(6 * M, 10 * M, room * 1e6, was, 1);
+        assert_eq!(
+            [12.0, 10.0, 8.0].map(|r| after(8 * M, r)),
+            [9_500_000, 8 * M, 8 * M]
+        );
+        assert_eq!([7.9, 3.0].map(|r| after(8 * M, r)), [6 * M; 2]);
+        assert_eq!(after(10 * M, 9.5), 7_500_000);
+        // 보는 사람이 늘면 여유와 상관없이 나눈 몫까지 내려간다
+        assert_eq!(roomy_bitrate(6 * M, 8 * M, 50e6, 10 * M, 3), 8 * M);
+        for room in 0..200 {
+            let room = room as f64 / 10.0;
+            let used = got(room);
+            assert!(used == 6 * M || used as f64 <= room * 0.8e6 + 1.0, "{room}");
+        }
+        assert_eq!(roomy_bitrate(6 * M, 6 * M, 100e6, 6 * M, 4), 6 * M);
+    }
+
+    #[test]
+    fn viewers_do_not_use_the_same_room_twice() {
+        const M: u64 = 1_000_000;
+        // 여유 10Mbps가 두 연결에서 똑같이 보인다. 한 명이면 8Mbps지만 둘이면 7Mbps씩이다.
+        let two = |room: f64, was| roomy_bitrate(6 * M, 10 * M, room * 1e6, was, 2);
+        assert_eq!(
+            [10.0, 12.5, 17.5].map(|r| two(r, 6 * M)),
+            [7 * M, 8 * M, 10 * M]
+        );
+        // 둘이 2Mbps씩 더 쓰는 것이 여유에 들어가는 동안만 그대로 둔다
+        assert_eq!([10.0, 9.9].map(|r| two(r, 8 * M)), [8 * M, 6_500_000]);
+        for (n, room) in (1..4).flat_map(|n| (0..40).map(move |r| (n, r as f64))) {
+            let cap = roomy_bitrate(6 * M, 10 * M, room * 1e6, 0, n);
+            let extra = (cap - 6 * M) * n as u64;
+            assert!(
+                extra == 0 || (6 * M + extra) as f64 <= room * 0.8e6,
+                "{n} {room}"
+            );
+        }
     }
 
     #[test]
@@ -1821,7 +1947,7 @@ mod tests {
 
     #[test]
     fn link_is_sampled_from_the_chosen_pair() {
-        let mut history = None;
+        let mut history = PathHistory::default();
         assert!(link_sample(&[], None, &mut history, 3e6).is_none());
         link_sample(&call_stats(1_000_000, 0, "none"), None, &mut history, 3e6).unwrap();
         let s = link_sample(
@@ -1841,6 +1967,59 @@ mod tests {
         )
         .unwrap();
         assert!(s.video_limited);
+    }
+
+    /// 길이 바뀌면 옛 길도 `nominated`로 남는다. 지금 쓰는 길은 `transport`가 알려 준다 (#245).
+    #[test]
+    fn the_path_in_use_is_read_even_if_an_old_one_stays() {
+        let old = r#"{"type":"candidate-pair","id":"old","nominated":true,
+            "localCandidateId":"lo","remoteCandidateId":"ro","timestamp":1000000,"bytesSent":900}"#;
+        let used = r#"{"type":"candidate-pair","id":"used","nominated":true,
+            "localCandidateId":"lu","remoteCandidateId":"ru","timestamp":1000000,"bytesSent":5000,
+            "currentRoundTripTime":0.02,"availableOutgoingBitrate":3000000.0}"#;
+        let transport = |id: &str| {
+            format!(r#"{{"type":"transport","id":"t","selectedCandidatePairId":"{id}"}}"#)
+        };
+        let ends = r#"{"type":"local-candidate","id":"lo","candidateType":"host","networkType":"wifi"},
+            {"type":"remote-candidate","id":"ro","candidateType":"host"},
+            {"type":"local-candidate","id":"lu","candidateType":"relay","networkType":"ethernet"},
+            {"type":"remote-candidate","id":"ru","candidateType":"host"}"#;
+        let read = |list: [&str; 3]| {
+            let s = stats(&format!("[{},{ends}]", list.join(",")));
+            let sample = link_sample(&s, None, &mut PathHistory::default(), 1e6).unwrap();
+            let seen = summarize(&s, None, &mut StatsHistory::default());
+            (
+                sample.available_bps,
+                sample.relayed,
+                seen.available_outgoing_bps,
+                seen.rtt_ms,
+                seen.network,
+            )
+        };
+        let in_use = (3e6, true, Some(3e6), Some(20.0), Some("ethernet".into()));
+        let t = transport("used");
+        assert_eq!(read([old, used, &t]), in_use);
+        assert_eq!(read([used, old, &t]), in_use);
+        assert_eq!(read([&t, old, used]), in_use);
+        // 많이 보낸 적 있는 길로 바뀌어도, 그동안 보낸 것을 방금 보낸 것으로 세지 않는다
+        let mut history = PathHistory::default();
+        let mut sent = |now: u64, id: &str, bytes: u64| {
+            let s = stats(&format!(
+                r#"[{{"type":"candidate-pair","id":"{id}","timestamp":{now},"bytesSent":{bytes}}},{}]"#,
+                transport(id)
+            ));
+            let sample = link_sample(&s, None, &mut history, 1e6).unwrap();
+            sample.sent_bps
+        };
+        assert_eq!(sent(1_000_000, "a", 0), 0.0);
+        assert_eq!(sent(2_000_000, "a", 125_000), 1e6);
+        assert_eq!(sent(3_000_000, "b", 90_000_000), 0.0);
+        assert_eq!(sent(4_000_000, "b", 90_125_000), 1e6);
+        // 고른 길을 모르면 nominated인 첫 길을 본다
+        for unknown in ["", "gone"] {
+            let t = transport(unknown);
+            assert_eq!(read([used, old, &t]), in_use, "{unknown:?}");
+        }
     }
 
     #[test]
@@ -1865,7 +2044,7 @@ mod tests {
                 {{"type":"outbound-rtp","id":"o","kind":"video","active":{active},
                   "targetBitrate":{target:.1},"framesPerSecond":{sent_fps:.1}}}]"#
             ));
-            let got = link_sample(&s, None, &mut None, 1e6).unwrap();
+            let got = link_sample(&s, None, &mut PathHistory::default(), 1e6).unwrap();
             assert!(!got.relayed, "고르지 않은 후보가 TURN인 것은 상관없다");
             assert_eq!(
                 got.video_limited, limited,
@@ -1959,7 +2138,9 @@ mod tests {
     fn a_blurry_face_is_not_a_blurry_screen() {
         let limited = |screen, camera| {
             let s = screen_and_camera(1_000_000, screen, camera);
-            link_sample(&s, FACE, &mut None, 3e6).unwrap().video_limited
+            link_sample(&s, FACE, &mut PathHistory::default(), 3e6)
+                .unwrap()
+                .video_limited
         };
         assert!(!limited(FINE, SHORT));
         assert!(limited(SHORT, FINE));
@@ -1974,7 +2155,7 @@ mod tests {
                 _ => {}
             }
         }
-        let got = link_sample(&still, FACE, &mut None, 3e6).unwrap();
+        let got = link_sample(&still, FACE, &mut PathHistory::default(), 3e6).unwrap();
         assert!(!got.video_limited, "멈춘 화면은 모자란 것이 아니다");
     }
 }

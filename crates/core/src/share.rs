@@ -107,6 +107,7 @@ impl ControlMessage {
 /// 상대가 공유한 화면을 받는 출구.
 pub struct RemoteVideo {
     stream: NativeVideoStream,
+    life: crate::call::Life,
 }
 
 impl std::fmt::Debug for RemoteVideo {
@@ -116,15 +117,16 @@ impl std::fmt::Debug for RemoteVideo {
 }
 
 impl RemoteVideo {
-    pub(crate) fn new(track: RtcVideoTrack) -> Self {
+    pub(crate) fn new(track: RtcVideoTrack, life: crate::call::Life) -> Self {
         Self {
+            life,
             stream: NativeVideoStream::new(track),
         }
     }
 
-    /// 받아서 푼 다음 프레임. 트랙이 끝나면 `None`.
+    /// 받아서 푼 다음 프레임. 연결이 끝나면 `None`.
     pub async fn next_frame(&mut self) -> Option<BoxVideoFrame> {
-        self.stream.next().await
+        self.life.until_end(self.stream.next()).await
     }
 }
 
