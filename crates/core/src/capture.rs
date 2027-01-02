@@ -427,7 +427,7 @@ fn new_capturer(kind: CapturerKind, cursor: bool) -> Result<DesktopCapturer> {
     let mut options = DesktopCapturerOptions::new(source_type);
     options.set_include_cursor(cursor);
     #[cfg(target_os = "macos")]
-    jojal_sysaudio::capture_real_pixels();
+    if std::env::var_os("JOJAL_OLD").is_none() { jojal_sysaudio::capture_real_pixels(); }
     #[cfg(target_os = "macos")]
     options.set_sck_system_picker(kind == CapturerKind::SystemPicker);
     DesktopCapturer::new(options).ok_or_else(|| match kind {
