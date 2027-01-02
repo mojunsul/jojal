@@ -39,7 +39,7 @@ impl Fitter {
             #[cfg(target_os = "macos")]
             gpu: jojal_screen::GpuShrink::new()
                 .inspect_err(|e| log::warn!("화면을 CPU로 줄임: {e}"))
-                .ok(),
+                .ok().filter(|_| std::env::var_os("JOJAL_CPU").is_none()),
         }
     }
 
@@ -54,7 +54,7 @@ impl Fitter {
             stride: frame.stride(),
             size: (w as u32, h as u32),
             // 다른 운영체제의 캡처기가 바뀐 곳을 빠짐없이 적는지는 확인하지 않았다.
-            marked: cfg!(target_os = "macos") && frame.changed(),
+            marked: cfg!(target_os = "macos") && std::env::var_os("JOJAL_CPU").is_none() && frame.changed(),
         })
     }
 

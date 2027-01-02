@@ -1,0 +1,17 @@
+name: probe-gpu
+on: { push: { branches: ["probe/gpu"] } }
+permissions: { contents: read }
+jobs:
+  px:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: |
+          cargo build --release -p jojal-core --example grabwin > build.log 2>&1 || tail -60 build.log
+          clang++ -std=c++20 -O2 -fobjc-arc .probe/px.mm -o px -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics
+          clang -fobjc-arc -dynamiclib .probe/pick.m -o pick.dylib -framework Foundation -framework ScreenCaptureKit; cp target/release/examples/grabwin .
+          one() { echo "== $1"; env HOLD=1 $2 ./px > /dev/null & sleep 8; env DYLD_INSERT_LIBRARIES=$PWD/pick.dylib $3 ./grabwin || true; wait $! || true; }
+          for i in 1 2; do one "움직임 CPU" A=1 JOJAL_CPU=1; one "움직임 GPU" A=1 A=1; done; one "멈춤 CPU" STILL=1 JOJAL_CPU=1; one "멈춤 GPU" STILL=1 A=1
+          cargo test --release -p jojal-screen -p jojal-core --lib -- fit:: shrink:: mac_pixels --nocapture 2>&1 | grep -E "^error|dB|^test|panicked|GPU" -A4
