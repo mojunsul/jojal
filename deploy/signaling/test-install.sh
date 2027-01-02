@@ -6,9 +6,9 @@ set -euo pipefail
 [ "${GITHUB_ACTIONS:-}" = true ] || { echo "CI 러너에서만 돌린다"; exit 1; }
 bin=$(realpath "$1")
 here=$(cd "$(dirname "$0")" && pwd)
-www=$(mktemp -d); chmod 755 "$www"
 port=18080 sport=18787
-export JOJAL_RELEASE_URL=http://127.0.0.1:$port
+# shellcheck source=deploy/signaling/test-release.sh
+. "$here/test-release.sh"
 A=20260101-aaaaaaa B=20260102-bbbbbbb C=20260103-ccccccc
 
 step() { echo "::group::$*"; }
@@ -16,16 +16,14 @@ ok() { echo "::endgroup::"; echo "통과: $*"; }
 # grep -q는 찾자마자 끝나서, 아직 쓰는 중인 앞 명령을 죽인다(pipefail이면 실패로 보인다). 그래서 다 받은 뒤에 찾는다.
 has() { grep -q -- "$1" <<<"$2"; }
 fail() { echo "::endgroup::"; echo "::error::실패: $*"; sudo journalctl -u jojal-signaling -n 40 --no-pager || true; exit 1; }
-publish() { rm -f "$www"/*; "$here/package.sh" "$1" "$2" "$www"; }
 server() { sudo --preserve-env=JOJAL_RELEASE_URL jojal-server "$@"; }
 expect_version() { [ "$(cat /opt/jojal/current/VERSION)" = "$1" ] || fail "판이 $1이어야 함 (지금 $(cat /opt/jojal/current/VERSION))"; }
 
-python3 -m http.server "$port" --bind 127.0.0.1 --directory "$www" >/dev/null 2>&1 &
-web=$!
-trap 'kill $web 2>/dev/null || true' EXIT
+trap 'kill ${web:-} 2>/dev/null || true' EXIT
+serve_release
 
 step "포트를 다른 프로그램이 쓰면 설치하지 않음"
-publish "$bin" "$A"; sleep 1
+publish "$bin" "$A"
 if sudo --preserve-env=JOJAL_RELEASE_URL bash "$www/jojal-server" install --port "$port"; then fail "쓰는 포트인데 설치됨"; fi
 [ ! -e /opt/jojal ] || fail "실패한 설치가 파일을 남김"
 ok "포트 충돌 막기"
