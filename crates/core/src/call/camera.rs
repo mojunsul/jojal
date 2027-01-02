@@ -223,10 +223,11 @@ impl Engine {
         let Some(s) = self.sessions.get_mut(&peer) else {
             return;
         };
+        let life = s.alive.life();
         if !std::mem::replace(&mut s.remote_camera_sent, true) {
             self.emit(CallEvent::RemoteCameraVideo {
                 name: self.name(&peer),
-                video: RemoteVideo::new(video),
+                video: RemoteVideo::new(video, life),
             });
         }
     }
