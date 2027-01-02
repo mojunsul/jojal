@@ -51,7 +51,7 @@ int main() { @autoreleasepool {
     SCContentFilter* f = kind ? [[SCContentFilter alloc] initWithDesktopIndependentWindow:win] : [[SCContentFilter alloc] initWithDisplay:disp excludingWindows:@[]];
     CGFloat pw = f.contentRect.size.width * f.pointPixelScale, ph = f.contentRect.size.height * f.pointPixelScale;
     printf("%s contentRect %s pointPixelScale %.1f\n", kind ? "창" : "화면", NSStringFromRect(f.contentRect).UTF8String, f.pointPixelScale);
-    struct { const char* n; SCCaptureResolutionType r; double w, h; BOOL fit; } cs[] = {{"nominal", SCCaptureResolutionNominal, pw, ph, NO}, {"best", SCCaptureResolutionBest, pw, ph, NO}, {"best-sck", SCCaptureResolutionBest, 1660, 1080, YES}, {"auto", SCCaptureResolutionAutomatic, pw, ph, NO}, {"best1440", SCCaptureResolutionBest, 2214, 1440, YES}};
+    struct { const char* n; SCCaptureResolutionType r; double w, h; BOOL fit; } cs[] = {{"nominal", SCCaptureResolutionNominal, pw, ph, NO}, {"best", SCCaptureResolutionBest, pw, ph, NO}, {"best-sck", SCCaptureResolutionBest, 1660, 1080, YES}, {"auto", SCCaptureResolutionAutomatic, pw, ph, NO}};
     for (auto& q : cs) {
       SCStreamConfiguration* g = [SCStreamConfiguration new]; g.pixelFormat = kCVPixelFormatType_32BGRA; g.colorSpaceName = kCGColorSpaceSRGB; g.captureResolution = q.r; g.width = q.w; g.height = q.h; if (q.fit) g.scalesToFit = YES;
       __block BOOL ok = NO;
