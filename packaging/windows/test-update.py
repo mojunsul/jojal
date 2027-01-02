@@ -113,12 +113,22 @@ assert same_person() == me, "설치하지 못했는데 신원이나 대화가 �
 ok("설치하지 못하면 쓰던 앱이 다시 열림")
 
 # 완료 조건 2, 3, 9: 다 되면 새 버전으로 다시 열리고 내 정보는 그대로다.
+# 앱이 꺼지는 데 시간이 걸려도 설치 프로그램이 기다린다. 다른 폴더에서 켠 Jojal을 천천히 꺼지는 앱으로 삼는다.
+slow_exe = work / "slow/Jojal.exe"
+slow_exe.parent.mkdir()
+shutil.copy(exe, slow_exe)
+slow = subprocess.Popen([slow_exe, "--home", work / "slow/home"], creationflags=subprocess.DETACHED_PROCESS)
+wait_until("천천히 꺼질 앱이 뜸", lambda: windows_of(slow.pid))
+open_app(*update)
+wait_until("앱이 스스로 닫힘", lambda: [p for p, _ in running()] == [slow.pid])
+time.sleep(8)
+assert [p for p, _ in running()] == [slow.pid] and digest(exe) == old, "앱이 다 꺼지기 전에 바꿈"
+slow.kill()
 started = time.monotonic()
-first = open_app(*update)
-wait_until("새 버전이 열림", lambda: [p for p, _ in running() if p != first], 120)
+wait_until("새 버전이 열림", lambda: [p for p, _ in running() if p != slow.pid], 120)
+print(f"앱이 꺼지고 새 버전이 열릴 때까지 {time.monotonic() - started:.1f}초")
 says(f"({NEXT_BUILD}) 시작")
 says("지난번 업데이트: 됨")
-print(f"켜고 나서 새 버전이 열릴 때까지 {time.monotonic() - started:.1f}초 (확인하기 전의 5초 포함)")
 [(pid, path)] = running()
 assert path == exe, f"설치한 앱이 아닌 것이 열림: {path}"
 assert digest(exe) == digest(source / "Jojal.exe"), "새 버전이 깔리지 않음"
