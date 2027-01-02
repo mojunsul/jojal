@@ -10,12 +10,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: |
           (cargo build --release -p jojal-core --examples > build.log 2>&1 || tail -40 build.log) & B=$!
-          (HOMEBREW_NO_AUTO_UPDATE=1 brew install libvmaf > brew.log 2>&1 || tail brew.log) & V=$!
           curl -sLf -o bbb.zip https://download.blender.org/demo/movies/BBB/bbb_sunflower_1080p_60fps_normal.mp4.zip && unzip -q bbb.zip & Z=$!
           curl -sL -r 0-640000000 -o crowd.y4m https://media.xiph.org/video/derf/y4m/crowd_run_1080p50.y4m & C=$!
           python3 -m venv v; . v/bin/activate; pip -q install numpy pillow imageio-ffmpeg
           swiftc -O .probe/vt.swift -o vt
           clang++ -std=c++20 -O2 -fobjc-arc .probe/px.mm -o px -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics 2>&1 | grep -E "error" || true; ./px > px.log & P=$!; (sleep 120; kill $P) 2>/dev/null & wait $P || true; ls *.bgra
           wait $B || true; (cargo install ssimulacra2_rs --no-default-features > ss.log 2>&1 || cargo install ssimulacra2_rs > ss.log 2>&1 || tail -20 ss.log)
-          wait $V || true; wait $Z || true; wait $C || true; cp target/release/examples/labmany .; which vmaf ssimulacra2_rs; ssimulacra2_rs image --help | head -5 || true
-          python .probe/score.py || true
+          wait $Z || true; wait $C || true; cp target/release/examples/labmany .; which ssimulacra2_rs; ssimulacra2_rs image --help | head -5 || true
+          python .probe/color.py || true
