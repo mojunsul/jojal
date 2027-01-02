@@ -60,7 +60,7 @@ jobs:
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           MARK: ${{ github.ref != 'refs/heads/main' && '-test' || '' }}
         shell: bash # 파이프 앞이 실패해도 멈춘다
-        run: packaging/build-name.sh "$SHA" "$MARK" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+        run: packaging/build-name.sh "$SHA" "$MARK" | sed "s,0.1.0,0.3.7," | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
 
   build:
     name: ${{ matrix.name }}
