@@ -33,7 +33,7 @@ static double cpu() { rusage u; getrusage(RUSAGE_SELF, &u); return u.ru_utime.tv
 @implementation Out
 - (void)stream:(SCStream*)s didOutputSampleBuffer:(CMSampleBufferRef)b ofType:(SCStreamOutputType)t { if (CMSampleBufferGetImageBuffer(b)) self.n++; }
 @end
-int main() { @autoreleasepool {
+int main() { setvbuf(stdout, nullptr, _IONBF, 0); @autoreleasepool {
   [NSApplication sharedApplication]; [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular]; [NSApp finishLaunching];
   printf("화면 %lu개, 권한 %d\n", NSScreen.screens.count, CGPreflightScreenCaptureAccess());
   CGVirtualDisplayDescriptor* d = [CGVirtualDisplayDescriptor new]; d.queue = dispatch_get_main_queue(); d.name = @"Retina"; d.maxPixelsWide = 3420; d.maxPixelsHigh = 2224; d.sizeInMillimeters = CGSizeMake(290, 188); d.productID = 0x1234; d.vendorID = 0x3456; d.serialNum = 1;
@@ -46,7 +46,7 @@ int main() { @autoreleasepool {
   NSRect fr = scr.frame;
   NSWindow* w = [[NSWindow alloc] initWithContentRect:fr styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO]; Page* page = [Page new]; w.contentView = page; [w setFrame:fr display:YES]; w.level = NSScreenSaverWindowLevel; [w orderFrontRegardless]; spin(2);
   __block SCShareableContent* c = nil; __block BOOL done = NO;
-  [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent* x, NSError* e) { c = [x retain]; if (e) NSLog(@"%@", e); done = YES; }]; while (!done) spin(.1);
+  [SCShareableContent getShareableContentWithCompletionHandler:^(SCShareableContent* x, NSError* e) { c = x; if (e) NSLog(@"%@", e); done = YES; }]; while (!done) spin(.1);
   SCDisplay* disp = nil; for (SCDisplay* x in c.displays) if (x.displayID == v.displayID) disp = x; SCWindow* win = nil; for (SCWindow* x in c.windows) if (x.windowID == (CGWindowID)w.windowNumber) win = x;
   for (int kind = 0; kind < 2; kind++) {
     SCContentFilter* f = kind ? [[SCContentFilter alloc] initWithDesktopIndependentWindow:win] : [[SCContentFilter alloc] initWithDisplay:disp excludingWindows:@[]];
@@ -58,7 +58,7 @@ int main() { @autoreleasepool {
       __block BOOL ok = NO;
       [SCScreenshotManager captureSampleBufferWithFilter:f configuration:g completionHandler:^(CMSampleBufferRef b, NSError* e) {
         if (e || !b) { NSLog(@"%@", e); ok = YES; return; }
-        NSArray* at = (NSArray*)CMSampleBufferGetSampleAttachmentsArray(b, NO); CVPixelBufferRef p = CMSampleBufferGetImageBuffer(b); CVPixelBufferLockBaseAddress(p, 1);
+        NSArray* at = (__bridge NSArray*)CMSampleBufferGetSampleAttachmentsArray(b, NO); CVPixelBufferRef p = CMSampleBufferGetImageBuffer(b); CVPixelBufferLockBaseAddress(p, 1);
         size_t W = CVPixelBufferGetWidth(p), H = CVPixelBufferGetHeight(p), S = CVPixelBufferGetBytesPerRow(p); NSDictionary* a = at.count ? at[0] : @{};
         printf("  %s 정한 %.0fx%.0f 나온 %zux%zu scaleFactor %s contentScale %s rect %s\n", q.n, q.w, q.h, W, H, [[a[SCStreamFrameInfoScaleFactor] description] UTF8String], [[a[SCStreamFrameInfoContentScale] description] UTF8String], [[[a[SCStreamFrameInfoContentRect] description] stringByReplacingOccurrencesOfString:@"\n" withString:@""] UTF8String]);
         FILE* o = fopen([[NSString stringWithFormat:@"px-%d-%s-%zux%zu.bgra", kind, q.n, W, H] UTF8String], "wb"); for (size_t y = 0; y < H; y++) fwrite((char*)CVPixelBufferGetBaseAddress(p) + y * S, 4, W, o); fclose(o);

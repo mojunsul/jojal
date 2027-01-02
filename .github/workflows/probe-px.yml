@@ -8,5 +8,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: |
-          sw_vers; clang++ -std=c++20 -O2 -fno-objc-arc .probe/px.mm -o px -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics 2>&1 | grep -E "error" || true; ./px & P=$!; (sleep 120; kill $P) & wait $P || true
+          sw_vers; clang++ -std=c++20 -O2 -fobjc-arc .probe/px.mm -o px -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics 2>&1 | grep -E "error" || true; ./px & P=$!; (sleep 120; kill $P) & wait $P || true
           python3 -m venv v; . v/bin/activate; pip -q install numpy pillow; python .probe/px.py
