@@ -1,0 +1,15 @@
+name: 공개 주소가 Actions에서 닿는지 보기 (임시)
+on:
+  push:
+    branches: [probe/server-signal]
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          for path in / /new-version; do
+            curl -s -o /dev/null -D - -w '%{http_code}\n' --max-time 10 --http1.1 \
+              -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
+              -H 'Sec-WebSocket-Key: am9qYWwtc3RhdHVzLWNoaw==' "https://jojal.mojunsul.com$path" | grep -iE '^HTTP|^cf-mitigated|^server|^[0-9]{3}$' || true
+          done
