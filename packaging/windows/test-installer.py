@@ -70,6 +70,12 @@ assert not running(), "창 없이 설치했는데 앱이 켜짐"
 [entry] = app_list()
 print("앱 목록:", {k: entry.get(k) for k in ("DisplayName", "DisplayVersion", "Publisher", "DisplayIcon", "UninstallString")})
 assert entry["DisplayName"] == "Jojal", "앱 목록에 나오는 이름이 다름"
+version = os.environ["JOJAL_BUILD"].split(" ")[0]
+assert entry["DisplayVersion"] == version, f"앱 목록의 버전이 {version}이 아님"
+number = version.split("-")[0]
+show = "(Get-Item $env:EXE).VersionInfo | ForEach-Object { $_.FileVersion, $_.ProductVersion, [string]$_.FileVersionRaw, [string]$_.ProductVersionRaw }"
+about = subprocess.run(["powershell", "-NoProfile", "-Command", show], env={**os.environ, "EXE": str(exe)}, capture_output=True, text=True, check=True)
+assert about.stdout.split() == [number, number, f"{number}.0", f"{number}.0"], f"실행 파일 속성의 버전이 다름: {about.stdout.split()}"
 pid = open_from_start_menu()
 wait_until("신원이 만들어짐", (config / "identity.key").exists)
 wait_until("대화를 저장할 곳이 만들어짐", (config / "chats/check").exists)

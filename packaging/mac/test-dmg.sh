@@ -51,6 +51,12 @@ codesign --verify --strict "$installed" || fail "옮긴 앱의 서명이 깨짐"
 "$here/test-app.sh" "$installed"
 ok "끌어다 놓은 앱이 열림"
 
+# Finder의 정보 가져오기에 나오는 버전
+version=${JOJAL_BUILD%%[ -]*}
+shown=$(defaults read "$installed/Contents/Info" CFBundleShortVersionString)
+[ "$shown" = "$version" ] || fail "앱에 적힌 버전이 ${version}이 아님: $shown"
+ok "정보 가져오기에 나오는 버전: $shown"
+
 # 완료 조건 2: .dmg로 묶어도 서명이 그대로다. 그래야 허용해 둔 마이크와 화면 기록이 이어진다.
 [ -n "$(cdhash "$packaged")" ] && [ "$(cdhash "$installed")" = "$(cdhash "$packaged")" ] || fail "묶으면서 앱이 바뀜"
 [ "$(requirement "$installed")" = "$(requirement "$packaged")" ] || fail "묶으면서 서명 요구사항이 바뀜"

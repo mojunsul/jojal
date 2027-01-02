@@ -15,7 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from app_window import windows_of
 from installed_app import app_list, close, config, digest, exe, running, same_person
-from update_release import BUILD, NEXT_BUILD, Release, make_next, need_key, ok, wait_until
+from update_release import NEXT_COMMIT, NEXT_VERSION, Release, make_next, need_key, ok, wait_until
 
 if not os.environ.get("CI"):
     sys.exit("설치한 앱을 실제로 바꾸는 시험이라 CI에서만 돌립니다.")
@@ -64,7 +64,7 @@ shutil.copytree(built, source)
 release_folder.mkdir()
 make_next(source / "Jojal.exe")
 subprocess.run(
-    [iscc, "/Qp", f"/DSource={source}", f"/DBuild={NEXT_BUILD}", f"/O{release_folder}", iss], check=True
+    [iscc, "/Qp", f"/DSource={source}", f"/DNumber={NEXT_VERSION}", f"/O{release_folder}", iss], check=True
 )
 good = (release_folder / SETUP).read_bytes()
 release = Release(release_folder)
@@ -130,13 +130,13 @@ slow.kill()
 started = time.monotonic()
 wait_until("새 버전이 열림", lambda: [p for p, _ in running() if p != slow.pid], 120)
 print(f"앱이 꺼지고 새 버전이 열릴 때까지 {time.monotonic() - started:.1f}초")
-says(f"({NEXT_BUILD}) 시작")
+says(f"Jojal {NEXT_VERSION} ({NEXT_COMMIT}) 시작")
 says("지난번 업데이트: 됨")
 [(pid, path)] = running()
 assert path == exe, f"설치한 앱이 아닌 것이 열림: {path}"
 assert digest(exe) == digest(source / "Jojal.exe"), "새 버전이 깔리지 않음"
 [entry] = app_list()
-assert NEXT_BUILD in entry["DisplayVersion"] and BUILD not in entry["DisplayVersion"], entry["DisplayVersion"]
+assert entry["DisplayVersion"] == NEXT_VERSION, entry["DisplayVersion"]
 wait_until("받은 설치 파일이 지워짐", lambda: not (config / "update").exists())
 wait_until("창이 뜸", lambda: windows_of(pid) == ["Jojal"])
 close(pid)

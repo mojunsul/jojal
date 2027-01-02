@@ -13,7 +13,7 @@ use crate::{NoticeItem, UpdateState};
 fn offer() -> Offer {
     Offer {
         built: 2,
-        label: "2027-01-02 abcdef0".into(),
+        label: "0.1.7".into(),
         size: 100,
         sha256: String::new(),
         file: "",
@@ -143,7 +143,7 @@ fn a_new_version_is_told_under_the_friends() {
         let fake = Fake::new(|| Ok(Some(offer())));
         let w = open(&fake);
         becomes(&w, UpdateState::Available);
-        assert!(shows(&w, "새 버전이 있어요") && shows(&w, "1월 2일 버전"));
+        assert!(shows(&w, "새 버전이 있어요") && shows(&w, "버전 0.1.7"));
         let button = find(&w, "업데이트");
         let (at, size) = (button.absolute_position(), button.size());
         assert!(at.x + size.width < 292.0, "왼쪽 목록 안");

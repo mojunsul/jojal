@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
-from update_release import NEXT_BUILD, Release, make_next, need_key, ok, wait_until
+from update_release import NEXT_COMMIT, NEXT_VERSION, Release, make_next, need_key, ok, wait_until
 
 if not os.environ.get("CI"):
     sys.exit("설치한 앱을 실제로 바꾸는 시험이라 CI에서만 돌립니다.")
@@ -152,7 +152,7 @@ ok("디스크 이미지에서 켠 앱은 바꾸지 않고 알림")
 started = time.monotonic()
 first = open_app(*update)
 wait_until("새 버전이 열림", lambda: running() and first not in running(), 120)
-says(f"({NEXT_BUILD}) 시작")
+says(f"Jojal {NEXT_VERSION} ({NEXT_COMMIT}) 시작")
 says("지난번 업데이트: 됨")
 print(f"켜고 나서 새 버전이 열릴 때까지 {time.monotonic() - started:.1f}초 (확인하기 전의 5초 포함)")
 assert cdhash(installed) == cdhash(new_app) != old, "새 버전이 깔리지 않음"

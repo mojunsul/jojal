@@ -525,12 +525,12 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
 fn show_update(w: &AppWindow, sample: Sample) {
     let (state, detail) = match sample {
         Sample::About => (UpdateState::Latest, ""),
-        Sample::Update | Sample::AboutUpdate => (UpdateState::Available, "1월 2일 버전"),
-        Sample::UpdateLoading => (UpdateState::Downloading, "1월 2일 버전"),
+        Sample::Update | Sample::AboutUpdate => (UpdateState::Available, "버전 0.1.1"),
+        Sample::UpdateLoading => (UpdateState::Downloading, "버전 0.1.1"),
         Sample::UpdateFailed => (UpdateState::Failed, "인터넷 연결을 확인해 주세요"),
         _ => return,
     };
-    w.set_build_label("0.1.0 (2026-12-30 523de0b)".into());
+    w.set_version("0.1.0".into());
     w.set_update_works(true);
     w.set_update_state(state);
     w.set_update_detail(detail.into());

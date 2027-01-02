@@ -66,7 +66,7 @@ slint::include_modules!();
 
 /// Jojal 데스크톱 앱
 #[derive(Parser, Debug)]
-#[command(version, about)]
+#[command(version = desktop::build().version, about)]
 struct Args {
     /// 신원 키와 친구 목록을 둘 폴더 (CLI `jojal`과 같은 폴더를 쓴다)
     #[arg(long, env = "JOJAL_HOME")]
@@ -215,7 +215,7 @@ fn main() {
         desktop::log_to_file(&home);
         log::info!(
             "Jojal {} 시작 ({} {}), 폴더 {}",
-            desktop::build_label(),
+            desktop::build().full(),
             std::env::consts::OS,
             std::env::consts::ARCH,
             home.dir().display()
@@ -601,7 +601,7 @@ fn name_test_person(home: &Home, profile: &Profile) -> Result<()> {
 
 /// 정보 창의 로그 폴더, 시험용으로 하나 더 열기 단추.
 fn wire_desktop(window: &AppWindow, home: &Home) {
-    window.set_build_label(desktop::build_label().into());
+    window.set_version(desktop::build().shown().into());
     if home.person > 1 {
         window.set_person_label(format!("시험용 {}", home.person).into());
     }
@@ -865,7 +865,7 @@ mod tests {
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
-    use crate::testing::{on_ui, window, TempDir};
+    use crate::testing::{on_ui, shows, window, TempDir};
 
     #[test]
     fn sizes_are_even_and_in_range() {
@@ -1082,7 +1082,11 @@ mod tests {
             let before = w.get_status_text();
             let me = Home::open(dir.0.clone(), false).unwrap();
             wire_desktop(&w, &me);
-            assert_eq!(w.get_build_label(), desktop::build_label().as_str());
+            assert_eq!(w.get_version(), desktop::build().shown().as_str());
+            w.set_version("0.1.7".into());
+            w.set_show_about(true);
+            assert!(shows(&w, "버전 0.1.7"), "정보에 번호만 나온다");
+            w.set_show_about(false);
             assert_eq!(
                 (w.get_person_label(), w.get_status_text()),
                 ("".into(), before)

@@ -47,8 +47,24 @@ env:
   PYTHONUTF8: "1"
 
 jobs:
+  # 한 번만 정해서 Mac, Windows, 안내가 늘 같은 번호가 되게 한다.
+  version:
+    name: 버전 정하기
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.name.outputs.JOJAL_BUILD }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: name
+        env:
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          MARK: ${{ github.ref != 'refs/heads/main' && '-test' || '' }}
+        shell: bash # 파이프 앞이 실패해도 멈춘다
+        run: packaging/build-name.sh "$SHA" "$MARK" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+
   build:
     name: ${{ matrix.name }}
+    needs: version
     runs-on: ${{ matrix.os }}
     outputs:
       mac-signature: ${{ steps.sign.outputs.signature }}
@@ -61,6 +77,8 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      JOJAL_BUILD: ${{ needs.version.outputs.build }}
     steps:
       - uses: actions/checkout@v4
       - name: 서명 시험 (Mac)
@@ -70,10 +88,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: 앱에 적을 판 정하기
-        env:
-          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: packaging/build-name.sh "$SHA" >> "$GITHUB_ENV"
       - name: 빌드
         run: cargo build --release --locked -p jojal-app
       - name: 오픈소스 라이선스 모으기
@@ -102,7 +116,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DBuild=$env:JOJAL_BUILD" packaging\windows\jojal.iss
+          $number = $env:JOJAL_BUILD.Split(" ")[0]
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DNumber=$number" packaging\windows\jojal.iss
           exit $LASTEXITCODE
       # 앱은 켜자마자 서버에 접속한다. 시험이 실제 서버에 붙지 않게 이 컴퓨터로 돌린다.
       - name: 서버 이름을 이 컴퓨터로 돌리기
@@ -155,16 +170,17 @@ jobs:
           if-no-files-found: error
 
   publish-test:
-    name: 올리는 스크립트 시험
+    name: 버전을 정하고 올리는 스크립트 시험
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck --severity=warning packaging/*.sh packaging/mac/*.sh
+      - run: packaging/test-build-name.sh
       - run: packaging/test-publish.sh
 
   publish:
     name: 릴리스에 올리기
-    needs: [build, publish-test]
+    needs: [version, build, publish-test]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -173,6 +189,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: app-latest
+      JOJAL_BUILD: ${{ needs.version.outputs.build }}
       MAC_SIGNATURE: ${{ needs.build.outputs.mac-signature }}
     steps:
       - uses: actions/checkout@v4
@@ -181,8 +198,6 @@ jobs:
           path: dist
           merge-multiple: true
           skip-decompress: true
-      - name: 앱에 적은 판 읽기
-        run: packaging/build-name.sh "$GITHUB_SHA" >> "$GITHUB_ENV"
       # 키는 이 단계에만 넘긴다. 앱이 새 버전을 알아보는 안내(update.json)에 서명한다.
       - name: 올리기
         env:

@@ -43,7 +43,7 @@ struct Flow {
     updater: Arc<dyn Updater>,
     /// 지금 받는 일을 그만두게 하는 스위치. 새로 받을 때마다 새로 만든다.
     stop: Arc<AtomicBool>,
-    /// 찾은 버전 ("1월 2일 버전")
+    /// 찾은 버전 ("버전 0.1.1")
     found: Option<String>,
     timers: [Timer; 2],
 }
@@ -133,9 +133,9 @@ fn checked(w: &AppWindow, loud: bool, got: Result<Option<Offer>, Problem>) {
     match got {
         Ok(Some(offer)) => {
             log::info!("새 버전이 있음: {}", offer.label);
-            let day = day(&offer.label);
-            show(w, UpdateState::Available, &day);
-            flow(|f| f.found = Some(day));
+            let version = format!("버전 {}", offer.label);
+            show(w, UpdateState::Available, &version);
+            flow(|f| f.found = Some(version));
         }
         Ok(None) => {
             log::info!("최신 버전임");
@@ -274,25 +274,7 @@ fn explain(e: &Problem) -> &'static str {
     }
 }
 
-/// "2027-01-02 523de0b" → "1월 2일 버전"
-fn day(label: &str) -> String {
-    let date = label.split(' ').next().unwrap_or_default();
-    let mut parts = date.split('-').skip(1).map(str::parse::<u32>);
-    match (parts.next(), parts.next()) {
-        (Some(Ok(month)), Some(Ok(day))) => format!("{month}월 {day}일 버전"),
-        _ => label.to_owned(),
-    }
-}
-
 // ── 진짜로 바꾸는 일 ──
-
-/// 이 앱의 커밋 시각. CI가 묶을 때 `JOJAL_BUILT`로 넣어 준다. 직접 빌드한 앱에는 없다.
-fn built() -> Option<u64> {
-    // black_box: CI가 실행 파일에 적힌 이 숫자만 바꿔 다음 버전을 만들 수 있게, 글자 그대로 남긴다.
-    std::hint::black_box(option_env!("JOJAL_BUILT"))?
-        .parse()
-        .ok()
-}
 
 /// 받은 파일을 잠깐 두는 곳. 앱을 켤 때마다 비운다.
 fn folder(base: &Path) -> PathBuf {
@@ -399,7 +381,7 @@ fn disk(e: std::io::Error) -> Problem {
 /// 그때는 누르지 않아도 바로 업데이트한다. 서명은 그때도 똑같이 확인한다.
 pub fn prepare(w: &AppWindow, home: &Home, from: Option<String>) {
     let first_window = home.person == 1 && !home.in_use;
-    let (Some(os), Some(mine), true) = (Os::here(), built(), first_window) else {
+    let (Some(os), Some(mine), true) = (Os::here(), desktop::build().built(), first_window) else {
         return wire(w, None, None);
     };
     let last = how_it_went(&home.base, mine);

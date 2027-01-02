@@ -8,6 +8,8 @@ default-members = ["crates/app"]
 exclude = ["vendor"]
 
 [workspace.package]
+# 앱의 버전은 여기서만 정한다. 새 기능이 들어가면 가운데를 올린다 (0.1.5 다음에 0.2.0). 정식 버전은 1.0.0이다.
+# 끝자리는 릴리스에 올릴 때마다 저절로 오르니 고치지 않는다 (packaging/build-name.sh).
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
