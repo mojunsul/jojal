@@ -152,6 +152,10 @@ jobs:
           else
             python3 packaging/windows/test-update.py target/installer
           fi
+      - name: 깔려 있는 앱에서 업데이트해 보기 (한 번만)
+        env:
+          MAC_SIGNING_KEY: ${{ secrets.MAC_SIGNING_KEY }}
+        run: python3 packaging/probe.py
       - name: 진짜 릴리스에서 안내 읽어 보기
         env:
           JOJAL_RELEASE_TEST: "1"
