@@ -51,6 +51,7 @@ use tokio::task::JoinHandle;
 use crate::audio::Beeper;
 use crate::camera::{Camera, CameraProblem};
 use crate::capture::{CaptureConfig, CaptureEvent, CaptureSnapshot, CaptureTarget};
+use crate::fanout::Outlet;
 use crate::media_key::{encode_hex, MediaEncryption, MediaKeys};
 use crate::profile::{Friend, Friends};
 use crate::quality::{
@@ -829,6 +830,8 @@ struct PendingCandidate {
 
 /// 친구 한 명과의 연결 하나. 그룹 통화에서는 방의 친구마다 하나씩 있다(메시).
 struct Session {
+    /// 내 화면과 카메라를 받아 이 친구에게 보내는 곳. 연결과 함께 사라진다.
+    outlets: Vec<Arc<Outlet>>,
     /// 이 연결로 받는 소리와 영상을 읽는 쪽이 함께 끝나게 한다
     alive: Alive,
     generation: u64,
@@ -1927,7 +1930,7 @@ impl Engine {
 
     /// 화면 공유 영상 트랙을 연결에 붙인다. 오디오 트랙과 같은 때에 붙인다.
     ///
-    /// 모든 연결의 트랙이 같은 영상 소스를 쓴다. 공유하지 않을 때는 소스에 프레임이 들어가지 않아
+    /// 연결마다 영상 소스가 따로 있어 느린 친구가 나머지를 늦추지 않는다 ([`crate::fanout`]). 공유하지 않을 때는 소스에 프레임이 들어가지 않아
     /// 영상 데이터가 나가지 않는다. 연결마다 인코더가 따로 있어서, 친구마다 그 회선에 맞는 화질로 간다.
     ///
     /// `offer`는 내가 응답하는 쪽일 때 상대가 고른 코덱과 제안에 든 코덱 이름이다 ([`screen_codecs`]).
@@ -1937,9 +1940,10 @@ impl Engine {
         pc: &PeerConnection,
         offer: Option<(Option<&str>, &[String])>,
     ) -> Result<()> {
+        let outlet = self.share.pictures.outlet();
         let track = self
             .factory
-            .create_video_track(SCREEN_TRACK, self.share.source.clone());
+            .create_video_track(SCREEN_TRACK, outlet.source());
         let track_for_restore = track.clone();
         let track_id = track.id();
         let sender = pc
@@ -1967,6 +1971,7 @@ impl Engine {
         if let Some(s) = self.sessions.get_mut(peer) {
             s.video_sender = Some(sender);
             s.screen_track = Some(track_for_restore);
+            s.outlets.push(outlet);
         }
         Ok(())
     }
@@ -2795,6 +2800,7 @@ impl Engine {
         self.sessions.insert(
             peer,
             Session {
+                outlets: vec![],
                 alive: Alive::default(),
                 generation,
                 peer,

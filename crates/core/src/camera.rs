@@ -17,9 +17,9 @@ pub use jojal_camera::{list as list_cameras, CameraInfo, Problem as CameraProble
 use jojal_camera::{CameraStream, Frame, Wanted};
 use libwebrtc::native::yuv_helper;
 use libwebrtc::video_frame::{I420Buffer, VideoBuffer, VideoFrame, VideoRotation};
-use libwebrtc::video_source::native::NativeVideoSource;
 
 use crate::capture::{fit_within, now_us};
+use crate::fanout::Fanout;
 use crate::video::FacePattern;
 
 /// 카메라로 보내는 가장 큰 크기.
@@ -42,7 +42,7 @@ type Stopped = Box<dyn FnOnce(CameraProblem) + Send>;
 /// 찍힌 장면이 가는 곳.
 struct Sinks {
     preview: Preview,
-    call: Option<NativeVideoSource>,
+    call: Option<Arc<Fanout>>,
     stopped: Option<Stopped>,
 }
 
@@ -66,14 +66,14 @@ impl Shared {
         self.frames.fetch_add(1, Ordering::Relaxed);
         let mut sinks = self.sinks();
         let buffer = match &sinks.call {
-            Some(source) => {
+            Some(call) => {
                 let frame = VideoFrame {
                     rotation: VideoRotation::VideoRotation0,
                     timestamp_us: now_us(),
                     frame_metadata: None,
                     buffer,
                 };
-                source.capture_frame(&frame);
+                call.send(&frame);
                 frame.buffer
             }
             None => buffer,
@@ -192,11 +192,11 @@ impl Camera {
     /// 찍은 장면을 통화로도 보낸다. 멈췄을 때의 알림도 통화가 받는다.
     pub(crate) fn send_to(
         &self,
-        source: NativeVideoSource,
+        call: Arc<Fanout>,
         on_stopped: impl FnOnce(CameraProblem) + Send + 'static,
     ) {
         let mut sinks = self.shared.sinks();
-        sinks.call = Some(source);
+        sinks.call = Some(call);
         sinks.stopped = Some(Box::new(on_stopped));
     }
 }

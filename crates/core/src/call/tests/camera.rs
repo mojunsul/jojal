@@ -167,7 +167,7 @@ async fn both_sides_have_a_place_for_a_camera_and_nothing_goes_out_yet() {
         assert_eq!(clashing_formats(&sdp.to_string()), [""; 0]);
         let again =
             s.e.factory
-                .create_video_track("x", s.e.share.source.clone());
+                .create_video_track("x", s.e.share.pictures.outlet().source());
         s.e.on_remote_camera_track(k, again);
         assert!(s.log().is_empty(), "연결마다 한 번만 넘긴다");
     }
@@ -223,7 +223,7 @@ async fn an_old_app_is_called_without_a_camera() {
         ),
         (
             MediaStreamTrack::Video(
-                factory.create_video_track("jojal-screen", share.source.clone()),
+                factory.create_video_track("jojal-screen", share.pictures.outlet().source()),
             ),
             "jojal",
         ),

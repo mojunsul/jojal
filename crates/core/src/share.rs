@@ -12,9 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use futures_util::StreamExt;
-use libwebrtc::video_frame::{BoxVideoFrame, I420Buffer, VideoFrame, VideoRotation};
-use libwebrtc::video_source::native::NativeVideoSource;
-use libwebrtc::video_source::VideoResolution;
+use libwebrtc::video_frame::{BoxVideoFrame, VideoFrame, VideoRotation};
 use libwebrtc::video_stream::native::NativeVideoStream;
 use libwebrtc::video_track::RtcVideoTrack;
 use serde::{Deserialize, Serialize};
@@ -22,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use libwebrtc::audio_source::native::NativeAudioSource;
 
 use crate::capture::{CaptureConfig, CaptureEvent, ScreenCapture};
+use crate::fanout::Fanout;
 use crate::share_audio::{OnProblem, RunningShareAudio, ShareAudioFeed};
 
 /// 제어용 데이터 채널 이름.
@@ -29,8 +28,6 @@ pub(crate) const CONTROL_LABEL: &str = "jojal-control";
 /// 제어용 데이터 채널 번호. 두 쪽이 이 번호로 각자 채널을 만든다(negotiated).
 /// 채팅 채널은 libwebrtc가 0, 1, 2…를 자동으로 고르므로 겹치지 않게 크게 잡는다.
 pub(crate) const CONTROL_CHANNEL_ID: i32 = 100;
-/// 공유 전 영상 소스의 자리 크기 (픽셀). 실제 크기는 첫 화면을 찍을 때 정해진다.
-const IDLE_SIZE: u32 = 16;
 /// 제어 메시지 최대 크기.
 pub(crate) const MAX_CONTROL_BYTES: usize = 4 * 1024;
 
@@ -135,8 +132,8 @@ impl RemoteVideo {
 
 /// 내 화면 공유 상태. [`crate::call::CallHandle`]과 통화 엔진이 함께 쓴다.
 pub(crate) struct LocalShare {
-    /// 연결마다 만드는 화면 트랙이 프레임을 받는 곳 (통화 내내 하나)
-    pub(crate) source: NativeVideoSource,
+    /// 찍은 화면을 연결마다 나눠 주는 곳
+    pub(crate) pictures: Arc<Fanout>,
     /// 연결마다 만드는 공유 소리 트랙이 소리를 받는 곳 (통화 내내 하나)
     pub(crate) audio_source: NativeAudioSource,
     capture: Mutex<Option<ScreenCapture>>,
@@ -148,26 +145,9 @@ pub(crate) struct LocalShare {
 }
 
 impl LocalShare {
-    /// tokio 런타임 안에서 불러야 한다 (libwebrtc 영상 소스가 런타임에 작은 태스크를 띄운다).
     pub(crate) fn new() -> Arc<Self> {
-        // 화면 공유로 표시하면 libwebrtc가 움직임보다 선명도를 우선한다.
-        let source = NativeVideoSource::new(
-            VideoResolution {
-                width: IDLE_SIZE,
-                height: IDLE_SIZE,
-            },
-            true,
-        );
-        // libwebrtc(LiveKit)는 첫 프레임이 들어오기 전까지 검은 화면을 1초에 10장씩 넣는다.
-        // 공유 전에는 아무것도 보내지 않도록, 아직 연결이 없을 때 작은 검은 프레임 한 장을 넣어 멈춘다.
-        source.capture_frame(&VideoFrame {
-            rotation: VideoRotation::VideoRotation0,
-            timestamp_us: 0,
-            frame_metadata: None,
-            buffer: I420Buffer::new_black(IDLE_SIZE, IDLE_SIZE),
-        });
         Arc::new(Self {
-            source,
+            pictures: Fanout::new(true),
             audio_source: crate::share_audio::new_source(),
             capture: Mutex::new(None),
             audio_wanted: Mutex::new(None),
@@ -214,11 +194,11 @@ impl LocalShare {
         // 있고, 그때 엔진이 바로 소리를 켠다 (`start_audio`).
         *self.audio_wanted.lock().unwrap_or_else(|e| e.into_inner()) =
             feed.map(|f| (f, Arc::new(on_audio_problem) as OnProblem));
-        let source = self.source.clone();
+        let pictures = self.pictures.clone();
         let capture = ScreenCapture::start(
             config,
             move |frame| {
-                source.capture_frame(&VideoFrame {
+                pictures.send(&VideoFrame {
                     rotation: VideoRotation::VideoRotation0,
                     timestamp_us: frame.timestamp_us,
                     frame_metadata: None,

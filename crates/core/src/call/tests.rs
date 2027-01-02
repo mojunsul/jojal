@@ -698,6 +698,104 @@ async fn offer_and_answer_set_up_everything() {
     assert_eq!(a.s(&kb).remote_session, session);
 }
 
+/// 엔진 여럿이 서로의 시그널과 libwebrtc 알림을 주고받으며 `d` 동안 돈다.
+async fn run_together(sides: &mut [Side], d: Duration) {
+    let until = Instant::now() + d;
+    while Instant::now() < until {
+        for i in 0..sides.len() {
+            while let Ok((generation, ev)) = sides[i].pc.try_recv() {
+                let of = |s: &&Session| s.generation == generation;
+                let peer = sides[i].e.sessions.values().find(of).map(|s| s.peer);
+                if let Some(peer) = peer {
+                    sides[i].e.on_pc_event(peer, ev).await;
+                }
+            }
+            for s in sides[i].signals() {
+                let to = sides.iter_mut().find(|o| o.e.me == s.to).unwrap();
+                let signal = SignalingEvent::Signal {
+                    from: s.from,
+                    session: s.session,
+                    body: s.body,
+                };
+                to.e.on_signaling(signal).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// 한 친구의 인터넷이 느려 그 연결의 fps를 낮춰도, 나머지가 보는 화면과 얼굴은 그대로다 (#237).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_slow_friend_does_not_slow_the_others() {
+    let mut sides = identities::<3>().map(|i| Side::with(i, config()));
+    let keys = [0, 1, 2].map(|i| sides[i].e.me);
+    for (i, side) in sides.iter_mut().enumerate() {
+        for j in (0..3).filter(|j| *j != i) {
+            side.friend_with(["가", "나", "다"][j], keys[j]);
+        }
+    }
+    for (i, side) in sides.iter_mut().enumerate() {
+        for j in (0..3).filter(|j| *j != i) {
+            let joined = SignalingEvent::PeerJoined(keys[j]);
+            side.e.on_signaling(joined).await;
+        }
+    }
+    let all_connected = async {
+        let both = |s: &Side| s.e.sessions.values().filter(|s| s.connected).count() == 2;
+        while !sides.iter().all(both) {
+            run_together(&mut sides, Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), all_connected)
+        .await
+        .expect("연결");
+
+    let screen = CaptureConfig {
+        target: crate::capture::CaptureTarget::TestPattern {
+            width: 320,
+            height: 180,
+        },
+        fps: 30,
+        ..CaptureConfig::default()
+    };
+    sides[0].e.share.start(screen, |_| {}, |_| {}).unwrap();
+    let face = crate::camera::CameraTarget::Pattern {
+        width: 320,
+        height: 180,
+        person: 0,
+    };
+    let face = Camera::open(face, |_| {}, |_| {}).unwrap();
+    sides[0].e.camera.start(face, |_, _| {});
+    sides[0].e.on_camera_on();
+    for k in [keys[1], keys[2]] {
+        let want = ControlMessage::CameraWant { height: 180 };
+        sides[0].hear(k, want).await;
+    }
+    run_together(&mut sides, Duration::from_secs(2)).await;
+
+    // libwebrtc가 느린 연결에서 하듯, 나에게 가는 영상만 1초에 1장으로 묶는다
+    let slow = sides[0].s(&keys[1]);
+    for sender in [&slow.video_sender, &slow.camera_sender] {
+        let sender = sender.as_ref().unwrap();
+        let mut params = sender.parameters();
+        params.encodings[0].max_framerate = Some(1.0);
+        sender.set_parameters(params).unwrap();
+    }
+    run_together(&mut sides, Duration::from_secs(2)).await;
+    sides[0].e.read_stats().await;
+    run_together(&mut sides, Duration::from_secs(3)).await;
+    let stats = sides[0].e.read_stats().await;
+    let fps = |name: &str| {
+        let p = stats.iter().find(|p| p.name == name).unwrap();
+        let of = |v: &Option<crate::quality::VideoSendStats>| v.as_ref().map_or(0.0, |v| v.fps);
+        (of(&p.stats.video_send), of(&p.stats.camera_send))
+    };
+    let (slow, fine) = (fps("나"), fps("다"));
+    // 시험 기계가 바쁘면 멀쩡한 쪽도 30장이 안 나온다. 묶은 1장과 뚜렷이 다르기만 하면 된다.
+    assert!(slow.0 <= 2.5 && slow.1 <= 2.5, "느린 친구: {slow:?}");
+    assert!(fine.0 >= 5.0 && fine.1 >= 5.0, "멀쩡한 친구: {fine:?}");
+}
+
 /// 암호화는 연결이 이어질 수 있기 전에 붙어 있어야 한다: 제안과 응답을 내보내기 전에 (#156).
 #[tokio::test]
 async fn encryption_is_attached_before_offer_and_answer_go_out() {
