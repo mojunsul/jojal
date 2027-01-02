@@ -1724,7 +1724,7 @@ impl Engine {
                 self.announce_host();
                 self.on_peer_present(peer).await
             }
-            SignalingEvent::PeerLeft(peer) => {
+            SignalingEvent::PeerLeft { peer, .. } => {
                 self.order.retain(|p| *p != peer);
                 self.announce_host();
                 self.present.remove(&peer);
@@ -1758,7 +1758,9 @@ impl Engine {
             SignalingEvent::ServerError { code, message } => {
                 log::debug!("서버 오류 {code:?}: {message}");
             }
-            SignalingEvent::Disconnected(_) => unreachable!("run()에서 처리함"),
+            SignalingEvent::Retrying(_)
+            | SignalingEvent::Rejoined(_)
+            | SignalingEvent::Disconnected(_) => unreachable!("run()에서 처리함"),
         }
     }
 

@@ -32,8 +32,8 @@ use crate::call::IceServerConfig;
 pub enum SignalingEvent {
     /// 새 피어가 방에 들어옴
     PeerJoined(PublicKey),
-    /// 피어가 방에서 나감
-    PeerLeft(PublicKey),
+    /// 피어가 방에서 나감. `lost`면 서버와의 접속만 끊긴 것이라 통화는 이어져 있을 수 있다.
+    PeerLeft { peer: PublicKey, lost: bool },
     /// 피어가 보낸 시그널 (서명 확인 완료)
     Signal {
         from: PublicKey,
@@ -42,7 +42,11 @@ pub enum SignalingEvent {
     },
     /// 서버가 요청을 거절함 (예: 받는 사람이 이미 나감)
     ServerError { code: ErrorCode, message: String },
-    /// 서버 연결이 끊김
+    /// 서버 연결이 끊겨 스스로 다시 들어가는 중 ([`SignalingClient::stay`]로 들어갔을 때만)
+    Retrying(String),
+    /// 방에 다시 들어감. 지금 방에 있는 피어들
+    Rejoined(Vec<PublicKey>),
+    /// 서버 연결이 끝남. 더는 아무것도 오지 않는다.
     Disconnected(String),
 }
 
@@ -130,102 +134,282 @@ pub async fn submit_revocation(url: &str, revocation: &Revocation) -> Result<()>
     }
 }
 
+/// 이 간격으로 서버에 ping을 보낸다. 와이파이가 바뀌면 옛 접속은 오류 없이 조용해지기만 한다.
+const PING_EVERY: Duration = Duration::from_secs(10);
+/// 서버가 이만큼 조용하면 끊긴 것으로 본다.
+const SILENCE: Duration = Duration::from_secs(25);
+
+/// 서버와의 접속이 살아 있는지 보는 때.
+#[derive(Clone, Copy)]
+struct Watch {
+    ping: Duration,
+    silence: Duration,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self {
+            ping: PING_EVERY,
+            silence: SILENCE,
+        }
+    }
+}
+
+/// 방에 들어가지 못한 까닭.
+enum Refused {
+    /// 다시 해도 들어갈 수 없음
+    ForGood(anyhow::Error),
+    /// 지금은 안 되지만 나중에는 될 수 있음
+    ForNow(anyhow::Error),
+}
+
+impl Refused {
+    fn why(self) -> anyhow::Error {
+        match self {
+            Self::ForGood(e) | Self::ForNow(e) => e,
+        }
+    }
+}
+
+/// 방 접속이 끝난 까닭.
+enum End {
+    /// 우리가 닫음
+    Closed,
+    /// 끊김. 다시 들어가 볼 만하다.
+    Dropped(String),
+    /// 서버가 내보냄 (폐기된 키, 같은 키의 다른 접속이 자리를 대신함)
+    Removed(String),
+}
+
+/// `attempt`번 실패한 뒤 다시 들어가기까지 쉬는 시간. `roll`은 0 이상 1 미만의 임의 값이다.
+/// 서버가 다시 켜질 때 모두가 한꺼번에 몰리지 않게 저마다 다르게 쉰다.
+fn rejoin_wait(attempt: u32, roll: f64) -> Duration {
+    let most = Duration::from_secs(1 << attempt.min(3));
+    most.mul_f64(0.5 + roll / 2.0)
+}
+
+/// 0 이상 1 미만의 임의 값.
+fn roll() -> f64 {
+    random_bytes::<2>().map_or(0.5, |b| f64::from(u16::from_be_bytes(b)) / 65536.0)
+}
+
+/// 방에 들어간다. `resume`은 끊긴 접속을 이어 가는 것인지.
+async fn enter(
+    url: &str,
+    room: &str,
+    identity: &Identity,
+    resume: bool,
+) -> Result<(Ws, Vec<PublicKey>, Vec<IceServer>), Refused> {
+    // 1. challenge → join
+    let (mut ws, nonce) = open(url).await.map_err(Refused::ForNow)?;
+    let me = identity.public_key();
+    let join = ClientMessage::Join {
+        protocol: PROTOCOL_VERSION,
+        room: room.to_owned(),
+        peer: me,
+        signature: identity.sign(&join_signing_bytes(&nonce, room, &me)),
+        resume,
+    };
+    let text = serde_json::to_string(&join).expect("직렬화는 실패하지 않음");
+    ws.send(Message::text(text))
+        .await
+        .context("입장 메시지 보내기 실패")
+        .map_err(Refused::ForNow)?;
+
+    // 2. welcome
+    match recv(&mut ws).await.map_err(Refused::ForNow)? {
+        ServerMessage::Welcome { peers, ice, .. } => Ok((ws, peers, ice)),
+        ServerMessage::Error { code, message } => {
+            let e = anyhow!("서버가 입장을 거절함 ({code:?}): {message}");
+            Err(match code {
+                ErrorCode::Revoked
+                | ErrorCode::BadRoom
+                | ErrorCode::BadSignature
+                | ErrorCode::ProtocolMismatch => Refused::ForGood(e),
+                _ => Refused::ForNow(e),
+            })
+        }
+        other => Err(Refused::ForNow(anyhow!(
+            "서버 응답이 예상과 다름: {other:?}"
+        ))),
+    }
+}
+
+/// 방 접속 하나를 끝날 때까지 돌린다.
+async fn run_room(
+    ws: &mut Ws,
+    out: &mut mpsc::UnboundedReceiver<ClientMessage>,
+    events: &mpsc::UnboundedSender<SignalingEvent>,
+    guard: &mut ReplayGuard,
+    watch: Watch,
+) -> End {
+    let mut pace = Pacer::new(SEND_RATE, SEND_BURST);
+    let mut ping = tokio::time::interval(watch.ping);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut heard = tokio::time::Instant::now();
+    loop {
+        let wait = pace.wait(Instant::now());
+        tokio::select! {
+            _ = tokio::time::sleep_until(heard + watch.silence) => {
+                return End::Dropped("서버가 응답하지 않음".into());
+            }
+            _ = ping.tick() => {
+                if let Err(e) = ws.send(Message::Ping(Vec::new().into())).await {
+                    return End::Dropped(format!("보내기 실패: {e}"));
+                }
+            }
+            // 서버의 초당 메시지 제한에 걸리면 그 메시지는 버려진다.
+            // 8명 방에 들어가면 ICE 후보가 한꺼번에 수십 개 나오므로, 여기서 줄 세워 천천히 보낸다.
+            _ = tokio::time::sleep(wait), if !wait.is_zero() => {}
+            msg = out.recv(), if wait.is_zero() => {
+                let Some(msg) = msg else {
+                    let _ = ws.close(None).await;
+                    return End::Closed;
+                };
+                pace.take(Instant::now());
+                let text = serde_json::to_string(&msg).expect("직렬화는 실패하지 않음");
+                if let Err(e) = ws.send(Message::text(text)).await {
+                    return End::Dropped(format!("보내기 실패: {e}"));
+                }
+            }
+            incoming = ws.next() => {
+                let msg = match incoming {
+                    None | Some(Ok(Message::Close(_))) => {
+                        return End::Dropped("서버가 연결을 닫음".into())
+                    }
+                    Some(Err(e)) => return End::Dropped(format!("서버 연결 오류: {e}")),
+                    Some(Ok(msg)) => msg,
+                };
+                heard = tokio::time::Instant::now();
+                let Message::Text(msg) = msg else { continue };
+                let msg: ServerMessage = match serde_json::from_str(msg.as_str()) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        log::warn!("서버 메시지 형식 오류: {e}");
+                        continue;
+                    }
+                };
+                let event = match msg {
+                    ServerMessage::PeerJoined { peer } => SignalingEvent::PeerJoined(peer),
+                    ServerMessage::PeerLeft { peer, lost } => {
+                        SignalingEvent::PeerLeft { peer, lost }
+                    }
+                    ServerMessage::Relay { from, envelope } => {
+                        match guard.open(&envelope, &from, now_ms()) {
+                            Ok(SignedSignal { from, session, body, .. }) => {
+                                SignalingEvent::Signal { from, session, body }
+                            }
+                            Err(e) => {
+                                log::warn!("{} 의 시그널을 버림: {e}", from.short());
+                                continue;
+                            }
+                        }
+                    }
+                    // 방에 들어온 뒤에 오는 이 두 오류는 내보낸다는 뜻이다.
+                    ServerMessage::Error {
+                        code: ErrorCode::AlreadyJoined,
+                        ..
+                    } => return End::Removed("다른 기기에서 이 통화에 들어왔어요".into()),
+                    ServerMessage::Error {
+                        code: ErrorCode::Revoked,
+                        ..
+                    } => return End::Removed("폐기된 키예요".into()),
+                    ServerMessage::Error { code, message } => {
+                        log::warn!("시그널링 서버 오류 {code:?}: {message}");
+                        SignalingEvent::ServerError { code, message }
+                    }
+                    ServerMessage::Challenge { .. }
+                    | ServerMessage::Welcome { .. }
+                    | ServerMessage::Online { .. }
+                    | ServerMessage::Found { .. }
+                    | ServerMessage::Revoked { .. } => continue,
+                };
+                if events.send(event).is_err() {
+                    let _ = ws.close(None).await;
+                    return End::Closed;
+                }
+            }
+        }
+    }
+}
+
+/// 될 때까지 방에 다시 들어간다. 다시 들어갈 수 없게 되었으면 그 까닭을, 아무도 듣지 않으면 `None`을 준다.
+async fn rejoin(
+    url: &str,
+    room: &str,
+    identity: &Identity,
+    events: &mpsc::UnboundedSender<SignalingEvent>,
+) -> Result<(Ws, Vec<PublicKey>), Option<anyhow::Error>> {
+    let mut attempt = 0;
+    loop {
+        let again = async {
+            tokio::time::sleep(rejoin_wait(attempt, roll())).await;
+            enter(url, room, identity, true).await
+        };
+        let entered = tokio::select! {
+            _ = events.closed() => return Err(None),
+            entered = again => entered,
+        };
+        match entered {
+            Ok((ws, peers, _)) => return Ok((ws, peers)),
+            Err(Refused::ForGood(e)) => return Err(Some(e)),
+            Err(Refused::ForNow(e)) => log::info!("방에 다시 들어가지 못함: {e:#}"),
+        }
+        attempt += 1;
+    }
+}
+
 impl SignalingClient {
-    /// 서버(`ws://호스트:포트`나 `wss://도메인`)에 접속해 `room` 방에 들어간다.
+    /// 서버(`ws://호스트:포트`나 `wss://도메인`)에 접속해 `room` 방에 들어간다. 접속이 끊기면 끝난다.
     pub async fn connect(url: &str, room: &str, identity: Arc<Identity>) -> Result<Joined> {
+        Self::start(url, room, identity, false, Watch::default()).await
+    }
+
+    /// [`connect`](Self::connect)처럼 들어가되, 접속이 끊기면 스스로 다시 들어간다 (#236).
+    ///
+    /// 이 클라이언트와 이벤트 통로는 그대로 쓸 수 있다. 끊긴 동안 보낸 시그널은 다시 들어간 뒤에 나간다.
+    pub async fn stay(url: &str, room: &str, identity: Arc<Identity>) -> Result<Joined> {
+        Self::start(url, room, identity, true, Watch::default()).await
+    }
+
+    async fn start(
+        url: &str,
+        room: &str,
+        identity: Arc<Identity>,
+        stay: bool,
+        watch: Watch,
+    ) -> Result<Joined> {
         if !is_valid_room_name(room) {
             bail!("방 이름은 글자, 숫자, -, _ 로 1~64자여야 함");
         }
-        // 1. challenge → join
-        let (mut ws, nonce) = open(url).await?;
-        let me = identity.public_key();
-        let join = ClientMessage::Join {
-            protocol: PROTOCOL_VERSION,
-            room: room.to_owned(),
-            peer: me,
-            signature: identity.sign(&join_signing_bytes(&nonce, room, &me)),
-        };
-        ws.send(Message::text(serde_json::to_string(&join)?))
+        let (mut ws, peers, ice) = enter(url, room, &identity, false)
             .await
-            .context("입장 메시지 보내기 실패")?;
+            .map_err(Refused::why)?;
 
-        // 2. welcome
-        let (peers, ice) = match recv(&mut ws).await? {
-            ServerMessage::Welcome { peers, ice, .. } => (peers, usable_ice(ice)),
-            ServerMessage::Error { code, message } => {
-                bail!("서버가 입장을 거절함 ({code:?}): {message}")
-            }
-            other => bail!("서버 응답이 예상과 다름: {other:?}"),
-        };
-
-        // 3. 이후는 별도 태스크가 맡는다.
+        // 이후는 별도 태스크가 맡는다.
         let session = random_hex()?;
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientMessage>();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel::<SignalingEvent>();
-        let mut guard = ReplayGuard::new(me, room);
+        // 다시 들어가도 이어 쓴다. 새로 만들면 지난 접속에서 본 봉투를 서버가 다시 보낼 수 있다.
+        let mut guard = ReplayGuard::new(identity.public_key(), room);
+        let place = (url.to_owned(), room.to_owned(), identity.clone());
         tokio::spawn(async move {
-            let mut pace = Pacer::new(SEND_RATE, SEND_BURST);
+            let (url, room, identity) = place;
             let reason = loop {
-                let wait = pace.wait(Instant::now());
-                tokio::select! {
-                    // 서버의 초당 메시지 제한에 걸리면 그 메시지는 버려진다.
-                    // 8명 방에 들어가면 ICE 후보가 한꺼번에 수십 개 나오므로, 여기서 줄 세워 천천히 보낸다.
-                    _ = tokio::time::sleep(wait), if !wait.is_zero() => {}
-                    out = out_rx.recv(), if wait.is_zero() => {
-                        let Some(out) = out else {
-                            let _ = ws.close(None).await;
-                            break "클라이언트가 닫음".to_owned();
-                        };
-                        pace.take(Instant::now());
-                        let text = serde_json::to_string(&out).expect("직렬화는 실패하지 않음");
-                        if let Err(e) = ws.send(Message::text(text)).await {
-                            break format!("보내기 실패: {e}");
-                        }
+                let why = match run_room(&mut ws, &mut out_rx, &ev_tx, &mut guard, watch).await {
+                    End::Closed => break "클라이언트가 닫음".to_owned(),
+                    End::Removed(why) => break why,
+                    End::Dropped(why) if !stay => break why,
+                    End::Dropped(why) => why,
+                };
+                let _ = ev_tx.send(SignalingEvent::Retrying(why));
+                match rejoin(&url, &room, &identity, &ev_tx).await {
+                    Ok((again, peers)) => {
+                        ws = again;
+                        let _ = ev_tx.send(SignalingEvent::Rejoined(peers));
                     }
-                    incoming = ws.next() => {
-                        let msg = match incoming {
-                            None => break "서버가 연결을 닫음".to_owned(),
-                            Some(Err(e)) => break format!("서버 연결 오류: {e}"),
-                            Some(Ok(Message::Text(t))) => t,
-                            Some(Ok(Message::Close(_))) => break "서버가 연결을 닫음".to_owned(),
-                            Some(Ok(_)) => continue,
-                        };
-                        let msg: ServerMessage = match serde_json::from_str(msg.as_str()) {
-                            Ok(m) => m,
-                            Err(e) => {
-                                log::warn!("서버 메시지 형식 오류: {e}");
-                                continue;
-                            }
-                        };
-                        let event = match msg {
-                            ServerMessage::PeerJoined { peer } => SignalingEvent::PeerJoined(peer),
-                            ServerMessage::PeerLeft { peer } => SignalingEvent::PeerLeft(peer),
-                            ServerMessage::Relay { from, envelope } => {
-                                match guard.open(&envelope, &from, now_ms()) {
-                                    Ok(SignedSignal { from, session, body, .. }) => {
-                                        SignalingEvent::Signal { from, session, body }
-                                    }
-                                    Err(e) => {
-                                        log::warn!("{} 의 시그널을 버림: {e}", from.short());
-                                        continue;
-                                    }
-                                }
-                            }
-                            ServerMessage::Error { code, message } => {
-                                log::warn!("시그널링 서버 오류 {code:?}: {message}");
-                                SignalingEvent::ServerError { code, message }
-                            }
-                            ServerMessage::Challenge { .. }
-                            | ServerMessage::Welcome { .. }
-                            | ServerMessage::Online { .. }
-                            | ServerMessage::Found { .. }
-                            | ServerMessage::Revoked { .. } => continue,
-                        };
-                        if ev_tx.send(event).is_err() {
-                            let _ = ws.close(None).await;
-                            break "클라이언트가 닫음".to_owned();
-                        }
-                    }
+                    Err(Some(e)) => break format!("{e:#}"),
+                    Err(None) => break "클라이언트가 닫음".to_owned(),
                 }
             };
             let _ = ev_tx.send(SignalingEvent::Disconnected(reason));
@@ -242,7 +426,7 @@ impl SignalingClient {
                 }),
             },
             peers,
-            ice,
+            ice: usable_ice(ice),
             events: ev_rx,
         })
     }
@@ -481,13 +665,13 @@ mod tests {
     #[tokio::test]
     async fn server_reply_is_read_past_pings() {
         let peer = Identity::generate().unwrap().public_key();
-        let text = serde_json::to_string(&ServerMessage::PeerLeft { peer }).unwrap();
+        let text = serde_json::to_string(&ServerMessage::PeerLeft { peer, lost: false }).unwrap();
         let got = read(vec![
             Ok(Message::Ping(vec![1].into())),
             Ok(Message::text(text)),
         ])
         .await;
-        assert_eq!(got.unwrap(), ServerMessage::PeerLeft { peer });
+        assert_eq!(got.unwrap(), ServerMessage::PeerLeft { peer, lost: false });
         for end in [
             vec![],
             vec![Ok(Message::Close(None))],
@@ -562,6 +746,7 @@ mod tests {
         assert!(e.contains("업데이트"), "{e}");
         let url = fake_server(vec![ServerMessage::PeerLeft {
             peer: Identity::generate().unwrap().public_key(),
+            lost: false,
         }])
         .await;
         assert!(open(&url).await.is_err());
@@ -598,5 +783,232 @@ mod tests {
         let revocation = Revocation::create(&lost, now_ms());
         submit_revocation(&url, &revocation).await.unwrap();
         assert!(SignalingClient::connect(&url, "room", lost).await.is_err());
+    }
+
+    #[test]
+    fn rejoining_waits_longer_each_time_and_not_all_at_once() {
+        let secs = |attempt, roll| rejoin_wait(attempt, roll).as_secs_f64();
+        // 점점 길게, 그래도 8초를 넘지 않는다
+        let longest: Vec<f64> = (0..6).map(|a| secs(a, 1.0)).collect();
+        assert_eq!(longest, [1.0, 2.0, 4.0, 8.0, 8.0, 8.0]);
+        assert_eq!(secs(u32::MAX, 1.0), 8.0);
+        // 저마다 다르게, 그래도 바로 두드리지는 않는다
+        for attempt in 0..6 {
+            assert_eq!(secs(attempt, 0.0), longest[attempt as usize] / 2.0);
+        }
+        let rolls: std::collections::HashSet<u64> = (0..20).map(|_| roll().to_bits()).collect();
+        assert!(rolls.len() > 10, "임의 값이어야 함");
+        assert!((0..20).all(|_| (0.0..1.0).contains(&roll())));
+    }
+
+    /// 앱이 1초에 몇 번씩 두드리지 않고, 서버보다 먼저 알아챈다.
+    #[test]
+    fn a_dead_connection_is_noticed_before_the_server_gives_up() {
+        let (w, server) = (Watch::default(), jojal_signaling::ServerConfig::default());
+        assert!(w.silence >= w.ping * 2, "ping 하나를 놓쳤다고 끊지 않는다");
+        assert!(w.silence < server.idle_timeout);
+    }
+
+    type Events = mpsc::UnboundedReceiver<SignalingEvent>;
+
+    async fn next(events: &mut Events) -> SignalingEvent {
+        tokio::time::timeout(Duration::from_secs(15), events.recv())
+            .await
+            .expect("소식이 없음")
+            .expect("통로가 닫힘")
+    }
+
+    fn new_id() -> Arc<Identity> {
+        Arc::new(Identity::generate().unwrap())
+    }
+
+    /// `addr`에 서버를 켠다. 바로 앞의 서버가 막 꺼졌으면 자리가 날 때까지 기다린다.
+    async fn serve_at(addr: &str) -> (String, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let listener = loop {
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(l) => break l,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = tokio::spawn(jojal_signaling::serve(listener, Default::default()));
+        (addr, server)
+    }
+
+    /// 서버가 껐다 켜져도 같은 클라이언트로 서로 시그널을 주고받는다.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_rejoins_by_itself_after_the_server_restarts() {
+        let (addr, server) = serve_at("127.0.0.1:0").await;
+        let url = format!("ws://{addr}");
+        let (a, b) = (new_id(), new_id());
+        let (ka, kb) = (a.public_key(), b.public_key());
+        let mut a = SignalingClient::stay(&url, "room", a).await.unwrap();
+        let mut b = SignalingClient::stay(&url, "room", b).await.unwrap();
+        assert!(matches!(next(&mut a.events).await, SignalingEvent::PeerJoined(k) if k == kb));
+        let session = |ev| match ev {
+            SignalingEvent::Signal { from, session, .. } => (from, session),
+            other => panic!("시그널이어야 함: {other:?}"),
+        };
+        a.client.send(kb, SignalBody::Bye).unwrap();
+        let before = session(next(&mut b.events).await);
+
+        server.abort();
+        for j in [&mut a, &mut b] {
+            assert!(matches!(
+                next(&mut j.events).await,
+                SignalingEvent::Retrying(_)
+            ));
+        }
+        let _server = serve_at(&addr).await;
+        // 먼저 온 쪽은 빈 방을, 나중에 온 쪽은 먼저 온 쪽을 본다
+        let mut seen = vec![];
+        for j in [&mut a, &mut b] {
+            let SignalingEvent::Rejoined(peers) = next(&mut j.events).await else {
+                panic!("다시 들어가야 함");
+            };
+            seen.push(peers);
+        }
+        let first = if seen[0].is_empty() { &mut a } else { &mut b };
+        assert!(matches!(
+            next(&mut first.events).await,
+            SignalingEvent::PeerJoined(_)
+        ));
+        seen.sort();
+        assert_eq!(seen[0], []);
+        assert!(seen[1] == [ka] || seen[1] == [kb], "{seen:?}");
+
+        // 세션이 그대로라, 상대는 같은 통화의 시그널로 받는다
+        a.client.send(kb, SignalBody::Bye).unwrap();
+        assert_eq!(session(next(&mut b.events).await), before);
+    }
+
+    /// 들어오게는 해 주고 그 뒤로 아무 말도 하지 않는 서버. 몇 번 들어왔는지와 이어 가는 것이었는지 센다.
+    async fn mute_server() -> (String, mpsc::UnboundedReceiver<bool>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut kept = vec![];
+            while let Ok((tcp, _)) = listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let say = |m: &ServerMessage| Message::text(serde_json::to_string(m).unwrap());
+                let _ = ws.send(say(&challenge(PROTOCOL_VERSION))).await;
+                let Some(Ok(Message::Text(text))) = ws.next().await else {
+                    continue;
+                };
+                let Ok(ClientMessage::Join { resume, room, .. }) = serde_json::from_str(&text)
+                else {
+                    panic!("입장이어야 함");
+                };
+                let welcome = ServerMessage::Welcome {
+                    room,
+                    peers: vec![],
+                    ice: vec![],
+                };
+                let _ = ws.send(say(&welcome)).await;
+                let _ = tx.send(resume);
+                kept.push(ws);
+            }
+        });
+        (url, rx)
+    }
+
+    /// 와이파이가 바뀌면 옛 접속은 오류 없이 조용해지기만 한다.
+    #[tokio::test]
+    async fn a_silent_server_is_left_and_entered_again() {
+        let (url, mut entries) = mute_server().await;
+        let watch = Watch {
+            ping: Duration::from_millis(100),
+            silence: Duration::from_millis(300),
+        };
+        let j = SignalingClient::start(&url, "room", new_id(), true, watch).await;
+        let mut j = j.unwrap();
+        assert_eq!(entries.recv().await, Some(false));
+        assert!(matches!(
+            next(&mut j.events).await,
+            SignalingEvent::Retrying(_)
+        ));
+        assert!(matches!(
+            next(&mut j.events).await,
+            SignalingEvent::Rejoined(_)
+        ));
+        assert_eq!(
+            entries.recv().await,
+            Some(true),
+            "이어 가는 접속이라고 적는다"
+        );
+
+        // 통화가 끝났으면 더 두드리지 않는다
+        assert!(matches!(
+            next(&mut j.events).await,
+            SignalingEvent::Retrying(_)
+        ));
+        drop(j);
+        while entries.try_recv().is_ok() {}
+        let more = tokio::time::timeout(Duration::from_millis(1500), entries.recv());
+        assert!(more.await.is_err(), "끝난 통화가 방에 다시 들어감");
+    }
+
+    /// ping에 답하는 서버는 할 말이 없어도 살아 있는 것이다.
+    #[tokio::test]
+    async fn a_quiet_but_living_server_is_kept() {
+        let (addr, _server) = serve_at("127.0.0.1:0").await;
+        let watch = Watch {
+            ping: Duration::from_millis(50),
+            silence: Duration::from_millis(400),
+        };
+        let url = format!("ws://{addr}");
+        let j = SignalingClient::start(&url, "room", new_id(), true, watch).await;
+        let mut j = j.unwrap();
+        let news = tokio::time::timeout(Duration::from_millis(1500), j.events.recv()).await;
+        assert!(news.is_err(), "{news:?}");
+    }
+
+    /// 같은 키로 두 기기가 들어오면 나중 것만 남고, 서로 밀어내기를 되풀이하지 않는다.
+    #[tokio::test]
+    async fn two_devices_with_one_key_do_not_push_each_other_out() {
+        let (addr, _server) = serve_at("127.0.0.1:0").await;
+        let (url, me) = (format!("ws://{addr}"), new_id());
+        let mut old = SignalingClient::stay(&url, "room", me.clone())
+            .await
+            .unwrap();
+        let mut new = SignalingClient::stay(&url, "room", me).await.unwrap();
+        let end = next(&mut old.events).await;
+        assert!(matches!(&end, SignalingEvent::Disconnected(why) if why.contains("다른 기기")));
+        let news = tokio::time::timeout(Duration::from_secs(2), new.events.recv()).await;
+        assert!(
+            news.is_err(),
+            "나중에 들어온 쪽은 아무 일도 없어야 함: {news:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_revoked_key_does_not_come_back() {
+        let (addr, _server) = serve_at("127.0.0.1:0").await;
+        let (url, me) = (format!("ws://{addr}"), new_id());
+        let mut j = SignalingClient::stay(&url, "room", me.clone())
+            .await
+            .unwrap();
+        submit_revocation(&url, &Revocation::create(&me, now_ms()))
+            .await
+            .unwrap();
+        let end = next(&mut j.events).await;
+        assert!(matches!(&end, SignalingEvent::Disconnected(why) if why.contains("폐기")));
+    }
+
+    /// 친구별 대화가 쓰는 접속은 전처럼 한 번 끊기면 끝난다.
+    #[tokio::test]
+    async fn a_plain_connection_ends_when_it_drops() {
+        let (addr, server) = serve_at("127.0.0.1:0").await;
+        let url = format!("ws://{addr}");
+        let mut j = SignalingClient::connect(&url, "room", new_id())
+            .await
+            .unwrap();
+        server.abort();
+        assert!(matches!(
+            next(&mut j.events).await,
+            SignalingEvent::Disconnected(_)
+        ));
+        assert!(j.events.recv().await.is_none());
     }
 }

@@ -419,7 +419,11 @@ async fn first_person_in_the_room_is_the_host() {
     s.e.order = vec![a, s.e.me];
     s.e.announce_host();
     assert_eq!(s.log(), [r#"Host { name: "가", me: false }"#]);
-    s.e.on_signaling(SignalingEvent::PeerLeft(a)).await;
+    s.e.on_signaling(SignalingEvent::PeerLeft {
+        peer: a,
+        lost: false,
+    })
+    .await;
     assert!(s.log().contains(&r#"Host { name: "나", me: true }"#.into()));
     assert!(!s.e.present.contains(&a));
 }
@@ -482,14 +486,26 @@ async fn ninth_person_is_not_connected() {
 async fn waiting_is_announced_when_everyone_left() {
     let mut s = Side::new();
     let (a, b) = (s.connected("가"), s.connected("나나"));
-    s.e.on_signaling(SignalingEvent::PeerLeft(a)).await;
+    s.e.on_signaling(SignalingEvent::PeerLeft {
+        peer: a,
+        lost: false,
+    })
+    .await;
     assert_eq!(s.log(), [r#"PeerLeft { name: "가" }"#]);
-    s.e.on_signaling(SignalingEvent::PeerLeft(b)).await;
+    s.e.on_signaling(SignalingEvent::PeerLeft {
+        peer: b,
+        lost: false,
+    })
+    .await;
     assert_eq!(
         s.log(),
         [r#"PeerLeft { name: "나나" }"#, "WaitingForFriend"]
     );
-    s.e.on_signaling(SignalingEvent::PeerLeft(b)).await;
+    s.e.on_signaling(SignalingEvent::PeerLeft {
+        peer: b,
+        lost: false,
+    })
+    .await;
     assert!(s.log().is_empty(), "이미 나간 사람은 다시 알리지 않는다");
 }
 

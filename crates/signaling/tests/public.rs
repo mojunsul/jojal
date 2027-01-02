@@ -64,6 +64,7 @@ async fn join(addr: &str, id: &Identity) -> Ws {
         room: "방".into(),
         peer,
         signature: id.sign(&join_signing_bytes(&nonce, "방", &peer)),
+        resume: false,
     };
     send(&mut ws, &join).await;
     assert!(matches!(recv(&mut ws).await, ServerMessage::Welcome { .. }));
@@ -137,6 +138,7 @@ async fn a_peer_that_never_reads_is_dropped() {
     };
     let left = ServerMessage::PeerLeft {
         peer: stuck.public_key(),
+        lost: true,
     };
     let dropped = timeout(Duration::from_secs(20), async {
         loop {

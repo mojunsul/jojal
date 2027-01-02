@@ -7,8 +7,8 @@ use jojal_protocol::wire::{
     join_signing_bytes, online_signing_bytes, ClientMessage, ErrorCode, ServerMessage,
 };
 use jojal_protocol::{
-    Envelope, Identity, LobbyBody, LobbySignal, SignalBody, SignedSignal, Tag, MAX_ROOM_PEERS,
-    PROTOCOL_VERSION,
+    Envelope, Identity, LobbyBody, LobbySignal, PublicKey, SignalBody, SignedSignal, Tag,
+    MAX_ROOM_PEERS, PROTOCOL_VERSION,
 };
 use jojal_signaling::{serve, ServerConfig};
 use tokio::net::TcpStream;
@@ -54,8 +54,18 @@ async fn open(url: &str) -> (Ws, String) {
 }
 
 async fn join(url: &str, id: &Identity, room: &str) -> (Ws, ServerMessage) {
+    enter(url, id, id.public_key(), room, false).await
+}
+
+/// `id`로 서명해서 `peer`라고 말하며 들어간다.
+async fn enter(
+    url: &str,
+    id: &Identity,
+    peer: PublicKey,
+    room: &str,
+    resume: bool,
+) -> (Ws, ServerMessage) {
     let (mut ws, nonce) = open(url).await;
-    let peer = id.public_key();
     send(
         &mut ws,
         &ClientMessage::Join {
@@ -63,6 +73,7 @@ async fn join(url: &str, id: &Identity, room: &str) -> (Ws, ServerMessage) {
             room: room.into(),
             peer,
             signature: id.sign(&join_signing_bytes(&nonce, room, &peer)),
+            resume,
         },
     )
     .await;
@@ -135,7 +146,8 @@ async fn relay_between_two_peers() {
     assert_eq!(
         recv(&mut wa).await,
         ServerMessage::PeerLeft {
-            peer: b.public_key()
+            peer: b.public_key(),
+            lost: false,
         }
     );
 }
@@ -155,6 +167,7 @@ async fn bad_join_signature_is_rejected() {
             room: "방".into(),
             peer,
             signature: mallory.sign(&join_signing_bytes(&nonce, "방", &peer)),
+            resume: false,
         },
     )
     .await;
@@ -168,7 +181,7 @@ async fn bad_join_signature_is_rejected() {
 }
 
 #[tokio::test]
-async fn duplicate_key_and_full_room_are_rejected() {
+async fn ninth_person_is_rejected() {
     let url = start().await;
     let ids: Vec<Identity> = (0..=MAX_ROOM_PEERS)
         .map(|_| Identity::generate().unwrap())
@@ -179,17 +192,6 @@ async fn duplicate_key_and_full_room_are_rejected() {
         assert!(matches!(reply, ServerMessage::Welcome { .. }), "{reply:?}");
         sockets.push(ws);
     }
-    let (_, reply) = join(&url, &ids[0], "full").await;
-    assert!(
-        matches!(
-            reply,
-            ServerMessage::Error {
-                code: ErrorCode::AlreadyJoined,
-                ..
-            }
-        ),
-        "{reply:?}"
-    );
     let (_, reply) = join(&url, &ids[MAX_ROOM_PEERS], "full").await;
     assert!(
         matches!(
@@ -201,6 +203,115 @@ async fn duplicate_key_and_full_room_are_rejected() {
         ),
         "{reply:?}"
     );
+    // 이미 안에 있던 사람이 다시 들어오는 것은 자리가 차도 된다 (#236)
+    let (_ws, reply) = enter(&url, &ids[3], ids[3].public_key(), "full", true).await;
+    assert!(matches!(reply, ServerMessage::Welcome { .. }), "{reply:?}");
+}
+
+fn people(welcome: &ServerMessage) -> &[PublicKey] {
+    match welcome {
+        ServerMessage::Welcome { peers, .. } => peers,
+        other => panic!("들어가지 못함: {other:?}"),
+    }
+}
+
+fn joined(id: &Identity) -> ServerMessage {
+    ServerMessage::PeerJoined {
+        peer: id.public_key(),
+    }
+}
+
+fn left(id: &Identity, lost: bool) -> ServerMessage {
+    ServerMessage::PeerLeft {
+        peer: id.public_key(),
+        lost,
+    }
+}
+
+/// 옛 접속이 밀려났다는 말을 듣고 닫히는지 본다.
+async fn is_replaced(ws: &mut Ws) {
+    let why = recv(ws).await;
+    let code = ErrorCode::AlreadyJoined;
+    assert!(
+        matches!(&why, ServerMessage::Error { code: c, .. } if *c == code),
+        "{why:?}"
+    );
+    let end = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
+    assert!(!matches!(end, Ok(Some(Ok(Message::Text(_)))) | Err(_)));
+}
+
+/// 통화하던 앱이 접속을 이어 가면 옛 접속을 대신하고, 나머지에게는 나갔다고 하지 않는다 (#236).
+#[tokio::test]
+async fn a_call_that_comes_back_takes_its_old_place() {
+    let url = start().await;
+    let [a, b, c] = [(); 3].map(|_| Identity::generate().unwrap());
+    let (mut old, _) = join(&url, &a, "방").await;
+    let (mut wb, _) = join(&url, &b, "방").await;
+    recv(&mut old).await;
+
+    let (_new, welcome) = enter(&url, &a, a.public_key(), "방", true).await;
+    assert_eq!(people(&welcome), [b.public_key()]);
+    is_replaced(&mut old).await;
+    assert_eq!(recv(&mut wb).await, joined(&a), "나갔다는 말 없이");
+    // 들어온 차례도 그대로라 방장이 바뀌지 않는다
+    let (_wc, welcome) = join(&url, &c, "방").await;
+    assert_eq!(people(&welcome), [a.public_key(), b.public_key()]);
+    assert_eq!(
+        recv(&mut wb).await,
+        joined(&c),
+        "옛 접속이 닫힌 것은 알리지 않는다"
+    );
+}
+
+/// 앱을 껐다 켜서 처음부터 들어온 사람은 이어진 통화가 없으므로 나갔다 온 것으로 알린다.
+#[tokio::test]
+async fn a_fresh_start_with_the_same_key_leaves_and_joins() {
+    let url = start().await;
+    let [a, b, c] = [(); 3].map(|_| Identity::generate().unwrap());
+    let (mut old, _) = join(&url, &a, "방").await;
+    let (mut wb, _) = join(&url, &b, "방").await;
+    recv(&mut old).await;
+
+    let (_new, welcome) = join(&url, &a, "방").await;
+    assert_eq!(people(&welcome), [b.public_key()]);
+    is_replaced(&mut old).await;
+    assert_eq!(recv(&mut wb).await, left(&a, false));
+    assert_eq!(recv(&mut wb).await, joined(&a));
+    let (_wc, welcome) = join(&url, &c, "방").await;
+    assert_eq!(people(&welcome), [b.public_key(), a.public_key()]);
+}
+
+/// 다른 사람의 키로는 방에 있는 사람을 밀어낼 수 없다.
+#[tokio::test]
+async fn nobody_else_can_take_the_place() {
+    let url = start().await;
+    let [a, b, mallory] = [(); 3].map(|_| Identity::generate().unwrap());
+    let (mut wa, _) = join(&url, &a, "방").await;
+    for resume in [false, true] {
+        let (_, reply) = enter(&url, &mallory, a.public_key(), "방", resume).await;
+        let code = ErrorCode::BadSignature;
+        assert!(matches!(reply, ServerMessage::Error { code: c, .. } if c == code));
+    }
+    // a는 아무 일도 겪지 않고 다음 소식을 듣는다
+    let (_wb, welcome) = join(&url, &b, "방").await;
+    assert_eq!(people(&welcome), [a.public_key()]);
+    assert_eq!(recv(&mut wa).await, joined(&b));
+}
+
+/// 인사 없이 끊긴 것과 스스로 나간 것을 나눠 알린다.
+#[tokio::test]
+async fn a_dropped_connection_is_not_called_leaving() {
+    let url = start().await;
+    let [a, b, c] = [(); 3].map(|_| Identity::generate().unwrap());
+    let (mut wa, _) = join(&url, &a, "방").await;
+    let (wb, _) = join(&url, &b, "방").await;
+    let (mut wc, _) = join(&url, &c, "방").await;
+    recv(&mut wa).await;
+    recv(&mut wa).await;
+    drop(wb);
+    assert_eq!(recv(&mut wa).await, left(&b, true));
+    wc.close(None).await.unwrap();
+    assert_eq!(recv(&mut wa).await, left(&c, false));
 }
 
 #[tokio::test]
@@ -317,7 +428,8 @@ async fn revoked_key_is_kicked_and_kept_out() {
     assert_eq!(
         recv(&mut w_friend).await,
         ServerMessage::PeerLeft {
-            peer: lost.public_key()
+            peer: lost.public_key(),
+            lost: false,
         }
     );
 
