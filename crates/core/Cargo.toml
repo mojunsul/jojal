@@ -13,6 +13,8 @@ jojal-protocol = { path = "../protocol" }
 jojal-camera = { path = "../camera" }
 # 화면 공유에 함께 보낼 컴퓨터 소리 (Mac, Windows)
 jojal-sysaudio = { path = "../sysaudio" }
+# 화면을 Retina 픽셀로 찍고 GPU로 줄이기 (Mac)
+jojal-screen = { path = "../screen" }
 anyhow = "1"
 base64 = "0.23"
 directories = "6"

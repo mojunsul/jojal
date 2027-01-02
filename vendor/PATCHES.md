@@ -13,6 +13,8 @@ M5 화면 공유 포워딩에서 포워더가 받은 화면을 **풀지 않고**
 | webrtc-sys | 0.4.2 | `src/frame_cryptor.cpp`: 보내는 줄의 콜백을 1초 더 잡고 있기 (`SenderFrameCryptorTransformer`) |
 | webrtc-sys | 0.4.2 | `src/objc_video_factory.mm`: Mac의 H.264 인코더를 늘 High 프로파일로 (`JojalVideoEncoderFactory`) |
 | libwebrtc | 0.5.2 | `src/rtp_parameters.rs`, `src/native/rtp_parameters.rs`: 위 값을 `RtpEncodingParameters::codec_payload_type`으로, `RtpCodecParameters::parameters`를 공개 |
+| webrtc-sys | 0.4.2 | `include/livekit/desktop_capturer.h`, `src/desktop_capturer.rs`: `DesktopFrame::changed` |
+| libwebrtc | 0.5.2 | `src/desktop_capturer.rs`, `src/native/desktop_capturer.rs`: 위 함수를 `DesktopFrame::changed`로 |
 | webrtc-sys | 0.4.2 | `include/livekit/audio_track.h`, `src/audio_track.cpp`, `src/audio_track.rs`: `AudioTrack::set_volume` |
 | libwebrtc | 0.5.2 | `src/audio_track.rs`, `src/native/audio_track.rs`: 위 함수를 `RtcAudioTrack::set_volume`으로 |
 | libwebrtc | 0.5.2 | `src/native/encoded_tap.rs` (새 파일), `src/native/mod.rs`, `src/lib.rs`의 `native` 모듈에 등록 |
@@ -44,6 +46,9 @@ M5 화면 공유 포워딩에서 포워더가 받은 화면을 **풀지 않고**
   없는 상대(Windows)와는 Baseline 3.1로 정해진다. 그러면 화면이 멈춰도 남는 업로드를 쓰지 않아 흐린 채로 머문다(#220).
   그래서 정해진 것과 상관없이 High로 압축한다. 받는 쪽은 협상한 값이 아니라 영상 안에 적힌 값을 보고 푼다.
   `cargo test -p jojal-core --test screen_share a_still_screen`이 Mac에서 지킨다.
+
+- `DesktopFrame::changed`: 앞 장에서 바뀐 곳이 있다고 캡처기가 적었는지 (`webrtc::DesktopFrame::updated_region`).
+  Mac에서 화면이 그대로일 때 다시 줄이지 않으려고 쓴다(#234). 바뀐 곳을 아예 적지 않는 캡처기도 있다.
 
 - `SenderFrameCryptorTransformer`: 코덱을 바꾸거나 연결을 닫으면 libwebrtc가 보내는 영상 줄을 새로 만드는데, 옛 줄의
   콜백은 자기 스레드를 갖고 있다. 암호화를 마치고 그 스레드로 넘어가던 프레임이 콜백을 마지막으로 놓으면 스레드가

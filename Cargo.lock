@@ -2884,6 +2884,7 @@ dependencies = [
  "if-addrs",
  "jojal-camera",
  "jojal-protocol",
+ "jojal-screen",
  "jojal-signaling",
  "jojal-sysaudio",
  "keyring",
@@ -2912,6 +2913,16 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "jojal-screen"
+version = "0.1.0"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-metal 0.3.2",
+ "objc2-screen-capture-kit",
 ]
 
 [[package]]

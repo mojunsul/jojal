@@ -64,6 +64,9 @@ class DesktopFrame {
 
   const uint8_t* data() const { return frame->data(); }
 
+  // Jojal: whether anything changed since the previous frame.
+  bool changed() const { return !frame->updated_region().is_empty(); }
+
  private:
   std::unique_ptr<webrtc::DesktopFrame> frame;
 };
