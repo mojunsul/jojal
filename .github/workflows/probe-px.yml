@@ -13,9 +13,7 @@ jobs:
           python3 -m venv v; . v/bin/activate; pip -q install numpy pillow imageio-ffmpeg
           swiftc -O .probe/vt.swift -o vt
           clang++ -std=c++20 -O2 -fobjc-arc .probe/px.mm -o px -framework AppKit -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework CoreGraphics 2>&1 | grep -E "error" || true; ./px & P=$!; (sleep 120; kill $P) & wait $P || true; ls -la *.bgra
-          curl -sLf -o bbb.zip https://download.blender.org/demo/movies/BBB/bbb_sunflower_1080p_60fps_normal.mp4.zip && unzip -q bbb.zip || true; ls -la *.mp4 *.y4m || true
           wait $B; cp target/release/examples/labconv .
-          cp target/release/examples/shrinkms .; for i in 1 2; do echo 예전; JOJAL_OLD=1 ./shrinkms | grep '1080)'; echo 새; ./shrinkms | grep '1080)'; done
+          cp target/release/examples/shrinkms .; for i in 1 2 3; do echo 예전; time JOJAL_OLD=1 ./shrinkms | grep '1080)'; echo 새; time ./shrinkms | grep '1080)'; done
           python .probe/stages.py still || true
           (cargo test -p jojal-sysaudio 2>&1 | grep -E 'nominal|result|error') || true
-          python .probe/stages.py video bbb_sunflower_1080p_60fps_normal.mp4 bbb || true

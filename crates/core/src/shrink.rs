@@ -14,6 +14,9 @@ const SHARPNESS: f32 = 0.75;
 /// 섞는 비율을 정수로 나타낼 때의 1.
 const ONE: i32 = 1 << 14;
 
+/// 마지막에 반올림하려고 더하는 값. 가로로 섞으면 픽셀 하나가 `16 × ONE`이 된다.
+const HALF: i32 = ONE * 16 / 2;
+
 /// 가로로 섞는 픽셀 수는 이만큼씩 묶는다.
 const LANE: usize = 8;
 
@@ -44,17 +47,17 @@ impl Mixes {
     fn new(from: usize, to: usize, round: usize) -> Self {
         let ratio = from as f32 / to as f32;
         let wide = ratio.max(1.0);
-        let count = ((4.0 * wide).ceil() as usize + 1)
+        let count = ((4.0 * wide).ceil() as usize)
             .next_multiple_of(round)
             .min(from);
         let (mut firsts, mut shares) = (Vec::with_capacity(to), Vec::with_capacity(to * count));
         for at in 0..to {
             let center = (at as f32 + 0.5) * ratio - 0.5;
-            let start = (center - 2.0 * wide).ceil() as isize;
+            let start = (center - 2.0 * wide).floor() as isize + 1;
             let first = start.clamp(0, (from - count) as isize) as usize;
             let mut cells = vec![0.0_f32; count];
             // 가장자리 밖은 끝 칸을 이어 쓴다.
-            for i in start..=(center + 2.0 * wide).floor() as isize {
+            for i in start..(center + 2.0 * wide).ceil() as isize {
                 let cell = i.clamp(0, from as isize - 1) as usize - first;
                 cells[cell] += weight((i as f32 - center) / wide);
             }
@@ -92,29 +95,7 @@ struct Plane<'a> {
     size: (usize, usize),
 }
 
-/// 한 줄을 가로로 섞는다. 값은 픽셀 하나를 64로 나눈 자리까지 적는다. 더 잘게 나누면 16비트를 넘는다.
-/// 섞는 칸 수(`N`)가 정해져 있으면 컴파일러가 묶어서 계산한다.
-fn blend<const N: usize>(row: &[i16], across: &Mixes, out: &mut [i16]) {
-    for (v, (first, shares)) in out.iter_mut().zip(across.iter()) {
-        let (cells, shares) = (&row[first..first + N], &shares[..N]);
-        let mut sum = 0;
-        for i in 0..N {
-            sum += i32::from(cells[i]) * i32::from(shares[i]);
-        }
-        *v = (sum >> 8) as i16;
-    }
-}
-
-/// [`blend`]와 같지만 섞는 칸 수를 가리지 않는다.
-fn blend_any(row: &[i16], across: &Mixes, out: &mut [i16]) {
-    for (v, (first, shares)) in out.iter_mut().zip(across.iter()) {
-        let cells = row[first..].iter().zip(shares);
-        let sum: i32 = cells.map(|(v, s)| i32::from(*v) * i32::from(*s)).sum();
-        *v = (sum >> 8) as i16;
-    }
-}
-
-/// 가로로 섞은 줄에 `share`를 곱해 `sums`에 더한다. 곱의 위쪽 16비트만 남겨야 여러 칸을 묶을 수 있어서,
+/// 줄에 `share`를 곱해 `sums`에 더한다. 곱의 위쪽 16비트만 남겨야 여러 칸을 묶을 수 있어서,
 /// 값은 픽셀 하나를 16으로 나눈 자리까지만 남는다.
 ///
 /// `share`는 같은 값 여러 개다. 값 하나로 받으면 컴파일러가 32비트 곱셈을 써서 몇 배 느리다.
@@ -131,42 +112,57 @@ fn add_line(sums: &mut [i16], line: &[i16], share: &[i16; LANE]) {
     }
 }
 
-/// `from`을 `to` 크기로 줄여 `out`에 쓴다.
-fn shrink_plane(from: &Plane, out: &mut [u8], out_stride: usize, to: (usize, usize)) {
+/// 세로로 섞은 줄을 가로로 섞는다. 섞는 칸 수(`N`)가 정해져 있으면 컴파일러가 묶어서 계산한다.
+fn blend<const N: usize>(row: &[i16], across: &Mixes, out: &mut [u8]) {
+    for (v, (first, shares)) in out.iter_mut().zip(across.iter()) {
+        let (cells, shares) = (&row[first..first + N], &shares[..N]);
+        let mut sum = HALF;
+        for i in 0..N {
+            sum += i32::from(cells[i]) * i32::from(shares[i]);
+        }
+        *v = (sum >> 18).clamp(0, 255) as u8;
+    }
+}
+
+/// [`blend`]와 같지만 섞는 칸 수를 가리지 않는다.
+fn blend_any(row: &[i16], across: &Mixes, out: &mut [u8]) {
+    for (v, (first, shares)) in out.iter_mut().zip(across.iter()) {
+        let cells = row[first..].iter().zip(shares);
+        let sum: i32 = cells.map(|(v, s)| i32::from(*v) * i32::from(*s)).sum();
+        *v = ((sum + HALF) >> 18).clamp(0, 255) as u8;
+    }
+}
+
+/// `from`을 `to` 크기로 줄인 것 가운데 `skip`번째 줄부터를 `out`에 채운다.
+fn shrink_plane(from: &Plane, out: &mut [u8], out_stride: usize, to: (usize, usize), skip: usize) {
     let (w, h) = from.size;
-    let across = Mixes::new(w, to.0, LANE);
+    let across = Mixes::new(w, to.0, LANE / 2);
     let down = Mixes::new(h, to.1, 1);
     let down_shares: Vec<[i16; LANE]> = down.shares.iter().map(|s| [*s; LANE]).collect();
-    // 가로로 섞은 줄은 세로로 섞는 데 쓸 만큼만 돌려 쓴다.
-    let mut lines = vec![vec![0_i16; to.0]; down.count];
-    let mut ready = 0;
-    let (mut row, mut sums) = (vec![0_i16; w], vec![0_i16; to.0]);
     let down_shares = down_shares.chunks_exact(down.count);
-    for ((&first, shares), out) in down
-        .firsts
-        .iter()
-        .zip(down_shares)
-        .zip(out.chunks_mut(out_stride))
-    {
+    // 64를 곱한 원본 줄. 세로로 섞는 데 쓸 만큼만 돌려 쓴다.
+    let mut lines = vec![vec![0_i16; w]; down.count];
+    let (mut ready, mut row) = (0, vec![0_i16; w]);
+    let outs = out.chunks_mut(out_stride);
+    for ((&first, shares), out) in down.firsts.iter().zip(down_shares).skip(skip).zip(outs) {
         for y in ready.max(first)..first + down.count {
-            for (v, from) in row.iter_mut().zip(&from.data[y * from.stride..]) {
-                *v = i16::from(*from);
-            }
             let line = &mut lines[y % down.count];
-            match across.count {
-                8 => blend::<8>(&row, &across, line),
-                16 => blend::<16>(&row, &across, line),
-                _ => blend_any(&row, &across, line),
+            for (v, from) in line.iter_mut().zip(&from.data[y * from.stride..]) {
+                *v = i16::from(*from) << 6;
             }
         }
         ready = first + down.count;
         // `add_line`이 줄마다 버리는 끝자리를 미리 더해 둔다.
-        sums.fill((down.count / 2) as i16);
+        row.fill((down.count / 2) as i16);
         for (y, share) in (first..).zip(shares).filter(|(_, s)| s[0] != 0) {
-            add_line(&mut sums, &lines[y % down.count], share);
+            add_line(&mut row, &lines[y % down.count], share);
         }
-        for (v, sum) in out.iter_mut().zip(&sums) {
-            *v = ((sum + 8) >> 4).clamp(0, 255) as u8;
+        let out = &mut out[..to.0];
+        match across.count {
+            4 => blend::<4>(&row, &across, out),
+            8 => blend::<8>(&row, &across, out),
+            12 => blend::<12>(&row, &across, out),
+            _ => blend_any(&row, &across, out),
         }
     }
 }
@@ -178,21 +174,30 @@ pub(crate) fn shrink(from: &I420Buffer, to: (u32, u32)) -> I420Buffer {
     let (sy, su, sv) = from.strides();
     let (oy, ou, ov) = out.strides();
     let (dy, du, dv) = out.data_mut();
-    let full = |(w, h): (u32, u32)| (w as usize, h as usize);
-    let half = |(w, h): (u32, u32)| (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
+    let whole = |(w, h): (u32, u32)| (w as usize, h as usize);
+    let halved = |(w, h): (u32, u32)| (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
     let size = (from.width(), from.height());
-    for (data, stride, size, out, out_stride, to) in [
-        (y, sy, full(size), dy, oy, full(to)),
-        (u, su, half(size), du, ou, half(to)),
-        (v, sv, half(size), dv, ov, half(to)),
-    ] {
+    let all = (whole(size), whole(to));
+    let colors = (halved(size), halved(to));
+    let shrink_plane = |data, stride: u32, (size, to), out, out_stride: u32, skip| {
         let plane = Plane {
             data,
             stride: stride as usize,
             size,
         };
-        shrink_plane(&plane, out, out_stride as usize, to);
-    }
+        shrink_plane(&plane, out, out_stride as usize, to, skip);
+    };
+    // 1초에 60장이라 셋으로 나눠 함께 한다: 밝기의 위쪽 절반, 아래쪽 절반, 색 둘.
+    let half = to.1 as usize / 2;
+    let (top, bottom) = dy.split_at_mut(half * oy as usize);
+    std::thread::scope(|s| {
+        s.spawn(|| shrink_plane(y, sy, all, top, oy, 0));
+        s.spawn(|| {
+            shrink_plane(u, su, colors, du, ou, 0);
+            shrink_plane(v, sv, colors, dv, ov, 0);
+        });
+        shrink_plane(y, sy, all, bottom, oy, half);
+    });
     out
 }
 
@@ -345,6 +350,22 @@ mod tests {
             assert_eq!(first(&small), (y, u, v), "{size:?}");
             let (_, last_u, last_v) = small.data();
             assert_eq!((last_u[last_u.len() - 1], last_v[last_v.len() - 1]), (u, v));
+        }
+    }
+
+    #[test]
+    fn small_white_dots_do_not_wrap_around_to_black() {
+        // 섞다 보면 작은 흰 네모의 가운데는 255를 넘게 밝아진다.
+        let white = |at: u32| at % 15 < 5;
+        let small = fit((684, 684), (332, 332), |x, y| {
+            [if white(x) && white(y) { 255 } else { 0 }; 3]
+        });
+        let n = small.width() as usize;
+        for (i, v) in luma(&small).iter().enumerate() {
+            let middle = |at: usize| ((at as f64 + 0.5) * 684.0 / 332.0 % 15.0 - 2.5).abs() < 0.5;
+            if middle(i % n) && middle(i / n) {
+                assert!(*v > 210.0, "{}, {}: {v}", i % n, i / n);
+            }
         }
     }
 

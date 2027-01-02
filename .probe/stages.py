@@ -54,8 +54,8 @@ def png(name,im,box):
     b=io.BytesIO(); im.crop(box).save(b,"PNG",optimize=True); s=base64.b64encode(b.getvalue()).decode()
     for i in range(0,len(s),6000): print(f"PNG {name} 0 0 {i//6000} {s[i:i+6000]}")
 if sys.argv[1]=="still":
-    for kind,title in((1,"창 공유(창이 화면을 다 채움)"),(0,"화면 전체 공유")):
-        true=bgra(glob.glob(f"st-{kind}-best-[0-9]*.bgra")[0]); now=bgra(glob.glob(f"st-{kind}-nominal-[0-9]*.bgra")[0]); size=fit(*true.size); R=Ref(true.resize(size,L)); bx=(20,20,780,270)
+    for kind,title in((0,"화면 전체 공유"),(1,"창 공유(창이 화면을 다 채움)")):
+        true=bgra(glob.glob(f"st-{kind}-best-[0-9]*.bgra")[0]); now=bgra(glob.glob(f"st-{kind}-nominal-[0-9]*.bgra")[0]); size=fit(*true.size); print("  찍은 것끼리", "%.1fdB"%psnr(A(now),A(true)) if now.size==true.size else "크기 다름"); now=true if now.size==true.size else now; R=Ref(true.resize(size,L)); bx=(20,20,780,270)
         print(f"## {title}: 실제 {true.size}, 지금 찍는 것 {now.size}, 기준 {size}"); png(f"k{kind}-ref",R.im,bx)
         p7=R.im.resize((round(size[0]*720/1080),720),L).resize(size,L); R.say("제대로 줄인 720p",p7); png(f"k{kind}-720",p7,bx)
         R.say("기준을 4:2:0으로만",rgb(*to420(R.im)))
