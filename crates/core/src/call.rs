@@ -609,6 +609,11 @@ const WATCH_FOR: Duration = Duration::from_secs(12);
 /// 와이파이가 바뀐 연결은 5초쯤이면 스스로 돌아온다.
 const PRESENT_PATIENCE: Duration = Duration::from_secs(5);
 
+/// 내 화면을 대신 보내는 친구가 조용하면 바꾸기 전에 더 기다려 주는 시간. 1~2초 끊긴 것으로는 바꾸지 않는다.
+const FORWARDER_PATIENCE: Duration = Duration::from_secs(1);
+/// 그렇게 바꾼 뒤 이만큼은 그 친구에게 다시 맡기지 않는다.
+const UNSTEADY_FOR: Duration = Duration::from_secs(30);
+
 /// 내 업로드를 재는 간격
 const UPLINK_INTERVAL: Duration = Duration::from_secs(2);
 /// 화면 공유 중 친구 연결마다 해상도 단계를 다시 보는 간격 (#167). 신호를 바로 따라가도록 짧게.
@@ -905,6 +910,8 @@ struct Session {
     away: bool,
     /// 상대 쪽 연결이 이미 끝났을 수 있어 지켜보기 시작한 시각
     doubt: Option<Instant>,
+    /// 얼마 전에 끊긴 적이 있어 이때까지 내 화면을 대신 보내 달라고 하지 않는다
+    unsteady_until: Option<Instant>,
     started: Instant,
     connected: bool,
     /// 내 송신 트랙의 암호화 (키를 바꿀 때 번호를 바꾼다)
@@ -2326,8 +2333,28 @@ impl Engine {
             let Some(s) = self.sessions.get_mut(&peer) else {
                 continue;
             };
+            s.pulse.read(Instant::now(), heard(&raw));
             let stats = summarize(&raw, s.camera_mid.as_deref(), &mut s.ladder_history);
             self.on_share_link(peer, &stats, captured_fps, Instant::now());
+        }
+        self.replace_silent_forwarder(Instant::now());
+    }
+
+    /// 내 화면을 대신 보내던 친구가 조용하면 다른 사람으로 바꾼다 (#240).
+    ///
+    /// 인터넷이 끊긴 연결은 15초쯤 지나야 실패했다고 나온다. 그동안 그 친구를 거쳐 보던 사람 모두의 화면이
+    /// 멈춘다. 연결은 돌아올 수 있으므로 그대로 둔다.
+    fn replace_silent_forwarder(&mut self, now: Instant) {
+        let Some(forwarder) = self.planner.current().and_then(|(_, p)| p.forwarder()) else {
+            return;
+        };
+        let Some(s) = self.sessions.get_mut(forwarder) else {
+            return;
+        };
+        if s.pulse.stopped(now, FORWARDER_PATIENCE) {
+            log::info!("화면을 대신 보내던 {} 가 조용해서 바꿈", s.peer.short());
+            s.unsteady_until = Some(now + UNSTEADY_FOR);
+            self.replan();
         }
     }
 
@@ -3011,6 +3038,7 @@ impl Engine {
                 pulse: Pulse::new(Instant::now()),
                 away: false,
                 doubt: None,
+                unsteady_until: None,
                 started: Instant::now(),
                 connected: false,
                 sender_cryptors: Vec::new(),
@@ -3555,7 +3583,9 @@ impl Engine {
             .map(|s| Viewer {
                 key: s.peer,
                 uplink: self.peer_uplinks.get(&s.peer).copied(),
-                can_forward: !self.turn.has(&s.peer) && !s.away,
+                can_forward: !self.turn.has(&s.peer)
+                    && !s.away
+                    && s.unsteady_until.is_none_or(|until| now >= until),
                 turn_to_sharer: s.relayed,
                 turn_peers: self.peer_turn.get(&s.peer).cloned().unwrap_or_default(),
             })
