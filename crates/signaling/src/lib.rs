@@ -264,6 +264,18 @@ async fn push(
     }
 }
 
+/// 내보내는 접속을 닫는다. 상대가 마지막 말을 읽고 닫을 때까지 잠깐 기다린다.
+///
+/// 아직 읽지 않은 것이 남은 채로 소켓을 버리면 접속이 오류로 끊겨, 왜 내보냈는지도 전해지지 않는다.
+/// 그러면 밀려난 앱이 다시 들어와 서로 밀어내기를 되풀이한다 (#236).
+async fn say_goodbye(ws: &mut WebSocketStream<TcpStream>, limit: Duration) {
+    let _ = tokio::time::timeout(limit, async {
+        let _ = ws.close(None).await;
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await;
+}
+
 /// 웹소켓 인사를 한다. 터널을 거쳐 왔으면 실제 주소를 알아내 그 주소의 자리로 바꿔 앉는다.
 async fn shake_hands(
     shared: &Shared,
@@ -788,7 +800,10 @@ async fn run_member(
     loop {
         tokio::select! {
             out = rx.recv() => {
-                let Some(out) = out else { return Ok(()) };
+                let Some(out) = out else {
+                    say_goodbye(ws, cfg.send_timeout).await;
+                    return Ok(());
+                };
                 push(ws, text(&out), cfg.send_timeout).await?;
             }
             _ = ping.tick() => {
