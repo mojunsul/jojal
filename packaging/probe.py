@@ -34,7 +34,9 @@ else: subprocess.Popen([exe, "--update-from", release.address], creationflags=su
 text = lambda: log.read_text("utf-8", "replace") if log.exists() else ""
 try: u.wait_until("새 앱이 열림", lambda: f"Jojal {u.VERSION} ({u.COMMIT}) 시작" in text() and "지난번 업데이트: 됨" in text(), 150)
 finally: print(text())
-assert "5acafbf) 시작" in text()
+logs = {p.name: p.read_text("utf-8", "replace") for p in log.parent.glob("jojal*")}
+for n, t in sorted(logs.items()): print("──", n, t[:3000], sep="\n")
+assert any("Jojal 0.1.0 (2027-01-03 5acafbf) 시작" in t and f"새 버전이 있음: {u.VERSION}" in t for t in logs.values())
 if not mac:
     [entry] = app_list(); print("앱 목록:", entry["DisplayVersion"]); assert entry["DisplayVersion"] == u.VERSION
 print("통과: 5acafbf에서 이번 앱으로 바뀜")
