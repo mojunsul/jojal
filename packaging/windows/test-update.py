@@ -107,8 +107,9 @@ with exe.open("rb"):  # 이렇게 열어 두면 실행은 되지만 바꿀 수 �
     says("지난번 업데이트: 안 됨")
     assert digest(exe) == old, "설치하지 못했는데 앱이 바뀜"
     [(pid, path)] = running()
-    assert path == exe and same_person() == me, "설치하지 못했는데 다른 앱이나 신원으로 열림"
+    assert path == exe, f"쓰던 앱이 아닌 것이 열림: {path}"
 close(pid)
+assert same_person() == me, "설치하지 못했는데 신원이나 대화가 바뀜"  # 켜져 있으면 잠긴 파일을 읽을 수 없다
 ok("설치하지 못하면 쓰던 앱이 다시 열림")
 
 # 완료 조건 2, 3, 9: 다 되면 새 버전으로 다시 열리고 내 정보는 그대로다.
@@ -123,8 +124,8 @@ assert path == exe, f"설치한 앱이 아닌 것이 열림: {path}"
 assert digest(exe) == digest(source / "Jojal.exe"), "새 버전이 깔리지 않음"
 [entry] = app_list()
 assert NEXT_BUILD in entry["DisplayVersion"] and BUILD not in entry["DisplayVersion"], entry["DisplayVersion"]
-assert same_person() == me, "업데이트하니 신원이나 대화가 바뀜"
 wait_until("받은 설치 파일이 지워짐", lambda: not (config / "update").exists())
 wait_until("창이 뜸", lambda: windows_of(pid) == ["Jojal"])
 close(pid)
+assert same_person() == me, "업데이트하니 신원이나 대화가 바뀜"
 ok("스스로 새 버전으로 바뀌고 내 정보는 그대로")
