@@ -24,7 +24,7 @@ unset MAC_SIGNING_KEY
 # 다른 앱이 이미 쓴 번호면 여기서 멈춘다. 이 커밋을 다시 올리는 것이면 태그가 벌써 있다.
 if ! gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/v$version" -f sha="$GITHUB_SHA" >/dev/null &&
   [ "$(gh api "repos/$GH_REPO/git/ref/tags/v$version" --jq .object.sha)" != "$GITHUB_SHA" ]; then
-  echo "::error::v$version 태그를 만들지 못함. $version은 이미 다른 앱이 쓴 번호일 수 있음"
+  echo "::error::v$version 태그를 만들지 못함. ${version}은 이미 다른 앱이 쓴 번호일 수 있음"
   exit 1
 fi
 
