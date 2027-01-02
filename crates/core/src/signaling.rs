@@ -177,6 +177,8 @@ enum End {
     Closed,
     /// 끊김. 다시 들어가 볼 만하다.
     Dropped(String),
+    /// 오류는 없는데 너무 오래 조용함. 죽은 접속일 수도, 인터넷이 잠깐 끊긴 것일 수도 있다.
+    Silent,
     /// 서버가 내보냄 (폐기된 키, 같은 키의 다른 접속이 자리를 대신함)
     Removed(String),
 }
@@ -235,9 +237,11 @@ async fn enter(
     }
 }
 
-/// 방 접속 하나를 끝날 때까지 돌린다.
+/// 방 접속 하나를 끝날 때까지 돌린다. `first`는 이미 읽어 둔 메시지, `here`는 방에 있는 피어들이다.
 async fn run_room(
     ws: &mut Ws,
+    mut first: Option<Message>,
+    here: &mut Vec<PublicKey>,
     out: &mut mpsc::UnboundedReceiver<ClientMessage>,
     events: &mpsc::UnboundedSender<SignalingEvent>,
     guard: &mut ReplayGuard,
@@ -251,7 +255,7 @@ async fn run_room(
         let wait = pace.wait(Instant::now());
         tokio::select! {
             _ = tokio::time::sleep_until(heard + watch.silence) => {
-                return End::Dropped("서버가 응답하지 않음".into());
+                return End::Silent;
             }
             _ = ping.tick() => {
                 if let Err(e) = ws.send(Message::Ping(Vec::new().into())).await {
@@ -272,7 +276,12 @@ async fn run_room(
                     return End::Dropped(format!("보내기 실패: {e}"));
                 }
             }
-            incoming = ws.next() => {
+            incoming = async {
+                match first.take() {
+                    Some(msg) => Some(Ok(msg)),
+                    None => ws.next().await,
+                }
+            } => {
                 let msg = match incoming {
                     None | Some(Ok(Message::Close(_))) => {
                         return End::Dropped("서버가 연결을 닫음".into())
@@ -290,8 +299,13 @@ async fn run_room(
                     }
                 };
                 let event = match msg {
-                    ServerMessage::PeerJoined { peer } => SignalingEvent::PeerJoined(peer),
+                    ServerMessage::PeerJoined { peer } => {
+                        here.retain(|p| *p != peer);
+                        here.push(peer);
+                        SignalingEvent::PeerJoined(peer)
+                    }
                     ServerMessage::PeerLeft { peer, lost } => {
+                        here.retain(|p| *p != peer);
                         SignalingEvent::PeerLeft { peer, lost }
                     }
                     ServerMessage::Relay { from, envelope } => {
@@ -333,25 +347,53 @@ async fn run_room(
     }
 }
 
+/// 방에 다시 들어간 결과.
+enum Back {
+    /// 새로 들어감. 지금 방에 있는 피어들
+    New(Ws, Vec<PublicKey>),
+    /// 조용하던 접속이 살아 있었음. 거기서 읽은 메시지
+    Old(Ws, Message),
+}
+
 /// 될 때까지 방에 다시 들어간다. 다시 들어갈 수 없게 되었으면 그 까닭을, 아무도 듣지 않으면 `None`을 준다.
+///
+/// `old`는 조용해진 접속이다. 인터넷이 잠깐 끊긴 것이었다면 다시 살아난다. 옛 서버는 그 접속이 남아 있는
+/// 동안 같은 키가 새로 들어오는 것을 거절하므로, 살아나면 그것을 이어 쓴다.
 async fn rejoin(
     url: &str,
     room: &str,
     identity: &Identity,
     events: &mpsc::UnboundedSender<SignalingEvent>,
-) -> Result<(Ws, Vec<PublicKey>), Option<anyhow::Error>> {
+    mut old: Option<Ws>,
+) -> Result<Back, Option<anyhow::Error>> {
     let mut attempt = 0;
     loop {
-        let again = async {
-            tokio::time::sleep(rejoin_wait(attempt, roll())).await;
-            enter(url, room, identity, true).await
-        };
+        let rest = tokio::time::sleep(rejoin_wait(attempt, roll()));
+        tokio::pin!(rest);
+        loop {
+            let revived = async {
+                match &mut old {
+                    Some(ws) => ws.next().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                _ = events.closed() => return Err(None),
+                _ = &mut rest => break,
+                heard = revived => match heard {
+                    Some(Ok(msg)) if !msg.is_close() => {
+                        return Ok(Back::Old(old.take().expect("방금 읽음"), msg));
+                    }
+                    _ => old = None,
+                },
+            }
+        }
         let entered = tokio::select! {
             _ = events.closed() => return Err(None),
-            entered = again => entered,
+            entered = enter(url, room, identity, true) => entered,
         };
         match entered {
-            Ok((ws, peers, _)) => return Ok((ws, peers)),
+            Ok((ws, peers, _)) => return Ok(Back::New(ws, peers)),
             Err(Refused::ForGood(e)) => return Err(Some(e)),
             Err(Refused::ForNow(e)) => log::info!("방에 다시 들어가지 못함: {e:#}"),
         }
@@ -393,24 +435,39 @@ impl SignalingClient {
         // 다시 들어가도 이어 쓴다. 새로 만들면 지난 접속에서 본 봉투를 서버가 다시 보낼 수 있다.
         let mut guard = ReplayGuard::new(identity.public_key(), room);
         let place = (url.to_owned(), room.to_owned(), identity.clone());
+        let mut here = peers.clone();
         tokio::spawn(async move {
             let (url, room, identity) = place;
+            let mut first = None;
             let reason = loop {
-                let why = match run_room(&mut ws, &mut out_rx, &ev_tx, &mut guard, watch).await {
+                let end = run_room(
+                    &mut ws,
+                    first.take(),
+                    &mut here,
+                    &mut out_rx,
+                    &ev_tx,
+                    &mut guard,
+                    watch,
+                )
+                .await;
+                let (why, silent) = match end {
                     End::Closed => break "클라이언트가 닫음".to_owned(),
                     End::Removed(why) => break why,
-                    End::Dropped(why) if !stay => break why,
-                    End::Dropped(why) => why,
+                    End::Dropped(why) => (why, false),
+                    End::Silent => ("서버가 응답하지 않음".to_owned(), true),
                 };
+                if !stay {
+                    break why;
+                }
                 let _ = ev_tx.send(SignalingEvent::Retrying(why));
-                match rejoin(&url, &room, &identity, &ev_tx).await {
-                    Ok((again, peers)) => {
-                        ws = again;
-                        let _ = ev_tx.send(SignalingEvent::Rejoined(peers));
-                    }
+                let old = silent.then_some(ws);
+                match rejoin(&url, &room, &identity, &ev_tx, old).await {
+                    Ok(Back::New(again, peers)) => (ws, here) = (again, peers),
+                    Ok(Back::Old(again, msg)) => (ws, first) = (again, Some(msg)),
                     Err(Some(e)) => break format!("{e:#}"),
                     Err(None) => break "클라이언트가 닫음".to_owned(),
                 }
+                let _ = ev_tx.send(SignalingEvent::Rejoined(here.clone()));
             };
             let _ = ev_tx.send(SignalingEvent::Disconnected(reason));
         });
@@ -947,6 +1004,71 @@ mod tests {
         while entries.try_recv().is_ok() {}
         let more = tokio::time::timeout(Duration::from_millis(1500), entries.recv());
         assert!(more.await.is_err(), "끝난 통화가 방에 다시 들어감");
+    }
+
+    /// 같은 키를 새로 받아 주지 않는 옛 서버. 첫 접속은 `quiet` 동안 조용하다가 살아난다.
+    async fn old_server(quiet: Duration, news: PublicKey) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let say = |m: &ServerMessage| Message::text(serde_json::to_string(m).unwrap());
+            let mut first = true;
+            while let Ok((tcp, _)) = listener.accept().await {
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let _ = ws.send(say(&challenge(PROTOCOL_VERSION))).await;
+                let _ = ws.next().await;
+                if !std::mem::take(&mut first) {
+                    let refusal = ServerMessage::Error {
+                        code: ErrorCode::AlreadyJoined,
+                        message: String::new(),
+                    };
+                    let _ = ws.send(say(&refusal)).await;
+                    continue;
+                }
+                let welcome = ServerMessage::Welcome {
+                    room: "room".into(),
+                    peers: vec![],
+                    ice: vec![],
+                };
+                let _ = ws.send(say(&welcome)).await;
+                tokio::spawn(async move {
+                    tokio::time::sleep(quiet).await;
+                    let _ = ws
+                        .send(say(&ServerMessage::PeerJoined { peer: news }))
+                        .await;
+                    while ws.next().await.is_some() {}
+                });
+            }
+        });
+        url
+    }
+
+    /// 인터넷이 잠깐 끊겼다 이어지면 옛 접속도 살아난다. 옛 서버는 그동안 새 접속을 거절하므로 그것을 쓴다.
+    #[tokio::test]
+    async fn a_silent_connection_that_wakes_up_is_used_again() {
+        let news = new_id().public_key();
+        let url = old_server(Duration::from_secs(2), news).await;
+        let watch = Watch {
+            ping: Duration::from_millis(100),
+            silence: Duration::from_millis(300),
+        };
+        let j = SignalingClient::start(&url, "room", new_id(), true, watch).await;
+        let mut j = j.unwrap();
+        assert!(matches!(
+            next(&mut j.events).await,
+            SignalingEvent::Retrying(_)
+        ));
+        let started = Instant::now();
+        assert!(matches!(next(&mut j.events).await, SignalingEvent::Rejoined(p) if p.is_empty()));
+        assert!(
+            started.elapsed() > Duration::from_secs(1),
+            "거절당한 것을 들어간 것으로 봄"
+        );
+        // 깨어나며 읽은 메시지를 잃지 않는다
+        assert!(matches!(next(&mut j.events).await, SignalingEvent::PeerJoined(p) if p == news));
+        // ping에도 답하므로 그대로 쓴다
+        let news = tokio::time::timeout(Duration::from_secs(1), j.events.recv()).await;
+        assert!(news.is_err(), "{news:?}");
     }
 
     /// ping에 답하는 서버는 할 말이 없어도 살아 있는 것이다.
