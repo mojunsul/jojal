@@ -2,7 +2,7 @@
 //!
 //! 색 공식은 CPU 변환(libyuv의 `I420ToABGR`)과 같은 BT.601 영상 범위이다. 규격의 파랑 계수는
 //! 2.017이지만 libyuv는 2.0을 쓰므로 여기서도 2.0을 쓴다. 절반 크기인 색 판은 둘레를 이어 가며
-//! 늘려서 색 있는 글자가 계단지지 않게 한다.
+//! 늘리고, 밝기가 바뀌는 만큼 색도 바꿔서 색 있는 글자가 번지지 않게 한다 ([`super::color`]).
 //!
 //! 보이는 자리와 크기가 다르면 가로, 세로 차례로 한 번씩 더 그려 크기를 맞춘다([`super::scale`]).
 
@@ -16,6 +16,7 @@ use glow::{HasContext, PixelUnpackData};
 use jojal_core::video::{I420Buffer, VideoBuffer};
 use slint::{BorrowedOpenGLTextureBuilder, Image};
 
+use super::color::{NOISE, SLACK};
 use super::scale::{fitted, SHARPNESS};
 use super::{Converter, Place};
 
@@ -26,20 +27,46 @@ void main() {
 }
 ";
 
+/// 색을 바꾼다. 색을 되살리는 식은 [`super::color::restored`]와 같다.
 const FRAGMENT: &str = "
 uniform sampler2D luma;
 uniform sampler2D chroma_u;
 uniform sampler2D chroma_v;
-uniform vec2 luma_size;
-uniform vec2 chroma_size;
+uniform float noise;
+uniform float slack;
 out vec4 color;
 void main() {
-    vec2 at = gl_FragCoord.xy;
-    vec2 half_at = at * 0.5 / chroma_size;
-    float y = 1.164383 * (texture(luma, at / luma_size).r - 16.0 / 255.0);
-    float u = texture(chroma_u, half_at).r - 128.0 / 255.0;
-    float v = texture(chroma_v, half_at).r - 128.0 / 255.0;
-    color = vec4(y + 1.596027 * v, y - 0.391762 * u - 0.812968 * v, y + 2.0 * u, 1.0);
+    ivec2 at = ivec2(gl_FragCoord.xy);
+    ivec2 cell = at / 2;
+    ivec2 side = (at - cell * 2) * 2 - 1;
+    ivec2 end = textureSize(chroma_u, 0) - 1;
+    vec2 size = vec2(textureSize(luma, 0));
+    vec3 mean = vec3(0.0);
+    vec3 both = vec3(0.0);
+    vec2 low = vec2(1.0);
+    vec2 high = vec2(0.0);
+    for (int j = 0; j < 2; j++) {
+        for (int i = 0; i < 2; i++) {
+            ivec2 c = clamp(cell + side * ivec2(i, j), ivec2(0), end);
+            float share = (i == 0 ? 0.75 : 0.25) * (j == 0 ? 0.75 : 0.25);
+            vec3 s;
+            s.x = texelFetch(chroma_u, c, 0).r;
+            s.y = texelFetch(chroma_v, c, 0).r;
+            // 네 픽셀이 만나는 자리를 읽으면 그래픽 카드가 평균을 준다
+            s.z = texture(luma, vec2(c * 2 + 1) / size).r;
+            mean += share * s;
+            both += share * s.z * s;
+            low = min(low, s.xy);
+            high = max(high, s.xy);
+        }
+    }
+    float y = texelFetch(luma, at, 0).r;
+    vec3 spread = both - mean * mean.z;
+    vec2 uv = mean.xy + spread.xy / (spread.z + noise) * (y - mean.z);
+    vec2 over = slack * (high - low);
+    uv = clamp(uv, max(low - over, 0.0), min(high + over, 1.0)) - 128.0 / 255.0;
+    y = 1.164383 * (y - 16.0 / 255.0);
+    color = vec4(y + 1.596027 * uv.y, y - 0.391762 * uv.x - 0.812968 * uv.y, y + 2.0 * uv.x, 1.0);
 }
 ";
 
@@ -103,8 +130,6 @@ fn is_emulated(renderer: &str) -> bool {
 pub struct GlConverter {
     gl: glow::Context,
     program: glow::Program,
-    luma_size: Option<glow::UniformLocation>,
-    chroma_size: Option<glow::UniformLocation>,
     resize: glow::Program,
     along: Option<glow::UniformLocation>,
     ratio: Option<glow::UniformLocation>,
@@ -154,8 +179,6 @@ impl GlConverter {
             state.restore(&gl);
             let ([program, resize], vertices, corners) = made?;
             let converter = Self {
-                luma_size: gl.get_uniform_location(program, "luma_size"),
-                chroma_size: gl.get_uniform_location(program, "chroma_size"),
                 along: gl.get_uniform_location(resize, "along"),
                 ratio: gl.get_uniform_location(resize, "ratio"),
                 program,
@@ -182,6 +205,9 @@ impl GlConverter {
         gl.use_program(Some(program));
         for (unit, name) in ["luma", "chroma_u", "chroma_v"].iter().enumerate() {
             gl.uniform_1_i32(gl.get_uniform_location(program, name).as_ref(), unit as i32);
+        }
+        for (name, value) in [("noise", NOISE / 255.0 / 255.0), ("slack", SLACK)] {
+            gl.uniform_1_f32(gl.get_uniform_location(program, name).as_ref(), value);
         }
         let vertices = gl.create_vertex_array()?;
         let corners = gl.create_buffer()?;
@@ -246,8 +272,6 @@ impl GlConverter {
         }
 
         gl.use_program(Some(self.program));
-        gl.uniform_2_f32(self.luma_size.as_ref(), size.0 as f32, size.1 as f32);
-        gl.uniform_2_f32(self.chroma_size.as_ref(), half.0 as f32, half.1 as f32);
         self.fill(&textures.rgba);
 
         if fresh {
@@ -376,9 +400,9 @@ impl Textures {
         let half = (size.0.div_ceil(2), size.1.div_ceil(2));
         let plane = |size, filter| texture(gl, size, glow::R8, glow::RED, filter);
         let planes = [
-            plane(size, glow::NEAREST)?,
-            plane(half, glow::LINEAR)?,
-            plane(half, glow::LINEAR)?,
+            plane(size, glow::LINEAR)?,
+            plane(half, glow::NEAREST)?,
+            plane(half, glow::NEAREST)?,
         ];
         Ok(Self {
             size,

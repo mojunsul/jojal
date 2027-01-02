@@ -13,6 +13,7 @@
 //! GPU를 쓸 수 없으면(CPU 그리기, 오래되거나 CPU로 흉내 내는 OpenGL, 중간에 실패) [`show`]가 `false`를 돌려준다. 그러면
 //! 보내는 쪽이 다음 프레임부터 예전처럼 작업 스레드에서 RGBA로 바꿔 넘긴다. 그래서 첫 장은 늘 RGBA다.
 
+mod color;
 mod gl;
 mod scale;
 
@@ -268,14 +269,20 @@ pub fn on_render(window: &Weak<AppWindow>, state: &RenderingState, api: &Graphic
 
 /// 견줄 그림을 GPU로 그린 것과 CPU로 만든 것([`scale::expected`])에서 가장 크게 다른 값(0~255).
 ///
-/// GPU를 쓰고 있을 때만 부른다. 창보다 큰 그림과 작은 그림, 홀수 크기와 줄 간격이 넓은 프레임을 보고,
+/// GPU를 쓰고 있을 때만 부른다. 창보다 큰 그림과 작은 그림, 홀수 크기와 줄 간격이 넓은 프레임, 색 있는 글자를 보고,
 /// 새 프레임 없이 자리만 바뀌어도 다시 맞추는지 본다.
 pub fn drawing_difference(w: &AppWindow) -> Result<u8, PlatformError> {
     let failed = |why: &str| PlatformError::Other(why.into());
     let chat = w.get_chat_open();
     let mut worst = 0;
-    for (width, height, padding) in [(2560, 1440, 0), (1280, 720, 0), (333, 187, 13)] {
-        let chart = || YuvFrame::new(Box::new(color_chart(width, height, padding)));
+    let pictures: [&dyn Fn() -> I420Buffer; 4] = [
+        &|| color_chart(2560, 1440, 0),
+        &|| color_chart(1280, 720, 0),
+        &|| color_chart(333, 187, 13),
+        &|| color::letters(333, 187),
+    ];
+    for picture in pictures {
+        let chart = || YuvFrame::new(Box::new(picture()));
         w.set_chat_open(false);
         show(w, Place::Test, Picture::Yuv(chart()));
         // 대화 칸을 열면 자리가 좁아진다. 새 프레임 없이 있던 그림을 다시 맞춰야 한다.
