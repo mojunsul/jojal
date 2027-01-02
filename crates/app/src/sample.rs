@@ -18,7 +18,7 @@ use crate::call;
 use crate::camera;
 use crate::friends::{self, CallView};
 use crate::talk;
-use crate::{AppWindow, ChatLine, NoticeItem, ShareSource, Theme, ThemeMode};
+use crate::{AppWindow, ChatLine, NoticeItem, ShareSource, Theme, ThemeMode, UpdateState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Sample {
@@ -94,6 +94,14 @@ pub enum Sample {
     CameraReady,
     /// 카메라가 허용되지 않음
     CameraDenied,
+    /// 새 버전이 있음
+    Update,
+    /// 새 버전을 받는 중
+    UpdateLoading,
+    /// 업데이트하지 못함
+    UpdateFailed,
+    /// 정보에서 본 새 버전
+    AboutUpdate,
 }
 
 impl Sample {
@@ -337,7 +345,8 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
     w.set_show_add(sample == Sample::Add);
     w.set_show_settings(sample == Sample::Settings);
     w.set_show_sound(sample == Sample::Sound);
-    w.set_show_about(sample == Sample::About);
+    w.set_show_about(matches!(sample, Sample::About | Sample::AboutUpdate));
+    show_update(w, sample);
     same_birds_as_the_design(w);
     if sample == Sample::Ring {
         w.set_notices(model(vec![ringing_friend("지우", 1)]));
@@ -479,6 +488,21 @@ pub fn fill(w: &AppWindow, sample: Sample) -> Result<()> {
     }
     show_talk(w, sample, &state);
     Ok(())
+}
+
+fn show_update(w: &AppWindow, sample: Sample) {
+    let (state, detail) = match sample {
+        Sample::About => (UpdateState::Latest, ""),
+        Sample::Update | Sample::AboutUpdate => (UpdateState::Available, "1월 2일 버전"),
+        Sample::UpdateLoading => (UpdateState::Downloading, "1월 2일 버전"),
+        Sample::UpdateFailed => (UpdateState::Failed, "인터넷 연결을 확인해 주세요"),
+        _ => return,
+    };
+    w.set_build_label("0.1.0 (2026-12-30 523de0b)".into());
+    w.set_update_works(true);
+    w.set_update_state(state);
+    w.set_update_detail(detail.into());
+    w.set_update_progress(0.4);
 }
 
 fn show_camera_sheet(w: &AppWindow, denied: bool) -> Result<()> {

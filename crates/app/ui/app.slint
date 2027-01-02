@@ -23,8 +23,9 @@ import { CallToast } from "toast.slint";
 import { VolumePanel } from "volume.slint";
 import { FullBar, Said, CallCard } from "full.slint";
 import { Heads, Numbers, SharePicker } from "share.slint";
+import { UpdateState, UpdateRow } from "update.slint";
 
-export { CallToast, Palette, Theme, ThemeMode, Birds, Chrome, ChatLine, PeerItem, FriendItem, SentItem, NoticeItem }
+export { UpdateState, CallToast, Palette, Theme, ThemeMode, Birds, Chrome, ChatLine, PeerItem, FriendItem, SentItem, NoticeItem }
 
 component SectionTitle inherits Text {
     color: Theme.sub;
@@ -212,6 +213,21 @@ export component AppWindow inherits Window {
     in property <string> build-label;
     // 시험용으로 연 창이면 "시험용 2"
     in property <string> person-label;
+
+    // ── 업데이트 (src/update.rs) ──
+    in property <UpdateState> update-state;
+    in property <string> update-detail;
+    in property <float> update-progress;
+    // 직접 빌드한 앱이나 시험용 창은 업데이트하지 않는다
+    in property <bool> update-works;
+    private property <bool> update-pending: root.update-state == UpdateState.available || root.update-state == UpdateState.downloading
+        || root.update-state == UpdateState.installing || root.update-state == UpdateState.ready || root.update-state == UpdateState.failed;
+    callback check-update();
+    callback start-update();
+    callback stop-update();
+    // 통화가 시작되거나 끝났다
+    callback call-phase-changed();
+    changed call-phase => { root.call-phase-changed(); }
 
     // ── 화면 공유 ──
     // 고를 수 있는 공유 대상 (창, 화면, Mac 고르기 화면, 시험 영상)
@@ -483,6 +499,13 @@ export component AppWindow inherits Window {
                 microphone: root.tone-mode ? "시험 소리" : root.microphones[root.mic-index];
                 note: !root.server-connected ? root.server-status
                     : root.note-shown && !root.busy ? root.status-text : "";
+                // 통화 중에는 알리지 않는다.
+                update-shown: root.update-pending && root.call-phase == "idle";
+                update-state: root.update-state;
+                update-detail: root.update-detail;
+                update-progress: root.update-progress;
+                start-update => { root.start-update(); }
+                stop-update => { root.stop-update(); }
                 copy-my-tag => { root.copy-text(root.my-handle); }
                 copy-tag(t) => { root.copy-text(t); }
                 open-add => { root.show-add = true; }
@@ -1157,6 +1180,45 @@ export component AppWindow inherits Window {
             text: "그리는 방식 " + root.renderer-name;
             color: Theme.sub;
             wrap: word-wrap;
+        }
+        if root.update-works: Rectangle { height: 14px; }
+        if root.update-works: SectionTitle { text: "업데이트"; }
+        if root.update-works: VerticalLayout {
+            padding-top: 6px;
+            if root.call-phase != "idle": Text {
+                text: "통화가 끝나면 할 수 있어요.";
+                color: Theme.sub;
+            }
+            if root.call-phase == "idle" && root.update-pending: UpdateRow {
+                state: root.update-state;
+                detail: root.update-detail;
+                progress: root.update-progress;
+                start => { root.start-update(); }
+                stop => { root.stop-update(); }
+            }
+            if root.call-phase == "idle" && !root.update-pending: HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: root.update-state == UpdateState.checking ? "확인하고 있어요"
+                        : root.update-state == UpdateState.latest ? "최신 버전이에요"
+                        : root.update-detail != "" ? root.update-detail : "켤 때와 3시간마다 확인해요";
+                    color: Theme.ink;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                    accessible-role: text;
+                    accessible-label: self.text;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Btn {
+                        text: "지금 확인";
+                        label: "업데이트 확인";
+                        enabled: root.update-state != UpdateState.checking;
+                        clicked => { root.check-update(); }
+                    }
+                }
+            }
         }
         Rectangle { height: 14px; }
         Check {

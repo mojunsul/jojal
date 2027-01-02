@@ -1,0 +1,85 @@
+// 새 버전이 있다고 알리고, 누르면 바꾼다 (이슈 #227). 목록 아래와 정보 창이 함께 쓴다.
+
+import { Theme } from "theme.slint";
+import { Btn } from "widgets.slint";
+
+export enum UpdateState {
+    // 아직 모르거나 확인하지 못했다
+    unknown,
+    checking,
+    latest,
+    available,
+    downloading,
+    // 앱을 닫고 바꾸기 직전
+    installing,
+    // 다 받았고 앱을 닫아도 되는 때를 기다린다
+    ready,
+    failed
+}
+
+export component UpdateRow inherits VerticalLayout {
+    in property <UpdateState> state;
+    // 어느 버전인지, 왜 안 됐는지
+    in property <string> detail;
+    // 받은 만큼 (0~1)
+    in property <float> progress;
+    callback start();
+    callback stop();
+
+    private property <string> title: root.state == UpdateState.downloading ? "새 버전을 받고 있어요"
+        : root.state == UpdateState.installing ? "새 버전으로 바꾸고 있어요"
+        : root.state == UpdateState.ready ? "새 버전을 받아 뒀어요"
+        : root.state == UpdateState.failed ? "업데이트하지 못했어요" : "새 버전이 있어요";
+    private property <bool> loading: root.state == UpdateState.downloading;
+
+    spacing: 8px;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        spacing: 10px;
+        vertical-stretch: 0;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 1px;
+            Text {
+                text: root.title;
+                color: Theme.ink;
+                overflow: elide;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+            if root.detail != "": Text {
+                text: root.detail;
+                color: Theme.sub;
+                font-size: Theme.small;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+        }
+        if root.state != UpdateState.installing: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Btn {
+                text: root.loading ? "취소" : root.state == UpdateState.ready ? "다시 열기"
+                    : root.state == UpdateState.failed ? "다시 하기" : "업데이트";
+                label: root.loading ? "업데이트 취소" : self.text;
+                clicked => { if root.loading { root.stop(); } else { root.start(); } }
+            }
+        }
+    }
+    if root.loading: bar := Rectangle {
+        height: 3px;
+        border-radius: 1.5px;
+        background: Theme.on;
+        accessible-role: progress-indicator;
+        accessible-label: "받은 만큼";
+        accessible-value: round(root.progress * 100) + "%";
+        Rectangle {
+            x: 0px;
+            width: parent.width * clamp(root.progress, 0, 1);
+            border-radius: 1.5px;
+            background: Theme.sub;
+        }
+    }
+}
