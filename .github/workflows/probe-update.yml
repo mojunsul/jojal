@@ -1,0 +1,29 @@
+name: 깨 보기
+on: { push: { branches: [probe/update] } }
+permissions: { contents: read }
+env: { CARGO_TERM_COLOR: never, PYTHONUTF8: "1" }
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python3 probe.py mac
+  windows:
+    runs-on: windows-latest
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with: { save-if: false, shared-key: "", key: "" }
+      - run: packaging/build-name.sh "$GITHUB_SHA" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked -p jojal-app
+      - run: |
+          mkdir -p target/installer
+          cp target/release/jojal-app.exe target/installer/Jojal.exe
+          echo x > target/installer/THIRD-PARTY-LICENSES.txt
+          printf '127.0.0.1 jojal.mojunsul.com\n::1 jojal.mojunsul.com\n' >> /c/Windows/System32/drivers/etc/hosts
+          ipconfig //flushdns
+      - env: { MAC_SIGNING_KEY: "${{ secrets.MAC_SIGNING_KEY }}" }
+        run: python3 probe.py windows
